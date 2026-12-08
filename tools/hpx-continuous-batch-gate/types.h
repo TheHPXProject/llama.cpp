@@ -617,6 +617,18 @@ struct submit_request {
     std::string              session_id;
 };
 
+// ---- Session snapshot --------------------------------------------------
+// One resident session, detached from the engine that produced it.
+// `tokens` are exactly the tokens whose KV state is in `kv`, in order;
+// `kv` is the output of llama_state_seq_get_data. A snapshot can be
+// imported into another engine whose context uses the same model, the
+// same n_seq_max and the same KV cache settings.
+struct session_snapshot {
+    std::string              session_id;
+    std::vector<llama_token> tokens;
+    std::vector<uint8_t>     kv;
+};
+
 // ---- M5a: cancel_token ------------------------------------------------
 // Opaque identity carried on `submit_handle` and accepted by the
 // epoch-aware overload `engine::cancel_request(const cancel_token &)`.
@@ -837,6 +849,10 @@ struct engine_result {
     int32_t        lcp_reuse_admitted_count              = 0;
     int64_t        lcp_reuse_matched_tokens              = 0;
     int64_t        lcp_reuse_trimmed_tokens              = 0;
+    // Successful export_session / import_session calls. Both 0 for runs
+    // that never call them.
+    int32_t        sessions_exported_count               = 0;
+    int32_t        sessions_imported_count               = 0;
     // Live Admission Slice 3: queue visibility + admission counters.
     // queued_count is sampled at engine start; waiting_queue_size_at_engine_end
     // is sampled at engine end. consumed = queued_count - end_size must

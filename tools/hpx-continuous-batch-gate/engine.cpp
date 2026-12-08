@@ -655,6 +655,9 @@ void engine::stage_one(inbox_msg m) {
         case inbox_msg_kind::shutdown:
             staged_shutdown_ = true;
             break;
+        case inbox_msg_kind::session_op:
+            staged_session_ops_.push_back(std::move(*m.session));
+            break;
     }
 }
 
@@ -857,6 +860,28 @@ void submit_handle::cancel(engine & eng) const noexcept {
     eng.cancel_request(token);
 }
 
+hpx::future<session_snapshot> engine::export_session(
+    std::string session_id) {
+    inbox_msg im;
+    im.k = inbox_msg_kind::session_op;
+    im.session.emplace();
+    im.session->snapshot.session_id = std::move(session_id);
+    hpx::future<session_snapshot> fut = im.session->exported.get_future();
+    inbox_chan_.set(std::move(im));
+    return fut;
+}
+
+hpx::future<void> engine::import_session(session_snapshot snapshot) {
+    inbox_msg im;
+    im.k = inbox_msg_kind::session_op;
+    im.session.emplace();
+    im.session->is_import = true;
+    im.session->snapshot  = std::move(snapshot);
+    hpx::future<void> fut = im.session->imported.get_future();
+    inbox_chan_.set(std::move(im));
+    return fut;
+}
+
 external_release_handle engine::register_external_release_iter(int32_t K) {
     if (K < 0 || static_cast<size_t>(K) >= iter_release_promises_.size()) {
         throw std::runtime_error(
@@ -883,6 +908,20 @@ void engine::run() {
     // llama.cpp's compute threads, on the processing units HPX leaves free
     ggml_threadpool * const threadpool = attach_compute_threads(ctx_);
     run_body();
+    // Fail exports and imports that arrived after the last iteration.
+    while (!staged_session_ops_.empty()) {
+        session_op_msg op = std::move(staged_session_ops_.front());
+        staged_session_ops_.pop_front();
+        const auto err = std::make_exception_ptr(
+            std::runtime_error("engine stopped before the session "
+                               "export/import ran"));
+        if (op.is_import) {
+            op.imported.set_exception(err);
+        } else {
+            op.exported.set_exception(err);
+        }
+    }
+
     llama_detach_threadpool(ctx_);
     ggml_threadpool_free(threadpool);
 
@@ -2079,6 +2118,111 @@ void engine::evict_resident_slot(int32_t seq_id, llama_memory_t mem) {
     trace::event("resident_slot_evicted seq=%d", rs.seq_id);
 }
 
+session_snapshot engine::export_resident(const std::string & session_id) {
+    const int32_t s = find_resident_slot(session_id);
+    if (s < 0) {
+        throw std::runtime_error(
+            "export_session: session is not resident: " + session_id);
+    }
+    const seq_state & rs = seqs_[static_cast<size_t>(s)];
+
+    session_snapshot snap;
+    snap.session_id = session_id;
+    snap.tokens     = rs.resident_tokens;
+    snap.kv.resize(llama_state_seq_get_size(ctx_, rs.seq_id));
+    const size_t written = llama_state_seq_get_data(
+        ctx_, snap.kv.data(), snap.kv.size(), rs.seq_id);
+    if (written == 0 || written != snap.kv.size()) {
+        throw std::runtime_error(
+            "export_session: llama_state_seq_get_data failed for " +
+            session_id);
+    }
+    result_.sessions_exported_count++;
+    trace::event("session_exported seq=%d session=%s n_tokens=%zu bytes=%zu",
+                 rs.seq_id, session_id.c_str(), snap.tokens.size(),
+                 snap.kv.size());
+    return snap;
+}
+
+void engine::import_resident(session_snapshot snapshot, llama_memory_t mem) {
+    const std::string id = snapshot.session_id;
+    if (id.empty() || snapshot.tokens.empty() || snapshot.kv.empty()) {
+        throw std::runtime_error("import_session: incomplete snapshot");
+    }
+    for (const seq_state & seq : seqs_) {
+        const bool resident = seq.resident_valid
+                           && seq.resident_session_id == id;
+        const bool active   = !seq.done && seq.owning_session_id == id;
+        if (resident || active) {
+            throw std::runtime_error(
+                "import_session: session already exists here: " + id);
+        }
+    }
+
+    if (free_idle_.empty()) {
+        const int32_t evict_seq = find_evictable_resident_slot();
+        if (evict_seq < 0) {
+            throw std::runtime_error(
+                "import_session: no slot available for " + id);
+        }
+        evict_resident_slot(evict_seq, mem);
+        result_.resident_slots_evicted_count++;
+    }
+    const int32_t s = free_idle_.front();
+
+    // The slot leaves free_idle_ only once the state is in place, so it
+    // stays available if llama.cpp rejects the snapshot.
+    const size_t read = llama_state_seq_set_data(
+        ctx_, snapshot.kv.data(), snapshot.kv.size(), s);
+    const llama_pos pmax = llama_memory_seq_pos_max(mem, s);
+    if (read != snapshot.kv.size()
+     || static_cast<size_t>(pmax + 1) != snapshot.tokens.size()) {
+        llama_memory_seq_rm(mem, s, /*p0=*/-1, /*p1=*/-1);
+        throw std::runtime_error(
+            "import_session: llama.cpp rejected the state of " + id);
+    }
+    free_idle_.pop_front();
+
+    seq_state & rs = seqs_[static_cast<size_t>(s)];
+    rs.done                = true;
+    rs.kv_cleared          = false;
+    rs.resident_valid      = true;
+    rs.resident_session_id = id;
+    rs.resident_tokens     = std::move(snapshot.tokens);
+    rs.resident_pos_max    = pmax;
+    rs.resident_lru        = resident_lru_next_++;
+    result_.sessions_imported_count++;
+    trace::event("session_imported seq=%d session=%s n_tokens=%zu bytes=%zu",
+                 s, id.c_str(), rs.resident_tokens.size(),
+                 snapshot.kv.size());
+}
+
+void engine::apply_session_ops(llama_memory_t mem) {
+    while (!staged_session_ops_.empty()) {
+        session_op_msg op = std::move(staged_session_ops_.front());
+        staged_session_ops_.pop_front();
+        session_snapshot   snap;
+        std::exception_ptr err;
+        try {
+            if (op.is_import) {
+                import_resident(std::move(op.snapshot), mem);
+            } else {
+                snap = export_resident(op.snapshot.session_id);
+            }
+        } catch (...) {
+            err = std::current_exception();
+        }
+        // Fulfil outside the catch block: it may resume another HPX task.
+        if (op.is_import) {
+            if (err) op.imported.set_exception(err);
+            else     op.imported.set_value();
+        } else {
+            if (err) op.exported.set_exception(err);
+            else     op.exported.set_value(std::move(snap));
+        }
+    }
+}
+
 // Bind a freshly freed seq_id to the FIFO head of
 // waiting_queue_consumable_ and emit the admission trace events
 // (payloads carry an explicit admission_source=<value> key so
@@ -2989,6 +3133,8 @@ void engine::run_body() {
     result_.lcp_reuse_admitted_count              = 0;
     result_.lcp_reuse_matched_tokens              = 0;
     result_.lcp_reuse_trimmed_tokens              = 0;
+    result_.sessions_exported_count               = 0;
+    result_.sessions_imported_count               = 0;
     result_.iter_release_fired_set.clear();
     result_.submitter_ack_set.clear();
     // Streaming Slice 8: reset stream counters per repeat.
@@ -3409,6 +3555,9 @@ void engine::run_body() {
         // into the queue can be cancelled in the same iter if the
         // matching cancel arrived during the same wake window.
         drain_cancel_inbox();
+        // Session exports and imports run before this iter's arrivals
+        // are drained and admitted.
+        apply_session_ops(mem);
         // Live Admission Slice 6: drain the async-arrival inbox at
         // TOP of this iter, BEFORE the cancel-freed snapshot. Pairs
         // with the release+ack barrier at the END of iter K
@@ -3583,6 +3732,9 @@ void engine::run_body() {
     drain_cancel_inbox();
     apply_queued_cancellations();
     pump_inbox_nonblocking();
+    // An idle engine serves session exports and imports here, so none is
+    // left staged when it parks or shuts down below.
+    apply_session_ops(mem);
     if (staged_shutdown_
         && staged_arrivals_.empty()
         && staged_cancel_rids_.empty()

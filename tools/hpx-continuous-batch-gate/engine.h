@@ -378,6 +378,23 @@ public:
     // out of the engine here.
     external_release_handle register_external_release_iter(int32_t K);
 
+    // Copy a resident session's tokens and KV state out of the engine.
+    // The session stays resident. The future holds an exception if the
+    // session is not resident (unknown, evicted, or currently
+    // decoding). Safe to call from any HPX or foreign thread; the
+    // engine task does the copy between iterations.
+    hpx::future<session_snapshot> export_session(std::string session_id);
+
+    // Make a session resident from a snapshot taken by export_session.
+    // The next request with the same session_id whose prompt extends
+    // the snapshot's tokens prefills only the rest. Uses an idle slot,
+    // or evicts the least recently used resident session, as admission
+    // does. The future holds an exception, and the engine keeps
+    // running, if the session already exists here, no slot is
+    // available, or llama.cpp rejects the state. Requires slots created
+    // through initial_idle_slots.
+    hpx::future<void> import_session(session_snapshot snapshot);
+
     // M4a: LIBRARY — stable engine entry point.
     // Sole entry point that touches llama_context / llama_batch /
     // llama_decode / llama_memory_seq_* / llama_get_logits_ith.
@@ -596,12 +613,22 @@ private:
         cancel_rid   = 1,
         cancel_token = 2,
         shutdown     = 3,
+        session_op   = 4,
+    };
+    // One export_session or import_session call. `snapshot` carries only
+    // the session_id for an export and the full state for an import.
+    struct session_op_msg {
+        bool                           is_import = false;
+        session_snapshot               snapshot;
+        hpx::promise<session_snapshot> exported;   // valid iff !is_import
+        hpx::promise<void>             imported;   // valid iff is_import
     };
     struct inbox_msg {
         inbox_msg_kind             k       = inbox_msg_kind::shutdown;
         std::optional<arrival_msg> arrival;        // valid iff k == submission
         int32_t                    rid     = -1;   // valid iff k == cancel_rid
         ::cancel_token             token   = {};   // valid iff k == cancel_token
+        std::optional<session_op_msg> session;     // valid iff k == session_op
     };
 
     // pump_inbox_nonblocking: pull every channel message that is
@@ -620,6 +647,13 @@ private:
     // staged_* deque (or set the staged_shutdown_ latch). Engine-
     // task-only.
     void stage_one(inbox_msg m);
+
+    // Run every staged export/import, in arrival order. Called between
+    // iterations, before admission, so an import is visible to a request
+    // submitted after it. Engine-task-only.
+    void apply_session_ops(llama_memory_t mem);
+    session_snapshot export_resident(const std::string & session_id);
+    void import_resident(session_snapshot snapshot, llama_memory_t mem);
 
 private:
     llama_context *                  ctx_;
@@ -725,6 +759,7 @@ private:
     std::deque<int32_t>                             staged_cancel_rids_;
     std::deque<cancel_token>                        staged_cancel_tokens_;
     bool                                            staged_shutdown_ = false;
+    std::deque<session_op_msg>                      staged_session_ops_;
     hpx::spinlock                                   submit_publish_mtx_;
     // M3a: keep-alive latch, copied once from engine_options::
     // lib.keep_alive at construction. With keep_alive_=false the decode
