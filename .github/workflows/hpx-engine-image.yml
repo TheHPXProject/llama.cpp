@@ -9,8 +9,10 @@
 # and tests in, see .devops/hpx-engine.Dockerfile, and pushes it to
 # ghcr.io/thehpxproject/llama-hpx-engine.
 #
-# Started by hand only: building HPX takes about an hour, and an image built on
-# every push would silently move the image to whatever HPX's master is then.
+# Started by hand, with any HPX ref, or every night: then it builds HPX's
+# master, but only if HPX's master or this branch has changed since the image
+# with the tag latest was built (the image records both in labels). Building
+# HPX takes about an hour, so it isn't built for every change of HPX.
 #
 # Tags of the image:
 # * <llama.cpp commit>-hpx-<HPX ref>: fixed, for pinning a build environment
@@ -29,13 +31,16 @@ on:
         description: Moving tag of the image to update
         required: true
         default: latest
+  schedule:
+    # every night; skipped if neither HPX nor this branch has changed
+    - cron: '17 4 * * *'
 
 permissions:
   contents: read
   packages: write
 
 concurrency:
-  group: hpx-engine-image-${{ inputs.image_tag }}
+  group: hpx-engine-image-${{ inputs.image_tag || 'latest' }}
   cancel-in-progress: false
 
 env:
@@ -49,23 +54,15 @@ jobs:
     steps:
     - uses: actions/checkout@v6
 
-    # the builds of HPX and llama.cpp in Docker need more space than a runner
-    # has free
-    - name: Free disk space
-      shell: bash
-      run: |
-        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-          /opt/hostedtoolcache/CodeQL
-        df -h /
-
     # A commit of HPX keys the layer cache: a branch name alone would let a
     # rebuild reuse an HPX that the branch has moved away from.
     - name: Resolve the HPX ref and the tags
       id: refs
       shell: bash
       env:
-        HPX_REF: ${{ inputs.hpx_ref }}
-        IMAGE_TAG: ${{ inputs.image_tag }}
+        # a nightly run has no inputs: their defaults
+        HPX_REF: ${{ inputs.hpx_ref || 'master' }}
+        IMAGE_TAG: ${{ inputs.image_tag || 'latest' }}
       run: |
         set -euo pipefail
         url=https://github.com/TheHPXProject/hpx.git
@@ -78,7 +75,9 @@ jobs:
         # a ref like fix/x isn't a valid part of a tag
         hpx_tag=$(echo "$HPX_REF" | tr -c 'A-Za-z0-9_.\n-' '-')
         llama_commit=$(git rev-parse --short=9 HEAD)
+        echo "hpx_ref=$HPX_REF" >> "$GITHUB_OUTPUT"
         echo "hpx_commit=$hpx_commit" >> "$GITHUB_OUTPUT"
+        echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
         {
           echo "tags<<EOF"
           echo "$IMAGE:$llama_commit-hpx-$hpx_tag"
@@ -95,9 +94,45 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
 
+    # A nightly run builds only if HPX's master or this branch has changed
+    # since the image was built. An image without the labels (or no image) is
+    # built again.
+    - name: Check whether HPX or llama.cpp has changed
+      id: check
+      if: github.event_name == 'schedule'
+      shell: bash
+      env:
+        IMAGE_TAG: ${{ steps.refs.outputs.image_tag }}
+        HPX_COMMIT: ${{ steps.refs.outputs.hpx_commit }}
+      run: |
+        set -uo pipefail
+        labels=$(docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG" \
+          --format '{{ json .Image.Config.Labels }}' 2> /dev/null || echo '{}')
+        built_hpx=$(echo "$labels" \
+          | jq -r '."io.github.thehpxproject.hpx.revision" // ""')
+        built_llama=$(echo "$labels" \
+          | jq -r '."org.opencontainers.image.revision" // ""')
+        echo "image: HPX ${built_hpx:-unknown}, llama.cpp ${built_llama:-unknown}"
+        echo "now:   HPX $HPX_COMMIT, llama.cpp $GITHUB_SHA"
+        if [ "$built_hpx" = "$HPX_COMMIT" ] && [ "$built_llama" = "$GITHUB_SHA" ]; then
+          echo "unchanged, nothing to build"
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    # the builds of HPX and llama.cpp in Docker need more space than a runner
+    # has free
+    - name: Free disk space
+      if: steps.check.outputs.skip != 'true'
+      shell: bash
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+          /opt/hostedtoolcache/CodeQL
+        df -h /
+
     # The stage with HPX first: its layers are cached even if llama.cpp fails
     # to build after it
     - name: Build HPX
+      if: steps.check.outputs.skip != 'true'
       uses: docker/build-push-action@v6
       with:
         context: .
@@ -111,6 +146,7 @@ jobs:
 
     # Built and loaded first, so that the image is checked before it's pushed
     - name: Build
+      if: steps.check.outputs.skip != 'true'
       uses: docker/build-push-action@v6
       with:
         context: .
@@ -121,7 +157,8 @@ jobs:
         labels: |
           org.opencontainers.image.source=https://github.com/${{ github.repository }}
           org.opencontainers.image.revision=${{ github.sha }}
-          org.opencontainers.image.description=HPX (${{ inputs.hpx_ref }}) and the HPX engine of llama.cpp
+          org.opencontainers.image.description=HPX (${{ steps.refs.outputs.hpx_ref }}) and the HPX engine of llama.cpp
+          io.github.thehpxproject.hpx.revision=${{ steps.refs.outputs.hpx_commit }}
         tags: ${{ steps.refs.outputs.tags }}
         cache-from: |
           type=gha,scope=hpx-engine-image-hpx
@@ -133,6 +170,7 @@ jobs:
     # package is found, and the headers of the engine and of llama-common
     # compile and link
     - name: Check the package of the engine
+      if: steps.check.outputs.skip != 'true'
       shell: bash
       env:
         TAGS: ${{ steps.refs.outputs.tags }}
@@ -176,6 +214,7 @@ jobs:
           /tmp/build/check'
 
     - name: Push
+      if: steps.check.outputs.skip != 'true'
       uses: docker/build-push-action@v6
       with:
         context: .
@@ -186,7 +225,8 @@ jobs:
         labels: |
           org.opencontainers.image.source=https://github.com/${{ github.repository }}
           org.opencontainers.image.revision=${{ github.sha }}
-          org.opencontainers.image.description=HPX (${{ inputs.hpx_ref }}) and the HPX engine of llama.cpp
+          org.opencontainers.image.description=HPX (${{ steps.refs.outputs.hpx_ref }}) and the HPX engine of llama.cpp
+          io.github.thehpxproject.hpx.revision=${{ steps.refs.outputs.hpx_commit }}
         tags: ${{ steps.refs.outputs.tags }}
         cache-from: |
           type=gha,scope=hpx-engine-image-hpx
@@ -194,10 +234,11 @@ jobs:
         push: true
 
     - name: Summary
+      if: steps.check.outputs.skip != 'true'
       shell: bash
       env:
         TAGS: ${{ steps.refs.outputs.tags }}
-        HPX_REF: ${{ inputs.hpx_ref }}
+        HPX_REF: ${{ steps.refs.outputs.hpx_ref }}
         HPX_COMMIT: ${{ steps.refs.outputs.hpx_commit }}
       run: |
         {
