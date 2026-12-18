@@ -1,0 +1,189 @@
+# Copyright (c) 2026 TheHPXProject
+#
+# SPDX-License-Identifier: BSL-1.0
+# Distributed under the Boost Software License, Version 1.0. (See accompanying
+# file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
+
+# Builds the container image with HPX and the HPX engine of llama.cpp that the
+# CI of projects using the engine (e.g. TheHPXProject/hpx-blackhole-demo) builds
+# and tests in, see .devops/hpx-engine.Dockerfile, and pushes it to
+# ghcr.io/thehpxproject/llama-hpx-engine.
+#
+# Started by hand only: building HPX takes about an hour, and an image built on
+# every push would silently move the image to whatever HPX's master is then.
+#
+# Tags of the image:
+# * <llama.cpp commit>-hpx-<HPX ref>: fixed, for pinning a build environment
+# * the input image_tag (default: latest): moves with every run
+
+name: HPX engine image
+
+on:
+  workflow_dispatch:
+    inputs:
+      hpx_ref:
+        description: Branch, tag or commit of TheHPXProject/hpx to build
+        required: true
+        default: master
+      image_tag:
+        description: Moving tag of the image to update
+        required: true
+        default: latest
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: hpx-engine-image-${{ inputs.image_tag }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/thehpxproject/llama-hpx-engine
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+
+    steps:
+    - uses: actions/checkout@v4
+
+    # the builds of HPX and llama.cpp in Docker need more space than a runner
+    # has free
+    - name: Free disk space
+      shell: bash
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+          /opt/hostedtoolcache/CodeQL
+        df -h /
+
+    # A commit of HPX keys the layer cache: a branch name alone would let a
+    # rebuild reuse an HPX that the branch has moved away from.
+    - name: Resolve the HPX ref and the tags
+      id: refs
+      shell: bash
+      env:
+        HPX_REF: ${{ inputs.hpx_ref }}
+        IMAGE_TAG: ${{ inputs.image_tag }}
+      run: |
+        set -euo pipefail
+        url=https://github.com/TheHPXProject/hpx.git
+        hpx_commit=$(git ls-remote "$url" "refs/heads/$HPX_REF" "refs/tags/$HPX_REF" \
+          | head -n 1 | cut -f 1)
+        if [ -z "$hpx_commit" ]; then
+          # not a branch or a tag: a commit
+          hpx_commit=$HPX_REF
+        fi
+        # a ref like fix/x isn't a valid part of a tag
+        hpx_tag=$(echo "$HPX_REF" | tr -c 'A-Za-z0-9_.-\n' '-')
+        llama_commit=$(git rev-parse --short=9 HEAD)
+        echo "hpx_commit=$hpx_commit" >> "$GITHUB_OUTPUT"
+        {
+          echo "tags<<EOF"
+          echo "$IMAGE:$llama_commit-hpx-$hpx_tag"
+          echo "$IMAGE:$IMAGE_TAG"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+        echo "HPX $HPX_REF: $hpx_commit, llama.cpp: $llama_commit"
+
+    - uses: docker/setup-buildx-action@v3
+
+    - uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    # Built and loaded first, so that the image is checked before it's pushed
+    - name: Build
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: .devops/hpx-engine.Dockerfile
+        build-args: |
+          HPX_REF=${{ steps.refs.outputs.hpx_commit }}
+          BUILD_JOBS=4
+        labels: |
+          org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          org.opencontainers.image.revision=${{ github.sha }}
+          org.opencontainers.image.description=HPX (${{ inputs.hpx_ref }}) and the HPX engine of llama.cpp
+        tags: ${{ steps.refs.outputs.tags }}
+        cache-from: type=gha,scope=hpx-engine-image
+        cache-to: type=gha,mode=max,scope=hpx-engine-image
+        load: true
+
+    # A project that uses the installed engine as the demonstrator does: the
+    # package is found, and the headers of the engine and of llama-common
+    # compile and link
+    - name: Check the package of the engine
+      shell: bash
+      env:
+        TAGS: ${{ steps.refs.outputs.tags }}
+      run: |
+        set -euo pipefail
+        image=$(echo "$TAGS" | head -n 1)
+        mkdir -p "$RUNNER_TEMP/check"
+        cat > "$RUNNER_TEMP/check/CMakeLists.txt" << 'EOF'
+        cmake_minimum_required(VERSION 3.20)
+        project(check_llama_hpx_engine CXX)
+        find_package(HPX REQUIRED)
+        find_package(llama-hpx-engine CONFIG REQUIRED)
+        add_executable(check main.cpp)
+        target_link_libraries(check PRIVATE llama-hpx-engine)
+        EOF
+        cat > "$RUNNER_TEMP/check/main.cpp" << 'EOF'
+        #include <hpx/hpx.hpp>
+
+        #include "chat.h"
+        #include "common.h"
+        #include "engine.h"
+        #include "json.h"
+        #include "llama.h"
+        #include "types.h"
+
+        int main()
+        {
+            llama_backend_init();
+            common_params params;
+            (void) params;
+            llama_backend_free();
+            return 0;
+        }
+        EOF
+        docker run --rm -v "$RUNNER_TEMP/check:/check" "$image" bash -c '
+          set -e
+          cat /opt/hpx/HPX_COMMIT
+          command -v hpxrun.py
+          cmake -S /check -B /tmp/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/build
+          /tmp/build/check'
+
+    - name: Push
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: .devops/hpx-engine.Dockerfile
+        build-args: |
+          HPX_REF=${{ steps.refs.outputs.hpx_commit }}
+          BUILD_JOBS=4
+        labels: |
+          org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          org.opencontainers.image.revision=${{ github.sha }}
+          org.opencontainers.image.description=HPX (${{ inputs.hpx_ref }}) and the HPX engine of llama.cpp
+        tags: ${{ steps.refs.outputs.tags }}
+        cache-from: type=gha,scope=hpx-engine-image
+        push: true
+
+    - name: Summary
+      shell: bash
+      env:
+        TAGS: ${{ steps.refs.outputs.tags }}
+        HPX_REF: ${{ inputs.hpx_ref }}
+        HPX_COMMIT: ${{ steps.refs.outputs.hpx_commit }}
+      run: |
+        {
+          echo "HPX: $HPX_REF ($HPX_COMMIT)"
+          echo
+          echo "$TAGS" | sed 's/^/- /'
+        } >> "$GITHUB_STEP_SUMMARY"

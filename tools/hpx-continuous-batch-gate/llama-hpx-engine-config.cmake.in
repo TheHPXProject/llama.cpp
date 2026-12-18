@@ -1,0 +1,74 @@
+# Copyright (c) 2026 TheHPXProject
+#
+# SPDX-License-Identifier: BSL-1.0
+# Distributed under the Boost Software License, Version 1.0. (See accompanying
+# file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
+
+# The package of the HPX engine of an installed llama.cpp. It defines the
+# imported targets
+#
+# * llama-hpx-engine: the engine library, with HPX, llama and llama-common
+# * llama-common: the common part of llama.cpp (chat templates, sampling, ...)
+#
+# and takes llama (and through it ggml) from the package of llama.cpp, which is
+# installed into the same prefix.
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+set_and_check(
+  LLAMA_HPX_ENGINE_INCLUDE_DIR "@PACKAGE_LLAMA_HPX_ENGINE_INCLUDE_INSTALL_DIR@"
+)
+set_and_check(LLAMA_HPX_ENGINE_LIB_DIR "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+
+find_dependency(Threads)
+
+# the engine is built for the HPX it was compiled with; HPX_DIR, if set, should
+# point to that one
+find_dependency(HPX)
+
+# defines the imported target llama, which brings ggml along
+find_dependency(llama CONFIG HINTS "${LLAMA_HPX_ENGINE_LIB_DIR}/cmake/llama")
+
+if(NOT TARGET llama-common)
+  find_library(
+    llama_common_LIBRARY llama-common REQUIRED
+    HINTS "${LLAMA_HPX_ENGINE_LIB_DIR}"
+    NO_DEFAULT_PATH
+  )
+
+  # the headers of llama-common include those of the vendored libraries as
+  # <nlohmann/json.hpp> and so on
+  add_library(llama-common UNKNOWN IMPORTED)
+  set_target_properties(
+    llama-common
+    PROPERTIES
+      IMPORTED_LOCATION "${llama_common_LIBRARY}"
+      INTERFACE_INCLUDE_DIRECTORIES
+      "${LLAMA_HPX_ENGINE_INCLUDE_DIR}/common;${LLAMA_HPX_ENGINE_INCLUDE_DIR}/vendor"
+      INTERFACE_LINK_LIBRARIES "llama"
+      INTERFACE_COMPILE_FEATURES cxx_std_17
+  )
+endif()
+
+if(NOT TARGET llama-hpx-engine)
+  find_library(
+    llama_hpx_engine_LIBRARY llama-hpx-engine REQUIRED
+    HINTS "${LLAMA_HPX_ENGINE_LIB_DIR}"
+    NO_DEFAULT_PATH
+  )
+
+  add_library(llama-hpx-engine STATIC IMPORTED)
+  set_target_properties(
+    llama-hpx-engine
+    PROPERTIES IMPORTED_LOCATION "${llama_hpx_engine_LIBRARY}"
+               IMPORTED_LINK_INTERFACE_LANGUAGES CXX
+               INTERFACE_INCLUDE_DIRECTORIES "${LLAMA_HPX_ENGINE_INCLUDE_DIR}"
+               INTERFACE_LINK_LIBRARIES
+               "llama-common;llama;HPX::hpx;Threads::Threads"
+               INTERFACE_COMPILE_FEATURES cxx_std_17
+  )
+endif()
+
+check_required_components(llama-hpx-engine)

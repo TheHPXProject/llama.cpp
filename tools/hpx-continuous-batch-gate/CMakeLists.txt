@@ -34,6 +34,75 @@ if(LLAMA_TOOLS_INSTALL)
     install(TARGETS ${TARGET} RUNTIME)
 endif()
 
+# Installs the engine library, its headers, and a CMake package for it, so
+# that other projects can use the engine of an installed llama.cpp with
+#
+#   find_package(llama-hpx-engine CONFIG REQUIRED)
+#   target_link_libraries(<target> PRIVATE llama-hpx-engine)
+#
+# The engine needs llama-common, whose headers upstream llama.cpp does not
+# install. They are installed here together with the vendored headers they
+# include (nlohmann/json, sheredom/subprocess), into a directory of their own,
+# so that they can't collide with other headers in the same prefix. The
+# package is written by hand rather than with install(EXPORT): llama and ggml
+# are not part of any export set, the package of llama (llama-config.cmake)
+# defines them as imported targets instead, and so does the one here.
+if(LLAMA_TOOLS_INSTALL AND LLAMA_BUILD_COMMON)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    set(LLAMA_HPX_ENGINE_INCLUDE_INSTALL_DIR
+        ${CMAKE_INSTALL_INCLUDEDIR}/llama-hpx-engine)
+
+    set(LLAMA_HPX_ENGINE_CMAKE_INSTALL_DIR
+        ${CMAKE_INSTALL_LIBDIR}/cmake/llama-hpx-engine)
+
+    install(TARGETS llama-hpx-engine ARCHIVE)
+
+    # the public headers of the engine and those they include
+    install(FILES
+            engine.h
+            hpx_runtime.h
+            token_hash.h
+            trace.h
+            types.h
+        DESTINATION ${LLAMA_HPX_ENGINE_INCLUDE_INSTALL_DIR})
+
+    # the headers of llama-common keep their layout: the ones in jinja/ include
+    # "string.h" and so on of their own directory, which must not end up in
+    # the include path
+    install(DIRECTORY ${PROJECT_SOURCE_DIR}/common/
+        DESTINATION ${LLAMA_HPX_ENGINE_INCLUDE_INSTALL_DIR}/common
+        FILES_MATCHING
+            PATTERN "*.h"
+            PATTERN "*.hpp")
+
+    install(DIRECTORY
+            ${PROJECT_SOURCE_DIR}/vendor/nlohmann
+            ${PROJECT_SOURCE_DIR}/vendor/sheredom
+        DESTINATION ${LLAMA_HPX_ENGINE_INCLUDE_INSTALL_DIR}/vendor
+        FILES_MATCHING
+            PATTERN "*.h"
+            PATTERN "*.hpp")
+
+    configure_package_config_file(
+            ${CMAKE_CURRENT_SOURCE_DIR}/llama-hpx-engine-config.cmake.in
+            ${CMAKE_CURRENT_BINARY_DIR}/llama-hpx-engine-config.cmake
+        INSTALL_DESTINATION ${LLAMA_HPX_ENGINE_CMAKE_INSTALL_DIR}
+        PATH_VARS LLAMA_HPX_ENGINE_INCLUDE_INSTALL_DIR
+                  CMAKE_INSTALL_LIBDIR)
+
+    write_basic_package_version_file(
+            ${CMAKE_CURRENT_BINARY_DIR}/llama-hpx-engine-config-version.cmake
+        VERSION ${LLAMA_VERSION}
+        COMPATIBILITY SameMajorVersion)
+
+    install(FILES
+            ${CMAKE_CURRENT_BINARY_DIR}/llama-hpx-engine-config.cmake
+            ${CMAKE_CURRENT_BINARY_DIR}/llama-hpx-engine-config-version.cmake
+        DESTINATION ${LLAMA_HPX_ENGINE_CMAKE_INSTALL_DIR})
+endif()
+
 # M2e: minimal in-process smoke client. Proves the llama-hpx-engine
 # static library is usable from a non-gate consumer that only sees the
 # library's public headers. Built by default; intentionally not
