@@ -5,7 +5,7 @@
 # file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 
 # Builds the container image with HPX and the HPX engine of llama.cpp that the
-# CI of projects using the engine (e.g. TheHPXProject/hpx-blackhole-demo) builds
+# CI of projects using the engine (e.g. TheHPXProject/AccretiX) builds
 # and tests in, see .devops/hpx-engine.Dockerfile, and pushes it to
 # ghcr.io/thehpxproject/llama-hpx-engine.
 #
