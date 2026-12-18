@@ -22,7 +22,9 @@
 
 ARG BASE_IMAGE=stellargroup/build_env:17
 
-FROM ${BASE_IMAGE}
+# HPX alone is a stage of its own, so that its build can be cached apart from
+# that of llama.cpp
+FROM ${BASE_IMAGE} AS hpx
 
 # a branch, a tag or a commit of TheHPXProject/hpx
 ARG HPX_REF=master
@@ -63,10 +65,13 @@ RUN git init -q /tmp/hpx \
     && git -C /tmp/hpx rev-parse HEAD > /opt/hpx/HPX_COMMIT \
     && rm -rf /tmp/hpx /tmp/hpx-build
 
+FROM hpx AS engine
+
 # llama.cpp with the HPX engine, from the build context, which is mounted only
 # for this step so that the sources don't end up in the image. The libraries
 # are shared, as the package of the engine expects. GGML_NATIVE=OFF: the image
-# runs on other machines than the one it was built on.
+# runs on other machines than the one it was built on. The unified binary
+# (app/) needs the server, which isn't built.
 RUN --mount=type=bind,source=.,target=/src/llama.cpp \
     cmake -S /src/llama.cpp -B /tmp/llama-build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
@@ -80,6 +85,7 @@ RUN --mount=type=bind,source=.,target=/src/llama.cpp \
         -DLLAMA_TOOLS_INSTALL=ON \
         -DLLAMA_BUILD_HPX_CONTINUOUS_BATCH_GATE=ON \
         -DLLAMA_BUILD_SERVER=OFF \
+        -DLLAMA_BUILD_APP=OFF \
         -DLLAMA_BUILD_EXAMPLES=OFF \
         -DLLAMA_BUILD_TESTS=OFF \
         -DLLAMA_OPENSSL=OFF \

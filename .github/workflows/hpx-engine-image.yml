@@ -95,6 +95,20 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
 
+    # The stage with HPX first: its layers are cached even if llama.cpp fails
+    # to build after it
+    - name: Build HPX
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: .devops/hpx-engine.Dockerfile
+        target: hpx
+        build-args: |
+          HPX_REF=${{ steps.refs.outputs.hpx_commit }}
+          BUILD_JOBS=4
+        cache-from: type=gha,scope=hpx-engine-image-hpx
+        cache-to: type=gha,mode=max,scope=hpx-engine-image-hpx
+
     # Built and loaded first, so that the image is checked before it's pushed
     - name: Build
       uses: docker/build-push-action@v6
@@ -109,7 +123,9 @@ jobs:
           org.opencontainers.image.revision=${{ github.sha }}
           org.opencontainers.image.description=HPX (${{ inputs.hpx_ref }}) and the HPX engine of llama.cpp
         tags: ${{ steps.refs.outputs.tags }}
-        cache-from: type=gha,scope=hpx-engine-image
+        cache-from: |
+          type=gha,scope=hpx-engine-image-hpx
+          type=gha,scope=hpx-engine-image
         cache-to: type=gha,mode=max,scope=hpx-engine-image
         load: true
 
@@ -172,7 +188,9 @@ jobs:
           org.opencontainers.image.revision=${{ github.sha }}
           org.opencontainers.image.description=HPX (${{ inputs.hpx_ref }}) and the HPX engine of llama.cpp
         tags: ${{ steps.refs.outputs.tags }}
-        cache-from: type=gha,scope=hpx-engine-image
+        cache-from: |
+          type=gha,scope=hpx-engine-image-hpx
+          type=gha,scope=hpx-engine-image
         push: true
 
     - name: Summary
