@@ -47,7 +47,7 @@ jobs:
     timeout-minutes: 300
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
 
     # the builds of HPX and llama.cpp in Docker need more space than a runner
     # has free
@@ -76,7 +76,7 @@ jobs:
           hpx_commit=$HPX_REF
         fi
         # a ref like fix/x isn't a valid part of a tag
-        hpx_tag=$(echo "$HPX_REF" | tr -c 'A-Za-z0-9_.-\n' '-')
+        hpx_tag=$(echo "$HPX_REF" | tr -c 'A-Za-z0-9_.\n-' '-')
         llama_commit=$(git rev-parse --short=9 HEAD)
         echo "hpx_commit=$hpx_commit" >> "$GITHUB_OUTPUT"
         {
