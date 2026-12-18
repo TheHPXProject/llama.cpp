@@ -7,8 +7,9 @@
 # A build environment for projects that use the HPX engine of llama.cpp
 # (tools/hpx-continuous-batch-gate), for instance in their CI:
 #
-# * HPX, built from TheHPXProject/hpx at HPX_REF, with the distributed runtime
-#   and the TCP parcelport, installed into /opt/hpx (hpxrun.py in /opt/hpx/bin)
+# * HPX, built from TheHPXProject/hpx at HPX_REF, with the distributed runtime,
+#   the TCP parcelport and supervision (which projects use to watch localities
+#   that come and go), installed into /opt/hpx (hpxrun.py in /opt/hpx/bin)
 # * llama.cpp from the build context with the HPX engine, installed into
 #   /opt/llama-hpx-engine; find_package(llama-hpx-engine) gives the engine
 #
@@ -56,6 +57,7 @@ RUN git init -q /tmp/hpx \
         -DHPX_WITH_DISTRIBUTED_RUNTIME=ON \
         -DHPX_WITH_NETWORKING=ON \
         -DHPX_WITH_PARCELPORT_TCP=ON \
+        -DHPX_WITH_SUPERVISION=ON \
         -DHPX_WITH_FETCH_ASIO=ON \
         -DHPX_WITH_MALLOC=system \
         -DHPX_WITH_EXAMPLES=OFF \
