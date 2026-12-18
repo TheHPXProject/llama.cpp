@@ -10,6 +10,9 @@ find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
 
+option(LLAMA_BUILD_HPX_CONTINUOUS_BATCH_GATE
+       "Build the HPX continuous-batching engine" OFF)
+
 # tools
 
 if (EMSCRIPTEN)
@@ -46,4 +49,7 @@ else()
         add_subdirectory(tuning)
     endif()
     add_subdirectory(results)
+    if (LLAMA_BUILD_HPX_CONTINUOUS_BATCH_GATE)
+        add_subdirectory(hpx-continuous-batch-gate)
+    endif()
 endif()
