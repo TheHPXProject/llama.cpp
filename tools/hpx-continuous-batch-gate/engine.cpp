@@ -32,6 +32,33 @@
 
 namespace {
 
+// llama.cpp removed these two helpers when it introduced llama_batch_ext and
+// common_batch. The engine still builds its batches as llama_batch, so it
+// keeps its own copies until it moves to the new API.
+
+// Starts an empty batch, keeping its storage.
+void batch_clear(llama_batch & batch) {
+    batch.n_tokens = 0;
+}
+
+// Appends one token for the given sequences. The caller sized the batch with
+// llama_batch_init, so running out of rows is a programming error.
+void batch_add(llama_batch & batch, llama_token id, llama_pos pos,
+               const std::vector<llama_seq_id> & seq_ids, bool logits) {
+    GGML_ASSERT(batch.seq_id[batch.n_tokens] && "llama_batch size exceeded");
+
+    batch.token   [batch.n_tokens] = id;
+    batch.pos     [batch.n_tokens] = pos;
+    batch.n_seq_id[batch.n_tokens] = (int32_t) seq_ids.size();
+    for (size_t i = 0; i < seq_ids.size(); ++i) {
+        batch.seq_id[batch.n_tokens][i] = seq_ids[i];
+    }
+    batch.logits  [batch.n_tokens] = logits;
+
+    batch.n_tokens++;
+}
+
+
 using namespace token_hash;
 
 // ---- Phase 1 serving-overhead diagnostics --------------------------------
@@ -2527,7 +2554,7 @@ engine::iter_admission_result engine::iter_run_admissions(
 // defensively. No bail path.
 int32_t engine::iter_build_batch(int32_t iter, llama_batch & batch,
                                  std::vector<int32_t> & active_idx) {
-    common_batch_clear(batch);
+    batch_clear(batch);
     // M2f: walk the full slot set so admitted-into-idle slots get
     // picked up for prefill/decode. Initial active loops at engine
     // start (request_admitted trace, prefill batch build) still use
@@ -2581,7 +2608,7 @@ int32_t engine::iter_build_batch(int32_t iter, llama_batch & batch,
                 // logits=false and never have i_batch read (the sample
                 // loop skips this seq while !prefill_complete).
                 const bool final = (p == n - 1);
-                common_batch_add(batch, prompt[p],
+                batch_add(batch, prompt[p],
                                  /*pos=*/start + l,
                                  /*seq_ids=*/{seq.seq_id},
                                  /*logits=*/final);
@@ -2603,7 +2630,7 @@ int32_t engine::iter_build_batch(int32_t iter, llama_batch & batch,
             // No decode_row trace for prefill rows; Slice 4
             // owns admitted-prefill trace events.
         } else {
-            common_batch_add(batch, seq.last_token,
+            batch_add(batch, seq.last_token,
                              /*pos=*/seq.pos_next,
                              /*seq_ids=*/{seq.seq_id},
                              /*logits=*/true);
@@ -3070,7 +3097,7 @@ void engine::run_body() {
                                          /*n_seq_max=*/1);
 
     // ---- Prefill pass (one shared batch over all seqs) -------------
-    common_batch_clear(batch);
+    batch_clear(batch);
     for (int32_t s = 0; s < n_seqs; s++) {
         seq_state & seq = seqs_[s];
         // M1b: initial prefill reads the per-seq owned prompt vector
@@ -3085,7 +3112,7 @@ void engine::run_body() {
             static_cast<int32_t>(prompt.size());
         for (int32_t p = 0; p < n_seq_prompt; p++) {
             const bool last = (p == n_seq_prompt - 1);
-            common_batch_add(batch, prompt[p], /*pos=*/p,
+            batch_add(batch, prompt[p], /*pos=*/p,
                              /*seq_ids=*/{seq.seq_id}, /*logits=*/last);
             if (last) {
                 seq.i_batch = batch.n_tokens - 1;
