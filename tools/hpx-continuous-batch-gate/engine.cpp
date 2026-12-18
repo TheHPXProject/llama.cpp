@@ -4,10 +4,18 @@
 #include "trace.h"
 
 #include "common.h"
+#include "ggml-cpu.h"
 #include "llama.h"
 
 #include <hpx/hpx.hpp>
 #include <hpx/lcos_local/channel.hpp>
+#include <hpx/modules/resource_partitioner.hpp>
+#include <hpx/modules/topology.hpp>
+
+#if defined(__linux__)
+#include <sched.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -58,6 +66,52 @@ void batch_add(llama_batch & batch, llama_token id, llama_pos pos,
     batch.n_tokens++;
 }
 
+// llama.cpp creates its compute threads from the thread that decodes first,
+// an HPX worker thread here, and on Linux a new thread inherits the CPU
+// affinity of the thread that creates it. With HPX's binding, all of them
+// would share the core of that worker. So the engine gives llama.cpp a thread
+// pool of its own, with an explicit CPU mask: the processing units this
+// process may use, except those HPX's worker threads are bound to. If HPX
+// doesn't bind its workers (--hpx:bind=none), or binds them to all of them,
+// llama.cpp may use all.
+ggml_threadpool * attach_compute_threads(llama_context * ctx) {
+    const int n_threads = std::max(llama_n_threads(ctx), llama_n_threads_batch(ctx));
+    ggml_threadpool_params params = ggml_threadpool_params_default(n_threads);
+
+#if defined(__linux__)
+    // the processing units of the process: those of its main thread, which
+    // HPX doesn't bind
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(getpid(), sizeof(allowed), &allowed) == 0) {
+        const auto & rp = hpx::resource::get_partitioner();
+        const bool bound = !rp.get_affinity_data().affinities_disabled();
+        const std::size_t n_workers = hpx::get_os_thread_count();
+
+        bool any_free = false;
+        for (int cpu = 0; cpu < GGML_MAX_N_THREADS && cpu < CPU_SETSIZE; ++cpu) {
+            if (!CPU_ISSET(cpu, &allowed)) {
+                continue;
+            }
+            bool used = false;
+            for (std::size_t t = 0; bound && t != n_workers && !used; ++t) {
+                used = hpx::threads::test(rp.get_pu_mask(t), cpu);
+            }
+            params.cpumask[cpu] = !used;
+            any_free = any_free || !used;
+        }
+
+        // HPX uses all of them: share them rather than leave llama.cpp none
+        for (int cpu = 0; !any_free && cpu < GGML_MAX_N_THREADS && cpu < CPU_SETSIZE; ++cpu) {
+            params.cpumask[cpu] = CPU_ISSET(cpu, &allowed);
+        }
+    }
+#endif
+
+    ggml_threadpool * threadpool = ggml_threadpool_new(&params);
+    llama_attach_threadpool(ctx, threadpool, threadpool);
+    return threadpool;
+}
 
 using namespace token_hash;
 
@@ -795,7 +849,13 @@ external_release_handle engine::register_external_release_iter(int32_t K) {
 
 void engine::run() {
     result_.engine_task_count++;
+
+    // llama.cpp's compute threads, on the processing units HPX leaves free
+    ggml_threadpool * const threadpool = attach_compute_threads(ctx_);
     run_body();
+    llama_detach_threadpool(ctx_);
+    ggml_threadpool_free(threadpool);
+
     // Drain any unfulfilled promises so main's wait_all can never
     // deadlock if the decode loop bailed out early.
     for (size_t s = 0; s < promises_.size(); s++) {
