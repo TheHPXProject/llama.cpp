@@ -166,6 +166,14 @@ struct sampling_config {
     int32_t       top_k            = 0;
     float         top_p            = 1.0f;
     uint32_t      top_p_min_keep   = 1;
+    // A GBNF grammar the output must follow, with its rule "root", or
+    // empty for none. A grammar also works with greedy sampling: the
+    // request then gets a sampler chain of the grammar and greedy.
+    std::string   grammar;
+    // Tokens that are already a part of the output as far as the grammar is
+    // concerned, for instance the generation prompt of a chat template: they
+    // are fed to the grammar before the first token is sampled.
+    std::vector<llama_token> grammar_prefix;
 };
 
 // M7b: shared validation helper. Single source of truth for the

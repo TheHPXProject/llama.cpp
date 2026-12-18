@@ -330,6 +330,7 @@ llama_token argmax(const float * logits, int32_t n_vocab) {
 // pre-build check here still rejects invalid configs and admit_one
 // fails closed via result_.error.
 llama_sampler_ptr build_sampler_chain(const sampling_config & cfg,
+                                      const llama_vocab *     vocab,
                                       std::string &           err) {
     if (!validate_sampling_config(cfg, err)) {
         return llama_sampler_ptr{};
@@ -344,6 +345,27 @@ llama_sampler_ptr build_sampler_chain(const sampling_config & cfg,
         return llama_sampler_ptr{};
     }
     llama_sampler_ptr owner(chain);
+
+    // the grammar first, so that the others only choose among the tokens
+    // it allows
+    if (!cfg.grammar.empty()) {
+        llama_sampler * grammar =
+            llama_sampler_init_grammar(vocab, cfg.grammar.c_str(), "root");
+        if (grammar == nullptr) {
+            err = "the grammar of the request is not valid";
+            return llama_sampler_ptr{};
+        }
+        for (const llama_token token : cfg.grammar_prefix) {
+            llama_sampler_accept(grammar, token);
+        }
+        llama_sampler_chain_add(chain, grammar);
+    }
+
+    // greedy with a grammar: the most likely token it allows
+    if (cfg.mode == sampling_mode::greedy) {
+        llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+        return owner;
+    }
 
     if (cfg.top_k > 0) {
         llama_sampler_chain_add(
@@ -2199,9 +2221,11 @@ bool engine::admit_one(int32_t              reuse_seq,
     // two sampling sites in run_body() take the existing
     // `llama_get_logits_ith` + local argmax path bit-identically.
     rseq.sampler_chain.reset();
-    if (rseq.sampling.mode == sampling_mode::stochastic) {
+    if (rseq.sampling.mode == sampling_mode::stochastic ||
+        !rseq.sampling.grammar.empty()) {
         std::string       err;
-        llama_sampler_ptr chain = build_sampler_chain(rseq.sampling, err);
+        llama_sampler_ptr chain =
+            build_sampler_chain(rseq.sampling, vocab_, err);
         if (!chain) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),
