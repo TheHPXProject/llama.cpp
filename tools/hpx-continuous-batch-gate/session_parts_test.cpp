@@ -237,8 +237,10 @@ void run(uint32_t v_trans) {
     // property under test is wrong.
     session_part other = session_part_from_state(st, tokens, "s1", model, 5, 17);
     check(tag + "refuse_other_session_merge", throws([&] { session_parts_merge({parts[0], other}); }));
-    session_part other_tail = session_part_from_state(st, tokens, "s1", model, 17, 37);
-    check(tag + "refuse_other_session_append", throws([&] { session_seq_state_append(s1, {other_tail}); }));
+    // The engine's own state carries no session id, so the engine checks
+    // a part's session against the import; append can only refuse parts
+    // of different sessions given together.
+    check(tag + "refuse_other_session_append", throws([&] { session_seq_state_append(empty, {parts[0], other}); }));
 
     session_part other_model = session_part_from_state(st, tokens, "s0", model + 1, 5, 17);
     check(tag + "refuse_other_model_merge", throws([&] { session_parts_merge({parts[0], other_model}); }));
