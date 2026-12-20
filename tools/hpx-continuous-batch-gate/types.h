@@ -853,6 +853,10 @@ struct engine_result {
     // that never call them.
     int32_t        sessions_exported_count               = 0;
     int32_t        sessions_imported_count               = 0;
+    // Successful export_range calls and parts accepted by import_part /
+    // import_parts. Both 0 for runs that never call them.
+    int32_t        session_parts_exported_count          = 0;
+    int32_t        session_parts_imported_count          = 0;
     // Live Admission Slice 3: queue visibility + admission counters.
     // queued_count is sampled at engine start; waiting_queue_size_at_engine_end
     // is sampled at engine end. consumed = queued_count - end_size must

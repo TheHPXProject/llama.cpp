@@ -11,6 +11,7 @@ find_package(HPX REQUIRED)
 add_library(llama-hpx-engine STATIC
     engine.cpp
     hpx_runtime.cpp
+    session_parts.cpp
     trace.cpp)
 target_compile_features(llama-hpx-engine PUBLIC cxx_std_17)
 target_include_directories(llama-hpx-engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -37,6 +38,12 @@ target_link_libraries(${TARGET}
 if(LLAMA_TOOLS_INSTALL)
     install(TARGETS ${TARGET} RUNTIME)
 endif()
+
+# Unit test for the session range parts (session_parts.cpp): no model,
+# no HPX. Built by default; not installed.
+add_executable(llama-hpx-session-parts-test session_parts_test.cpp session_parts.cpp)
+target_compile_features(llama-hpx-session-parts-test PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-session-parts-test PRIVATE llama)
 
 # Installs the engine library, its headers, and a CMake package for it, so
 # that other projects can use the engine of an installed llama.cpp with
