@@ -1,5 +1,7 @@
 // Runs the threads of a graph as HPX threads, for GGML_HPX (see ggml-cpu.c)
 
+#include "ggml-cpu-hpx.h"
+
 #include <hpx/algorithm.hpp>
 #include <hpx/execution.hpp>
 #include <hpx/runtime_local/detail/runtime_local_fwd.hpp>
@@ -14,7 +16,7 @@
 // as they meet at barriers: each one is a chunk of its own. A caller outside
 // HPX gets an HPX thread first. Without a running HPX runtime, for instance in
 // llama.cpp's own tools, they are OS threads.
-extern "C" void ggml_hpx_parallel(int n_threads, void (*f)(void *, int), void * data) {
+void ggml_hpx_parallel(int n_threads, void (*f)(void *, int), void * data) {
     if (hpx::get_runtime_ptr() == nullptr) {
         std::vector<std::thread> threads;
         threads.reserve(n_threads - 1);
@@ -42,7 +44,7 @@ extern "C" void ggml_hpx_parallel(int n_threads, void (*f)(void *, int), void * 
     }
 }
 
-extern "C" void ggml_hpx_yield(void) {
+void ggml_hpx_yield(void) {
     if (hpx::threads::get_self_ptr() != nullptr) {
         hpx::this_thread::yield();
     } else {

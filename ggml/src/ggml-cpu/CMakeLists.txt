@@ -89,7 +89,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             find_package(HPX REQUIRED)
         endif()
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_HPX)
-        target_sources(${GGML_CPU_NAME} PRIVATE ggml-cpu/ggml-cpu-hpx.cpp)
+        target_sources(${GGML_CPU_NAME} PRIVATE ggml-cpu/ggml-cpu-hpx.cpp ggml-cpu/ggml-cpu-hpx.h)
         target_link_libraries(${GGML_CPU_NAME} PRIVATE HPX::hpx)
     endif()
 
