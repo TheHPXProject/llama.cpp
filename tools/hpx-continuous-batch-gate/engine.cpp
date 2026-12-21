@@ -74,6 +74,9 @@ void batch_add(llama_batch & batch, llama_token id, llama_pos pos,
 // process may use, except those HPX's worker threads are bound to. If HPX
 // doesn't bind its workers (--hpx:bind=none), or binds them to all of them,
 // llama.cpp may use all.
+//
+// With GGML_HPX, llama.cpp's compute threads are HPX threads and the mask isn't
+// used: they run on HPX's worker threads, with HPX's binding.
 ggml_threadpool * attach_compute_threads(llama_context * ctx) {
     const int n_threads = std::max(llama_n_threads(ctx), llama_n_threads_batch(ctx));
     ggml_threadpool_params params = ggml_threadpool_params_default(n_threads);

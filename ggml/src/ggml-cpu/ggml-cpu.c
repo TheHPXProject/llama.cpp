@@ -43,6 +43,17 @@
 #include <omp.h>
 #endif
 
+// OpenMP or HPX starts the threads of a graph, so ggml has no threads of its own
+#if defined(GGML_USE_OPENMP) || defined(GGML_USE_HPX)
+#define GGML_USE_FORK_JOIN
+#endif
+
+#if defined(GGML_USE_HPX)
+// see ggml-cpu-hpx.cpp
+void ggml_hpx_parallel(int n_threads, void (*f)(void *, int), void * data);
+void ggml_hpx_yield(void);
+#endif
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
@@ -521,7 +532,7 @@ struct ggml_threadpool {
 
 // Per-thread state
 struct ggml_compute_state {
-#ifndef GGML_USE_OPENMP
+#if !defined(GGML_USE_FORK_JOIN)
     ggml_thread_t thrd;
     int  last_graph;
     bool pending;
@@ -612,9 +623,21 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     }
 
     // wait for other threads
+#if defined(GGML_USE_HPX)
+    // Two of them can be on the same worker thread of HPX: one that waits here
+    // lets the other run from time to time.
+    for (int spins = 1; atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed; ++spins) {
+        if (spins % 1024 == 0) {
+            ggml_hpx_yield();
+        } else {
+            ggml_thread_cpu_relax();
+        }
+    }
+#else
     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
         ggml_thread_cpu_relax();
     }
+#endif
 
     // exit barrier (full seq-cst fence)
     // TSAN doesn't support standalone fence yet, we use a dummy read-modify-write instead
@@ -2940,7 +2963,7 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
 
     const int n_threads = threadpool->n_threads;
 
-#ifndef GGML_USE_OPENMP
+#if !defined(GGML_USE_FORK_JOIN)
     struct ggml_compute_state* workers = threadpool->workers;
 
     ggml_mutex_lock(&threadpool->mutex);
@@ -2959,14 +2982,14 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
 
     ggml_mutex_destroy(&threadpool->mutex);
     ggml_cond_destroy(&threadpool->cond);
-#endif // GGML_USE_OPENMP
+#endif // GGML_USE_FORK_JOIN
 
     const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
     ggml_aligned_free(threadpool->workers, workers_size);
     ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
 }
 
-#ifndef GGML_USE_OPENMP
+#if !defined(GGML_USE_FORK_JOIN)
 // pause/resume must be called under mutex
 static void ggml_threadpool_pause_locked(struct ggml_threadpool * threadpool) {
     GGML_PRINT_DEBUG("Pausing threadpool\n");
@@ -2982,7 +3005,7 @@ static void ggml_threadpool_resume_locked(struct ggml_threadpool * threadpool) {
 #endif
 
 void ggml_threadpool_pause(struct ggml_threadpool * threadpool) {
-#ifndef GGML_USE_OPENMP
+#if !defined(GGML_USE_FORK_JOIN)
     ggml_mutex_lock(&threadpool->mutex);
     if (!threadpool->pause) {
        ggml_threadpool_pause_locked(threadpool);
@@ -2994,7 +3017,7 @@ void ggml_threadpool_pause(struct ggml_threadpool * threadpool) {
 }
 
 void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
-#ifndef GGML_USE_OPENMP
+#if !defined(GGML_USE_FORK_JOIN)
     ggml_mutex_lock(&threadpool->mutex);
     if (threadpool->pause) {
        ggml_threadpool_resume_locked(threadpool);
@@ -3323,7 +3346,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         /*.use_ref    =*/ cplan->use_ref,
     };
 
-#ifdef GGML_USE_OPENMP
+#if defined(GGML_USE_FORK_JOIN)
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p\n", state->ith, (const void *)cplan);
 #else
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
@@ -3361,7 +3384,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
     }
 
-#ifdef GGML_USE_OPENMP
+#if defined(GGML_USE_FORK_JOIN)
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p\n", state->ith, (const void *)cplan);
 #else
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
@@ -3376,7 +3399,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     return 0;
 }
 
-#ifndef GGML_USE_OPENMP
+#if defined(GGML_USE_HPX)
+static void ggml_graph_compute_thread_hpx(void * data, int ith) {
+    struct ggml_threadpool * threadpool = (struct ggml_threadpool *) data;
+    ggml_graph_compute_thread(&threadpool->workers[ith]);
+}
+#endif
+
+#if !defined(GGML_USE_FORK_JOIN)
 
 // check if thread is ready to proceed (exit from polling or sleeping)
 // returns true if loops should exit, sets state->pending to indicate new work
@@ -3512,7 +3542,7 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
     ggml_mutex_unlock(&threadpool->mutex);
 }
 
-#endif // GGML_USE_OPENMP
+#endif // GGML_USE_FORK_JOIN
 
 static struct ggml_threadpool * ggml_threadpool_new_impl(
     struct ggml_threadpool_params * tpp,
@@ -3550,14 +3580,14 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
 
     threadpool->workers = workers;
 
-#ifdef GGML_USE_OPENMP
+#if defined(GGML_USE_FORK_JOIN)
     int32_t cpumask_iter = 0;
 
     // Compute CPU masks for each thread
     for (int j = 0; j < tpp->n_threads; j++) {
         ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
     }
-#else // GGML_USE_OPENMP
+#else // GGML_USE_FORK_JOIN
     ggml_mutex_init(&threadpool->mutex);
     ggml_cond_init(&threadpool->cond);
 
@@ -3582,7 +3612,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
             ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
         }
     }
-#endif // GGML_USE_OPENMP
+#endif // GGML_USE_FORK_JOIN
 
     return threadpool;
 }
@@ -3641,6 +3671,18 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         }
     } else {
         atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
+        ggml_graph_compute_thread(&threadpool->workers[0]);
+    }
+#elif defined(GGML_USE_HPX)
+    // as with OpenMP, but on HPX's worker threads
+    if (n_threads > threadpool->n_threads) {
+        GGML_LOG_WARN("cplan requested more threads (%d) than available (%d)\n", n_threads, threadpool->n_threads);
+        n_threads = threadpool->n_threads;
+    }
+    atomic_store_explicit(&threadpool->n_graph, n_threads, memory_order_relaxed);
+    if (n_threads > 1) {
+        ggml_hpx_parallel(n_threads, ggml_graph_compute_thread_hpx, threadpool);
+    } else {
         ggml_graph_compute_thread(&threadpool->workers[0]);
     }
 #else
