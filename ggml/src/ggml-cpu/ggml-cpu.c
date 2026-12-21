@@ -49,9 +49,7 @@
 #endif
 
 #if defined(GGML_USE_HPX)
-// see ggml-cpu-hpx.cpp
-void ggml_hpx_parallel(int n_threads, void (*f)(void *, int), void * data);
-void ggml_hpx_yield(void);
+#include "ggml-cpu-hpx.h"
 #endif
 
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
