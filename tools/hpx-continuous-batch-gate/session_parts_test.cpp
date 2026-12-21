@@ -199,6 +199,22 @@ void run(uint32_t v_trans) {
     const std::vector<uint8_t> step2 = session_seq_state_append(s1, {parts[2]});
     check(tag + "stepwise_same", step2 == rebuilt);
 
+    // A state that holds only a range of the session, as
+    // llama_state_seq_get_data_range returns it.
+    std::vector<int> some;
+    for (int i = 12; i < 17; i++) some.push_back(i);
+    for (int i = 5; i < 12; i++) some.push_back(i);
+    const std::vector<uint8_t> range = make_state(sh, some);
+    const session_seq_state    sr    = session_seq_state_parse(range.data(), range.size(), sh.n_head_kv);
+    check(tag + "range_state_same_part",
+          same_part(session_part_from_state(sr, tokens, "s0", model, 5, 17), parts[1]));
+    check(tag + "range_state_inner",
+          same_part(session_part_from_state(sr, tokens, "s0", model, 7, 13),
+                    session_part_from_state(st, tokens, "s0", model, 7, 13)));
+    check(tag + "refuse_range_state_before", throws([&] { session_part_from_state(sr, tokens, "s0", model, 4, 17); }));
+    check(tag + "refuse_range_state_after", throws([&] { session_part_from_state(sr, tokens, "s0", model, 5, 18); }));
+    check(tag + "refuse_no_cells", throws([&] { session_part_from_state(empty, tokens, "s0", model, 0, 5); }));
+
     // Refusals.
     check(tag + "refuse_gap", throws([&] { session_seq_state_append(empty, {parts[0], parts[2]}); }));
     check(tag + "refuse_not_from_zero", throws([&] { session_seq_state_append(empty, {parts[1]}); }));

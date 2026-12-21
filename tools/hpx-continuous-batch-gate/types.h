@@ -627,6 +627,8 @@ struct session_snapshot {
     std::string              session_id;
     std::vector<llama_token> tokens;
     std::vector<uint8_t>     kv;
+    // Time the exporting engine's task spent on this snapshot.
+    int64_t                  engine_us = 0;
 };
 
 // ---- M5a: cancel_token ------------------------------------------------

@@ -96,6 +96,9 @@ struct session_part_header {
 struct session_part {
     session_part_header  header;
     std::vector<uint8_t> payload;
+    // Time the exporting engine's task spent on this part. Local to the
+    // process that exported it: not part of the wire format, not checked.
+    int64_t              engine_us = 0;
 };
 
 // FNV-1a 64 over bytes, continuing from `h`.
@@ -143,8 +146,9 @@ std::vector<llama_token> session_part_tokens(const session_part & part);
 session_part session_parts_merge(const std::vector<session_part> & parts);
 
 // ---- llama.cpp sequence state ----------------------------------------
-// The output of llama_state_seq_get_data for one sequence, indexed in
-// place (no copy of the KV data). Cells are kept in llama.cpp's order;
+// The output of llama_state_seq_get_data or
+// llama_state_seq_get_data_range for one sequence, indexed in place (no
+// copy of the KV data). Cells are kept in llama.cpp's order;
 // by_pos lists them in position order.
 struct session_seq_state {
     const uint8_t *        data     = nullptr;
@@ -165,9 +169,10 @@ struct session_seq_state {
 session_seq_state session_seq_state_parse(const uint8_t * data, size_t n,
                                           uint32_t n_head_kv);
 
-// A part for positions [from, to) of a session whose state is `st` and
-// whose tokens are `tokens`. The state must hold exactly one cell per
-// position 0 .. tokens.size()-1. Throws std::runtime_error otherwise.
+// A part for positions [from, to) of a session whose tokens are
+// `tokens`. `st` is the state of the whole session or of a range that
+// covers [from, to): it must hold exactly one cell for every position
+// from its lowest to its highest. Throws std::runtime_error otherwise.
 session_part session_part_from_state(const session_seq_state &        st,
                                      const std::vector<llama_token> & tokens,
                                      const std::string &              session_id,

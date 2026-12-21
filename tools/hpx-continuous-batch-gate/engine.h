@@ -407,7 +407,10 @@ public:
     // resident. The future holds an exception for an empty range, `to`
     // past the session's tokens, a session that is not resident here,
     // or a model the format does not support. export_range(id, 0, n)
-    // holds the whole session.
+    // holds the whole session. The engine task only copies the cells of
+    // [from, to) out of the KV cache, so decoding waits for the size of
+    // the range, not of the session; the part is built and checksummed
+    // on another HPX task, in the caller's pool.
     hpx::future<session_part> export_range(std::string session_id,
                                            uint32_t from, uint32_t to);
 
@@ -430,8 +433,10 @@ public:
     // where the session ends (a gap or an overlap) or does not continue
     // the session's tokens; its size or a checksum is wrong; its format
     // version is unknown; or the session changed here since the last
-    // part (a request used it, or it was evicted). Requires slots
-    // created through initial_idle_slots.
+    // part (a request used it, or it was evicted). One exception: if
+    // llama.cpp itself rejects a part that passed these checks and then
+    // also the session's previous state, the session is evicted and the
+    // error says so. Requires slots created through initial_idle_slots.
     hpx::future<void> import_part(std::string session_id, session_part part);
 
     // import_parts: begin_import with parts[0]'s header, then every part
@@ -661,6 +666,19 @@ private:
         session_op   = 4,
     };
     // One session export or import call.
+    // What the engine task hands over for export_range: the state of the
+    // cells [from, to) and what the part's header needs.
+    struct range_state {
+        std::string              session_id;
+        std::vector<llama_token> tokens;  // the whole session's
+        std::vector<uint8_t>     bytes;   // llama_state_seq_get_data_range
+        uint32_t                 from      = 0;
+        uint32_t                 to        = 0;
+        uint32_t                 n_head_kv = 0;
+        uint64_t                 model_id  = 0;
+        int64_t                  engine_us = 0;
+    };
+    static session_part build_part(range_state r);
     enum class session_op_kind : uint8_t {
         export_session = 0,
         import_session = 1,
@@ -679,7 +697,7 @@ private:
         std::vector<session_part>      parts;       // import_parts
         bool                           begin = false;  // import_parts: begin first
         hpx::promise<session_snapshot> exported;        // export_session
-        hpx::promise<session_part>     range_exported;  // export_range
+        hpx::promise<range_state>      range_exported;  // export_range
         hpx::promise<void>             done;            // all other kinds
     };
     // An import from parts in progress: what begin_import accepted and
@@ -720,8 +738,9 @@ private:
     void fail_session_op(session_op_msg & op, std::exception_ptr err);
     session_snapshot export_resident(const std::string & session_id);
     void import_resident(session_snapshot snapshot, llama_memory_t mem);
-    session_part export_range_resident(const std::string & session_id,
-                                       uint32_t from, uint32_t to);
+    range_state export_range_resident(const std::string & session_id,
+                                      uint32_t from, uint32_t to,
+                                      llama_memory_t mem);
     void begin_import_resident(const std::string &         session_id,
                                const session_part_header & header);
     void import_parts_resident(const std::string &       session_id,

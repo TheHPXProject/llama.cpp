@@ -470,11 +470,11 @@ session_seq_state session_seq_state_parse(const uint8_t * data, size_t n, uint32
 
 namespace {
 
-// True if the state holds exactly one cell per position 0 .. n-1.
-bool one_cell_per_position(const session_seq_state & st, size_t n) {
-    if (st.n_cells != n) return false;
-    for (size_t i = 0; i < n; i++) {
-        if (st.cell_pos[st.by_pos[i]] != static_cast<llama_pos>(i)) return false;
+// True if the state holds exactly one cell for each of its n_cells
+// positions first, first + 1, ...
+bool one_cell_per_position(const session_seq_state & st, llama_pos first) {
+    for (size_t i = 0; i < st.n_cells; i++) {
+        if (st.cell_pos[st.by_pos[i]] != first + static_cast<llama_pos>(i)) return false;
     }
     return true;
 }
@@ -491,9 +491,15 @@ session_part session_part_from_state(const session_seq_state &        st,
     if (to > tokens.size()) {
         bad("range ends at " + std::to_string(to) + ", the session has " + std::to_string(tokens.size()) + " tokens");
     }
-    if (!st.has_layout || !one_cell_per_position(st, tokens.size())) {
-        bad("the KV cells are not one per token position");
+    if (!st.has_layout) bad("the state holds no cells");
+    const llama_pos first = st.cell_pos[st.by_pos[0]];
+    if (first < 0 || !one_cell_per_position(st, first)) bad("the KV cells are not one per token position");
+    if (uint32_t(first) > from || size_t(first) + st.n_cells < to || size_t(first) + st.n_cells > tokens.size()) {
+        bad("the state does not cover the range");
     }
+    // by_pos index of position p: p - first.
+    const uint32_t lo = from - uint32_t(first);
+    const uint32_t hi = to - uint32_t(first);
 
     session_part part;
     session_part_header & h = part.header;
@@ -513,16 +519,16 @@ session_part session_part_from_state(const session_seq_state &        st,
 
     for (uint32_t i = from; i < to; i++) put_u32(part.payload, static_cast<uint32_t>(tokens[i]));
     for (size_t l = 0; l < L.n_layer; l++) {
-        for (uint32_t i = from; i < to; i++) {
+        for (uint32_t i = lo; i < hi; i++) {
             put_bytes(part.payload, st.data + st.k_off[l] + size_t(st.by_pos[i]) * k_row, k_row);
         }
         if (!L.v_trans) {
-            for (uint32_t i = from; i < to; i++) {
+            for (uint32_t i = lo; i < hi; i++) {
                 put_bytes(part.payload, st.data + st.v_off[l] + size_t(st.by_pos[i]) * v_pos, v_pos);
             }
         } else {
             for (size_t j = 0; j < n_embd_v; j++) {
-                for (uint32_t i = from; i < to; i++) {
+                for (uint32_t i = lo; i < hi; i++) {
                     const size_t cell = st.by_pos[i];
                     put_bytes(part.payload, st.data + st.v_off[l] + (j * st.n_cells + cell) * v_el, v_el);
                 }
@@ -538,7 +544,7 @@ std::vector<uint8_t> session_seq_state_append(const session_seq_state &         
     if (parts.empty()) bad("no parts to append");
     if (base.n_stream == 0) bad("base state has no streams");
     const uint32_t n_base = base.n_cells;
-    if (n_base != 0 && !one_cell_per_position(base, n_base)) bad("the KV cells are not one per token position");
+    if (n_base != 0 && !one_cell_per_position(base, 0)) bad("the KV cells are not one per token position");
 
     const session_kv_layout & L = parts[0].header.layout;
     if (base.has_layout && base.layout != L) bad("the part's KV layout differs from the session's");

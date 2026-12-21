@@ -157,6 +157,9 @@ public:
     // llama_kv_cache specific API
     //
 
+    // state_write() restricted to the cells with positions in [p0, p1)
+    void state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;

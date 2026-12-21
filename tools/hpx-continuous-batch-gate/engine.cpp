@@ -892,9 +892,22 @@ hpx::future<session_part> engine::export_range(
     im.session->session_id = std::move(session_id);
     im.session->from       = from;
     im.session->to         = to;
-    hpx::future<session_part> fut = im.session->range_exported.get_future();
+    hpx::future<range_state> fut = im.session->range_exported.get_future();
     inbox_chan_.set(std::move(im));
-    return fut;
+    // Runs in the caller's pool, not on the engine task. Does not touch
+    // the engine.
+    return hpx::async([fut = std::move(fut)]() mutable {
+        return build_part(fut.get());
+    });
+}
+
+session_part engine::build_part(range_state r) {
+    const session_seq_state st = session_seq_state_parse(
+        r.bytes.data(), r.bytes.size(), r.n_head_kv);
+    session_part part = session_part_from_state(
+        st, r.tokens, r.session_id, r.model_id, r.from, r.to);
+    part.engine_us = r.engine_us;
+    return part;
 }
 
 hpx::future<void> engine::begin_import(
@@ -2266,19 +2279,22 @@ void engine::apply_session_ops(llama_memory_t mem) {
         session_op_msg op = std::move(staged_session_ops_.front());
         staged_session_ops_.pop_front();
         session_snapshot   snap;
-        session_part       part;
+        range_state        range;
         std::exception_ptr err;
+        const int64_t      t0 = now_us();
         try {
             switch (op.kind) {
                 case session_op_kind::export_session:
                     snap = export_resident(op.snapshot.session_id);
+                    snap.engine_us = now_us() - t0;
                     break;
                 case session_op_kind::import_session:
                     import_resident(std::move(op.snapshot), mem);
                     break;
                 case session_op_kind::export_range:
-                    part = export_range_resident(op.session_id, op.from,
-                                                 op.to);
+                    range = export_range_resident(op.session_id, op.from,
+                                                  op.to, mem);
+                    range.engine_us = now_us() - t0;
                     break;
                 case session_op_kind::begin_import:
                     begin_import_resident(op.session_id, op.header);
@@ -2301,7 +2317,7 @@ void engine::apply_session_ops(llama_memory_t mem) {
                 op.exported.set_value(std::move(snap));
                 break;
             case session_op_kind::export_range:
-                op.range_exported.set_value(std::move(part));
+                op.range_exported.set_value(std::move(range));
                 break;
             default:
                 op.done.set_value();
@@ -2383,8 +2399,9 @@ uint64_t engine::model_id() {
     return *model_id_;
 }
 
-session_part engine::export_range_resident(const std::string & session_id,
-                                           uint32_t from, uint32_t to) {
+engine::range_state engine::export_range_resident(
+    const std::string & session_id, uint32_t from, uint32_t to,
+    llama_memory_t mem) {
     const std::string unsupported =
         session_model_unsupported(llama_get_model(ctx_));
     if (!unsupported.empty()) {
@@ -2407,16 +2424,37 @@ session_part engine::export_range_resident(const std::string & session_id,
                                  " is past the session's " +
                                  std::to_string(n) + " tokens");
     }
-    const std::vector<uint8_t> bytes = seq_state_bytes(rs.seq_id);
-    const session_seq_state    st    = parse_own_state(bytes);
-    session_part part = session_part_from_state(
-        st, rs.resident_tokens, session_id, model_id(), from, to);
+    if (llama_memory_seq_pos_min(mem, rs.seq_id) != 0
+     || static_cast<size_t>(llama_memory_seq_pos_max(mem, rs.seq_id) + 1) != n) {
+        throw std::runtime_error(
+            "export_range: the KV cache does not hold the session's " +
+            std::to_string(n) + " tokens");
+    }
+
+    range_state r;
+    const auto p0 = static_cast<llama_pos>(from);
+    const auto p1 = static_cast<llama_pos>(to);
+    r.bytes.resize(llama_state_seq_get_size_range(ctx_, rs.seq_id, p0, p1));
+    const size_t written = llama_state_seq_get_data_range(
+        ctx_, r.bytes.data(), r.bytes.size(), rs.seq_id, p0, p1);
+    if (written == 0 || written != r.bytes.size()) {
+        throw std::runtime_error(
+            "export_range: llama_state_seq_get_data_range failed for " +
+            session_id);
+    }
+    parse_own_state(r.bytes);  // indexes only; learns the KV layout
+    r.session_id = session_id;
+    r.tokens     = rs.resident_tokens;
+    r.from       = from;
+    r.to         = to;
+    r.n_head_kv  = static_cast<uint32_t>(
+        llama_model_n_head_kv(llama_get_model(ctx_)));
+    r.model_id   = model_id();
     result_.session_parts_exported_count++;
     trace::event("session_range_exported seq=%d session=%s from=%u to=%u "
                  "bytes=%zu",
-                 rs.seq_id, session_id.c_str(), from, to,
-                 part.payload.size());
-    return part;
+                 rs.seq_id, session_id.c_str(), from, to, r.bytes.size());
+    return r;
 }
 
 void engine::begin_import_resident(const std::string &         session_id,
