@@ -81,6 +81,18 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         target_link_libraries(${GGML_CPU_NAME} PRIVATE ${GGML_OPENMP_TARGET_C} ${GGML_OPENMP_TARGET_CXX})
     endif()
 
+    if (GGML_HPX)
+        if (GGML_OPENMP_ENABLED)
+            message(FATAL_ERROR "GGML_HPX needs GGML_OPENMP=OFF")
+        endif()
+        if (NOT TARGET HPX::hpx)
+            find_package(HPX REQUIRED)
+        endif()
+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_HPX)
+        target_sources(${GGML_CPU_NAME} PRIVATE ggml-cpu/ggml-cpu-hpx.cpp)
+        target_link_libraries(${GGML_CPU_NAME} PRIVATE HPX::hpx)
+    endif()
+
     if (GGML_LLAMAFILE)
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_LLAMAFILE)
 
