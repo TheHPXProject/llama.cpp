@@ -3380,6 +3380,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
         }
+
+#if defined(GGML_USE_HPX)
+        // Lets other HPX threads run between the nodes, also with one thread,
+        // whose barrier doesn't wait: the threads of a graph can take all
+        // worker threads of HPX, which also runs the heartbeat of supervision.
+        ggml_hpx_yield();
+#endif
     }
 
 #if defined(GGML_USE_FORK_JOIN)
