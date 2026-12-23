@@ -16,6 +16,10 @@ target_compile_features(llama-hpx-engine PUBLIC cxx_std_17)
 target_include_directories(llama-hpx-engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(llama-hpx-engine
     PUBLIC llama-common llama HPX::hpx ${CMAKE_THREAD_LIBS_INIT})
+# The engine is a static library, also with BUILD_SHARED_LIBS, so it has to be
+# position independent to be linked into a shared library of the program that
+# uses it (AccretiX links it into its library of the agents).
+set_target_properties(llama-hpx-engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Gate executable: CLI parsing, scripted external submitter, validation
 # driver, and the gate's main(). Gate-only sources stay out of the
