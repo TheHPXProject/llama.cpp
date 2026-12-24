@@ -25,7 +25,6 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
-#include <array>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -251,20 +250,16 @@ namespace ggml_tensix {
                 return const_cast<std::uint8_t*>(it->second.data()) + offset;
             }
 
-            // A host tensor like t (type, shape, strides), its bytes copied
-            // out of the emulated memory into storage. A view keeps its
-            // strides: the copy covers ggml_nbytes from its first byte.
-            ggml_tensor* copy_out(ggml_context* ctx, ggml_tensor const* t,
-                std::vector<std::uint8_t>& storage) const
+            // A host tensor like t (type, shape, strides) on the emulated
+            // memory itself: the emulated memory is host memory, so the CPU
+            // backend works on it in place, without copies. A view keeps its
+            // strides; host() checks that its ggml_nbytes lie in one buffer.
+            ggml_tensor* host_tensor(ggml_context* ctx, ggml_tensor const* t) const
             {
                 ggml_tensor* const c = ggml_new_tensor(ctx, t->type, GGML_MAX_DIMS, t->ne);
                 std::memcpy(c->nb, t->nb, sizeof(c->nb));
                 std::memcpy(c->name, t->name, sizeof(c->name));
-                std::size_t const n = ggml_nbytes(t);
-                storage.resize(n);
-                if (n != 0)
-                    std::memcpy(storage.data(), host(address_of(t->data), n), n);
-                c->data = storage.data();
+                c->data = host(address_of(t->data), ggml_nbytes(t));
                 return c;
             }
 
@@ -281,37 +276,26 @@ namespace ggml_tensix {
                 if (ctx == nullptr)
                     throw std::runtime_error("ggml-tensix: ggml_init failed");
 
-                std::array<std::vector<std::uint8_t>, GGML_MAX_SRC + 1> storage;
                 try
                 {
-                    // the inputs, then the output: its old content too, as
-                    // an operation may write only part of it (SET_ROWS into
-                    // the KV cache)
-                    std::array<ggml_tensor*, GGML_MAX_SRC> srcs = {};
-                    for (int i = 0; i != GGML_MAX_SRC; ++i)
-                    {
-                        if (node->src[i] != nullptr)
-                            srcs[i] = copy_out(ctx, node->src[i], storage[i]);
-                    }
-                    ggml_tensor* const dst =
-                        copy_out(ctx, node, storage[GGML_MAX_SRC]);
+                    // the node again, on host tensors over the same bytes;
+                    // an operation that writes only part of its output
+                    // (SET_ROWS into the KV cache) keeps the rest as it is
+                    ggml_tensor* const dst = host_tensor(ctx, node);
                     dst->op = node->op;
                     std::memcpy(dst->op_params, node->op_params, sizeof(dst->op_params));
                     dst->flags = node->flags;
                     for (int i = 0; i != GGML_MAX_SRC; ++i)
-                        dst->src[i] = srcs[i];
+                    {
+                        if (node->src[i] != nullptr)
+                            dst->src[i] = host_tensor(ctx, node->src[i]);
+                    }
 
                     ggml_cgraph* const graph = ggml_new_graph(ctx);
                     ggml_build_forward_expand(graph, dst);
                     if (ggml_backend_graph_compute(cpu_, graph) != GGML_STATUS_SUCCESS)
                         throw std::runtime_error(
                             "ggml-tensix: the CPU backend failed an operation");
-
-                    // the result back into the emulated memory
-                    std::size_t const n = ggml_nbytes(node);
-                    if (n != 0)
-                        std::memcpy(host(address_of(node->data), n),
-                            storage[GGML_MAX_SRC].data(), n);
                 }
                 catch (...)
                 {
