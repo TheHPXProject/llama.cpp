@@ -10,7 +10,6 @@
 //   r1       : P1="Hello, my name is", session_id="sess-A", budget 8
 //              -> completes, slot kept resident.
 //   baseline : P2 (no session) on the OTHER idle slot -> FULL prefill.
-//              This is the correctness reference for P2.
 //   r2       : P2, session_id="sess-A" -> exact-reuse onto r1's resident
 //              slot (prefix prefill skipped, suffix prefilled).
 //
@@ -26,8 +25,15 @@
 //   - exactly one reuse (session_reuse_admitted_count == 1) and the
 //     skipped prefix length == the resident length (> 0): prefix prefill
 //     was genuinely skipped, not re-done.
-//   - r2 output == baseline output (hash + n_decoded): exact reuse
-//     matches full prefill.
+//   - r1 and r2 output == a reference computed with plain llama.cpp
+//     calls on a fresh context in the same batch shapes: P1 in one batch,
+//     r1's tokens one at a time, then the suffix in one batch. This checks
+//     that the kept KV is exactly what that computation leaves.
+//   - r2 against the baseline is only reported. Kernels whose results
+//     depend on the number of rows (on CPU those of Q4_K weights, about
+//     0.3 to 0.5 in the logits) can make a prefill of P2 in one batch
+//     pick other tokens than the same tokens computed in pieces; batch-
+//     invariant ones (Q8_0) give the same tokens.
 //   - teardown clears the resident KV (residual_kv_ok == true).
 //
 // n_seq_max=2 (not 1): in Slice 3 there is no eviction, so r1's resident
@@ -276,22 +282,64 @@ int main(int argc, char ** argv) {
             return fail_and_cleanup("skipped prefix tokens not > 0");
         }
 
-        // exact reuse must match the full-prefill baseline output.
-        if (r2.n_decoded != rb.n_decoded) {
-            char buf[200];
-            std::snprintf(buf, sizeof(buf),
-                "r2 n_decoded=%d != baseline n_decoded=%d",
-                r2.n_decoded, rb.n_decoded);
-            return fail_and_cleanup(buf);
+        // The reference: the computation of r1 and r2 in their batch
+        // shapes, without the engine, greedy as the engine samples here.
+        std::vector<llama_token> ref_r1;
+        std::vector<llama_token> ref_r2;
+        {
+            llama_context * ref_ctx = llama_init_from_model(model, ctx_params);
+            if (ref_ctx == nullptr) {
+                return fail_and_cleanup("reference context create failed");
+            }
+            bool decoded = true;
+            auto decode_greedy = [&](const std::vector<llama_token> & tokens,
+                                     llama_pos pos0) -> llama_token {
+                llama_batch b = llama_batch_init(
+                    static_cast<int32_t>(tokens.size()), 0, 1);
+                for (size_t i = 0; i < tokens.size(); i++) {
+                    b.token[i]     = tokens[i];
+                    b.pos[i]       = pos0 + static_cast<llama_pos>(i);
+                    b.n_seq_id[i]  = 1;
+                    b.seq_id[i][0] = 0;
+                    b.logits[i]    = i + 1 == tokens.size();
+                }
+                b.n_tokens = static_cast<int32_t>(tokens.size());
+                decoded = decoded && llama_decode(ref_ctx, b) == 0;
+                llama_batch_free(b);
+                const float * logits = llama_get_logits_ith(ref_ctx, -1);
+                return static_cast<llama_token>(
+                    std::max_element(logits, logits + n_vocab) - logits);
+            };
+            // the first token comes from the batch, the others one at a
+            // time; the last one is sampled but not decoded. An end of
+            // generation ends it and isn't kept, as in the engine.
+            auto generate = [&](const std::vector<llama_token> & first,
+                                llama_pos pos) {
+                std::vector<llama_token> out;
+                llama_token next = decode_greedy(first, pos);
+                pos += static_cast<llama_pos>(first.size());
+                while (!llama_vocab_is_eog(vocab, next)) {
+                    out.push_back(next);
+                    if (static_cast<int32_t>(out.size()) == k_budget) break;
+                    next = decode_greedy({next}, pos++);
+                }
+                return out;
+            };
+            ref_r1 = generate(p1, 0);
+            ref_r2 = generate(suffix, static_cast<llama_pos>(resident_len));
+            llama_free(ref_ctx);
+            if (!decoded) {
+                return fail_and_cleanup("reference llama_decode failed");
+            }
         }
-        if (r2.hash != rb.hash) {
-            char buf[256];
-            std::snprintf(buf, sizeof(buf),
-                "r2 hash=0x%016llx != baseline hash=0x%016llx "
-                "(exact-reuse output diverged from full prefill)",
-                static_cast<unsigned long long>(r2.hash),
-                static_cast<unsigned long long>(rb.hash));
-            return fail_and_cleanup(buf);
+        if (r1.generated_tokens != ref_r1) {
+            return fail_and_cleanup(
+                "r1 tokens differ from the plain llama.cpp reference");
+        }
+        if (r2.generated_tokens != ref_r2) {
+            return fail_and_cleanup(
+                "r2 tokens differ from the plain llama.cpp reference "
+                "(the kept KV isn't what the same computation leaves)");
         }
 
         // teardown cleared the resident KV (r2 re-resident slot) and the
@@ -310,7 +358,7 @@ int main(int argc, char ** argv) {
             "r1 hash=0x%016llx n_decoded=%d pos_max_at_clear=%d\n"
             "resident_len=%zu p2_len=%zu suffix_len=%zu\n"
             "baseline hash=0x%016llx n_decoded=%d\n"
-            "r2       hash=0x%016llx n_decoded=%d\n"
+            "r2       hash=0x%016llx n_decoded=%d (%s the baseline)\n"
             "session_reuse_admitted_count=%d skipped_tokens=%lld\n"
             "resident_slots_created=%d cleared_at_teardown=%d "
             "residual_kv_ok=%d\n",
@@ -319,6 +367,7 @@ int main(int argc, char ** argv) {
             resident_len, p2.size(), suffix.size(),
             static_cast<unsigned long long>(rb.hash), rb.n_decoded,
             static_cast<unsigned long long>(r2.hash), r2.n_decoded,
+            r2.hash == rb.hash ? "the same as" : "differs from",
             er.session_reuse_admitted_count,
             static_cast<long long>(
                 er.session_reuse_prefill_skipped_tokens),
