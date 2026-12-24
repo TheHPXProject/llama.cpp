@@ -9,8 +9,13 @@
 //   rA2 (sA, rA's prompt and reply): an exact continuation of sA's kept KV,
 //   although sB and sC ran after it.
 //
+//   rD (sD, budget 64, evicts a resident session) cancelled after its
+//   first token while rE (sE) waits for max_active: rE is admitted into
+//   rD's freed slot in a following iteration.
+//
 // Asserts: rA, rB, rC completed with the same hash; their admissions don't
-// overlap; rA2 admitted by session_reuse; no eviction; one session reuse;
+// overlap; rA2 admitted by session_reuse; rD cancelled, rE completed with
+// rA's hash after rD ended; one eviction (rD's); one session reuse;
 // teardown clears the resident KV (residual_kv_ok).
 
 #include "common.h"
@@ -24,6 +29,7 @@
 #include <hpx/hpx.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -172,6 +178,38 @@ int main(int argc, char ** argv) {
         submit_handle hA2 = eng.submit_request(build(4, p1, "sA"));
         request_result rA2 = hA2.result.get();
 
+        // The last active request cancelled while another waits: rD
+        // (sD) evicts a resident session and decodes, rE (sE) waits for
+        // max_active. rD's slot, freed by the cancellation, must go to
+        // rE in the next iteration, not leave rE waiting.
+        submit_request reqD = build(5, p0, "sD");
+        reqD.decode_budget = 64;
+        reqD.want_stream   = true;
+        submit_handle hD = eng.submit_request(std::move(reqD));
+        submit_handle hE = eng.submit_request(build(6, p0, "sE"));
+        if (!hD.stream.has_value()) {
+            eng.request_shutdown();
+            engine_fut.get();
+            return fail_and_cleanup("rD has no stream");
+        }
+        if (hD.stream->get().get().kind != stream_event_kind::token) {
+            eng.request_shutdown();
+            engine_fut.get();
+            return fail_and_cleanup("rD's stream closed before a token");
+        }
+        eng.cancel_request(5);
+        request_result rD = hD.result.get();
+        if (hE.result.wait_for(std::chrono::seconds(120))
+            != hpx::future_status::ready) {
+            // the engine parked with rE waiting; shutdown drains it
+            eng.request_shutdown();
+            engine_fut.get();
+            return fail_and_cleanup(
+                "rE not admitted after the last active request was "
+                "cancelled");
+        }
+        request_result rE = hE.result.get();
+
         eng.request_shutdown();
         engine_fut.get();
 
@@ -212,13 +250,24 @@ int main(int argc, char ** argv) {
                 + admission_source_name(rA2.admission_src)
                 + " (expected session_reuse)");
 
+        if (rD.status != request_status::cancelled)
+            return fail_and_cleanup("rD_sD status != cancelled");
+        if (rE.status != request_status::completed)
+            return fail_and_cleanup("rE_sE status != completed");
+        if (rE.hash != rA.hash)
+            return fail_and_cleanup("rE_sE hash differs from rA");
+        if (rE.admitted_at_iter <= rD.done_iter)
+            return fail_and_cleanup("rE admitted before rD ended");
+
         const engine_result & er = eng.result();
         if (er.decode_failures != 0)
             return fail_and_cleanup("decode_failures != 0");
-        if (er.resident_slots_evicted_count != 0) {
+        // one: rD's; rA, rB, rC and rA2 found their own sequences, rE
+        // rD's freed one
+        if (er.resident_slots_evicted_count != 1) {
             char buf[160];
             std::snprintf(buf, sizeof(buf),
-                "resident_slots_evicted_count=%d (expected 0)",
+                "resident_slots_evicted_count=%d (expected 1)",
                 er.resident_slots_evicted_count);
             return fail_and_cleanup(buf);
         }
@@ -236,11 +285,15 @@ int main(int argc, char ** argv) {
         }
 
         fprintf(stdout,
-            "admitted/done iters: %d/%d %d/%d %d/%d; rA2 %s\n",
+            "admitted/done iters: %d/%d %d/%d %d/%d; rA2 %s; "
+            "rD cancelled %d/%d, rE %s %d/%d\n",
             rs[0]->admitted_at_iter, rs[0]->done_iter,
             rs[1]->admitted_at_iter, rs[1]->done_iter,
             rs[2]->admitted_at_iter, rs[2]->done_iter,
-            admission_source_name(rA2.admission_src));
+            admission_source_name(rA2.admission_src),
+            rD.admitted_at_iter, rD.done_iter,
+            admission_source_name(rE.admission_src),
+            rE.admitted_at_iter, rE.done_iter);
         fprintf(stdout, "HPX_MAX_ACTIVE_SMOKE: ALL_COMPLETED\n");
         fflush(stdout);
         return cleanup_and_stop(0);

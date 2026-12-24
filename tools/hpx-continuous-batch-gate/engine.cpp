@@ -3474,6 +3474,16 @@ void engine::run_body() {
             .push_back(static_cast<int32_t>(
                 waiting_queue_consumable_.size()));
         if (!any_active()) {
+            // A slot freed by this iteration's cancellations is
+            // admissible only in the next one: iterate again instead of
+            // ending (or parking) with requests that can use it. With
+            // lib.max_active they may wait here although sessions are
+            // resident, as admission stopped evicting while the
+            // cancelled request was active.
+            if (!waiting_queue_consumable_.empty()
+                && !free_due_to_cancel_.empty()) {
+                continue;
+            }
             result_.metrics.update_iterations = iter;
             break;
         }
