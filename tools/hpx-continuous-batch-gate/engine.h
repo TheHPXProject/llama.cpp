@@ -709,6 +709,12 @@ private:
         import_parts   = 4,
     };
     struct session_op_msg {
+        // Declared here, defaulted in engine.cpp: clang does not see the
+        // member initializers of a nested class before the enclosing
+        // class is complete, so the implicit constructor would make
+        // std::optional<session_op_msg>::emplace() unusable.
+        session_op_msg();
+
         session_op_kind                kind = session_op_kind::export_session;
         // export_session: session_id only; import_session: full state.
         session_snapshot               snapshot;
