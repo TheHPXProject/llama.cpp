@@ -862,6 +862,8 @@ void submit_handle::cancel(engine & eng) const noexcept {
     eng.cancel_request(token);
 }
 
+engine::session_op_msg::session_op_msg() = default;
+
 hpx::future<session_snapshot> engine::export_session(
     std::string session_id) {
     inbox_msg im;
