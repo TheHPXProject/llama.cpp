@@ -965,6 +965,29 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // Same format as llama_state_seq_get_data, but only for the cells of the sequence with positions in [p0, p1)
+    // Reads only those cells. p0 < 0 : [0, p1], p1 < 0 : [p0, inf)
+    // Returns 0 if the memory of the context is not a single plain KV cache
+    // Note: llama_state_seq_set_data() replaces the whole sequence, also when given such a range
+    LLAMA_API size_t llama_state_seq_get_size_range(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   p0,
+                       llama_pos   p1);
+
+    LLAMA_API size_t llama_state_seq_get_data_range(
+            struct llama_context * ctx,
+                         uint8_t * dst,
+                          size_t   size,
+                    llama_seq_id   seq_id,
+                       llama_pos   p0,
+                       llama_pos   p1);
+
+    // Whether the model's KV cache keeps per cell only its position and per layer a K and a V row, the cache whose
+    // ranges can be appended to one another. False for MLA caches (no V rows) and for caches that keep an extra
+    // record per cell (several positions per token, per-layer embeddings)
+    LLAMA_API bool llama_state_seq_ranges_appendable(const struct llama_model * model);
+
     //
     // Decoding
     //
