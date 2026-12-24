@@ -443,6 +443,7 @@ engine::engine(engine_options opts)
       max_decode_iters_(opts.gate_test.max_decode_iters),
       stream_all_(opts.preload.stream_all)
 {
+    part_sink_ = std::move(opts.lib.part_sink);
     if (opts.lib.ctx == nullptr) {
         throw std::invalid_argument(
             "engine_options::lib.ctx must be non-null");
@@ -911,6 +912,57 @@ hpx::future<session_part> engine::export_range(
     });
 }
 
+void engine::export_after_step(const seq_state & seq, llama_memory_t mem) {
+    session_export & e = session_exports_[seq.resident_session_id];
+
+    // a send failed: the store may lack a part, so start over
+    if (e.failed->exchange(false)) e.end = 0;
+
+    // the KV beyond what the request reused was computed again
+    const auto kept = static_cast<uint32_t>(std::max(seq.session_kept_prefix, 0));
+    const uint32_t from = std::min(e.end, kept);
+    const auto     to   = static_cast<uint32_t>(seq.resident_tokens.size());
+    if (from >= to) return;
+
+    const int64_t t0 = now_us();
+    range_state r;
+    try {
+        r = export_range_resident(seq.resident_session_id, from, to, mem);
+    } catch (const std::exception & ex) {
+        // for example a model the part format doesn't support
+        parts_failed_.fetch_add(1, std::memory_order_relaxed);
+        trace::event("session_part_export_failed seq=%d session=%s error=%s",
+                     seq.seq_id, seq.resident_session_id.c_str(), ex.what());
+        return;
+    }
+    r.engine_us = now_us() - t0;
+    e.end       = to;
+
+    // built and sent on another HPX task, after the session's previous part
+    e.last = hpx::async([r = std::move(r), prev = e.last, sink = part_sink_,
+                         failed = e.failed, sent = &parts_sent_,
+                         lost = &parts_failed_]() mutable {
+        if (prev.valid()) prev.wait();
+        try {
+            sink(build_part(std::move(r))).get();
+            sent->fetch_add(1, std::memory_order_relaxed);
+        } catch (...) {
+            failed->store(true);
+            lost->fetch_add(1, std::memory_order_relaxed);
+        }
+    }).share();
+}
+
+void engine::wait_for_parts() {
+    for (auto & [id, e] : session_exports_) {
+        if (e.last.valid()) e.last.wait();
+    }
+    result_.session_parts_sent_count =
+        parts_sent_.load(std::memory_order_relaxed);
+    result_.session_parts_send_failed_count =
+        parts_failed_.load(std::memory_order_relaxed);
+}
+
 session_part engine::build_part(range_state r) {
     const session_seq_state st = session_seq_state_parse(
         r.bytes.data(), r.bytes.size(), r.n_head_kv);
@@ -990,6 +1042,7 @@ void engine::run() {
     // are staged and failed below, also after an early exit of run_body.
     stopped_.store(true);
     pump_inbox_nonblocking();
+    wait_for_parts();
     // Fail exports and imports that arrived after the last iteration.
     while (!staged_session_ops_.empty()) {
         session_op_msg op = std::move(staged_session_ops_.front());
@@ -1332,6 +1385,8 @@ bool engine::finalize_and_fulfill(seq_state & seq, int32_t iter,
             seq.seq_id, seq.resident_session_id.c_str(), pmax,
             seq.resident_tokens.size(),
             static_cast<unsigned long long>(seq.resident_lru));
+
+        if (part_sink_) export_after_step(seq, mem);
     } else {
         if (!clear_and_check(seq, iter, mem)) return false;
         trace::event(
@@ -2186,6 +2241,16 @@ void engine::evict_resident_slot(int32_t seq_id, llama_memory_t mem) {
     result_.last_evicted_resident_lru = rs.resident_lru;  // before reset
     // A part sent for the evicted residency must not continue a later one.
     pending_imports_.erase(rs.resident_session_id);
+    // Its next residency sends parts from 0. The entry stays only while a
+    // part is still being sent, so the next ones follow it in order.
+    if (auto it = session_exports_.find(rs.resident_session_id);
+        it != session_exports_.end()) {
+        if (it->second.last.valid() && !it->second.last.is_ready()) {
+            it->second.end = 0;
+        } else {
+            session_exports_.erase(it);
+        }
+    }
     llama_memory_seq_rm(mem, rs.seq_id, /*p0=*/-1, /*p1=*/-1);
     rs.resident_valid = false;
     rs.resident_session_id.clear();
@@ -2735,6 +2800,7 @@ void engine::import_parts_resident(const std::string &       session_id,
     rs.resident_lru     = resident_lru_next_++;
     kv_layout_          = parts.front().header.layout;
     pi.end              = end;
+    if (part_sink_) session_exports_[session_id].end = end;
     result_.session_parts_imported_count += static_cast<int32_t>(parts.size());
     trace::event("session_parts_imported seq=%d session=%s parts=%zu "
                  "n_tokens=%u bytes=%zu",
@@ -2834,6 +2900,7 @@ bool engine::admit_one(int32_t              reuse_seq,
     // [prefill_start, ...), continuing contiguously from the resident KV
     // that already occupies [0, prefill_start).
     rseq.pos_next               = prefill_start;
+    rseq.session_kept_prefix    = prefill_start;
     // Slice B: a reused slot starts a fresh prefill. The admitted-prefill
     // pass in iter_build_batch sets these to (size, true) in the admission
     // iter, before sampling, so behavior is unchanged.

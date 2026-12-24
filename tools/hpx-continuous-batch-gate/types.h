@@ -388,6 +388,9 @@ struct seq_state {
     // teardown — no admission, reuse, or eviction reads it yet. Reset to
     // the inert defaults on every admit_one rebind.
     bool                     resident_valid               = false;
+    // The KV a session_id request reused, [0, session_kept_prefix): the
+    // prefill_start of its admission, 0 for a full prefill.
+    int32_t                  session_kept_prefix          = 0;
     std::string              resident_session_id;
     std::vector<llama_token> resident_tokens;
     llama_pos                resident_pos_max             = -1;
@@ -859,6 +862,10 @@ struct engine_result {
     // import_parts. Both 0 for runs that never call them.
     int32_t        session_parts_exported_count          = 0;
     int32_t        session_parts_imported_count          = 0;
+    // Parts exported after a step and handed to lib.part_sink, and those
+    // whose send failed. Both 0 without a part_sink.
+    int32_t        session_parts_sent_count              = 0;
+    int32_t        session_parts_send_failed_count       = 0;
     // Live Admission Slice 3: queue visibility + admission counters.
     // queued_count is sampled at engine start; waiting_queue_size_at_engine_end
     // is sampled at engine end. consumed = queued_count - end_size must

@@ -1,0 +1,257 @@
+// engine_session_parts_after_step_smoke.cpp: the parts the engine exports
+// after each step of a session (engine_options::lib.part_sink).
+//
+// Engine A has a part_sink that collects the parts. Requests of session
+// "sA", greedy:
+//   r1: a prompt                                    -> part [0, n1)
+//   r2: r1's prompt and reply, and more             -> part [n1, n2)
+//       (exact reuse: the part starts where the previous one ended)
+// Engine B imports A's two parts, then A and B get the same request r3,
+// which continues the session: both must give the same tokens. Then A gets
+// r4, which shares only a prefix with the session (trimmed reuse):
+//   r4                                              -> part [matched, n4)
+// whose prefix hash is the hash of the session's tokens before `matched`.
+// Asserts the part boundaries, that the parts' tokens are the session's,
+// the counters, and that nothing is lost on the way to the sink.
+
+#include "common.h"
+#include "llama.h"
+
+#include "engine.h"
+#include "hpx_runtime.h"
+#include "session_parts.h"
+#include "trace.h"
+#include "types.h"
+
+#include <hpx/hpx.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+const char * const SHARED =
+    "You are a careful, concise assistant. Always answer truthfully and "
+    "briefly. Do not speculate beyond the provided context. You are a "
+    "careful, concise assistant. Always answer truthfully and briefly.";
+
+void emit_fail(const std::string & reason) {
+    std::fprintf(stdout, "HPX_SESSION_PARTS_AFTER_STEP_SMOKE: FAIL: %s\n",
+                 reason.c_str());
+    std::fflush(stdout);
+}
+
+submit_request build(int32_t rid, const std::vector<llama_token> & prompt) {
+    submit_request req;
+    req.request_id    = rid;
+    req.prompt_tokens = prompt;
+    req.decode_budget = 8;
+    req.want_stream   = false;
+    req.session_id    = "sA";
+    return req;
+}
+
+engine_options options(llama_context * ctx, const llama_vocab * vocab,
+                       std::vector<waiting_request> * waiting) {
+    engine_options opts;
+    opts.lib.ctx                    = ctx;
+    opts.lib.vocab                  = vocab;
+    opts.lib.n_vocab                = llama_vocab_n_tokens(vocab);
+    opts.lib.batch_capacity         = 512;
+    opts.lib.n_seq_max              = 2;
+    opts.lib.initial_idle_slots     = 2;
+    opts.lib.keep_alive             = true;
+    opts.preload.waiting_queue      = waiting;
+    opts.gate_test.cancel_after     = -1;
+    opts.gate_test.max_decode_iters = 0;
+    return opts;
+}
+
+std::vector<llama_token> concat(std::vector<llama_token> a,
+                                const std::vector<llama_token> & b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+    std::string model_path;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (std::string(argv[i]) == "--model") model_path = argv[i + 1];
+    }
+    if (model_path.empty()) {
+        std::fprintf(stderr, "usage: %s --model <path>\n", argv[0]);
+        return 2;
+    }
+
+    trace::init();
+    if (!hpx_runtime::start_once(/*os_threads=*/2)) {
+        emit_fail("hpx runtime start failed");
+        return 1;
+    }
+    common_init();
+    llama_backend_init();
+
+    llama_model *   model = nullptr;
+    llama_context * ctx_a = nullptr;
+    llama_context * ctx_b = nullptr;
+    auto cleanup = [&](int rc) {
+        if (ctx_b) llama_free(ctx_b);
+        if (ctx_a) llama_free(ctx_a);
+        if (model) llama_model_free(model);
+        llama_backend_free();
+        hpx_runtime::stop();
+        return rc;
+    };
+    auto fail = [&](const std::string & reason) {
+        emit_fail(reason);
+        return cleanup(1);
+    };
+
+    model = llama_model_load_from_file(model_path.c_str(),
+                                       llama_model_default_params());
+    if (model == nullptr) return fail("model load failed");
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 2048;
+    cp.n_batch         = 512;
+    cp.n_seq_max       = 2;
+    cp.n_threads       = 2;
+    cp.n_threads_batch = 2;
+    ctx_a = llama_init_from_model(model, cp);
+    ctx_b = llama_init_from_model(model, cp);
+    if (ctx_a == nullptr || ctx_b == nullptr) return fail("context create failed");
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    auto tokens = [&](const std::string & text, bool bos) {
+        return common_tokenize(vocab, text, bos, /*parse_special=*/false);
+    };
+    const std::vector<llama_token> p1 =
+        tokens(std::string(SHARED) + " The topic is alpha.", true);
+
+    std::mutex                lock;
+    std::vector<session_part> parts;
+    std::vector<waiting_request> empty_a, empty_b;
+    engine_options opts_a = options(ctx_a, vocab, &empty_a);
+    opts_a.lib.part_sink = [&](session_part part) {
+        std::lock_guard<std::mutex> l(lock);
+        parts.push_back(std::move(part));
+        return hpx::make_ready_future();
+    };
+
+    try {
+        engine a(std::move(opts_a));
+        engine b(options(ctx_b, vocab, &empty_b));
+        hpx::future<void> run_a = hpx::async([&] { a.run(); });
+        hpx::future<void> run_b = hpx::async([&] { b.run(); });
+
+        auto ask = [](engine & e, int32_t rid, const std::vector<llama_token> & p) {
+            request_result r = e.submit_request(build(rid, p)).result.get();
+            if (r.status != request_status::completed)
+                throw std::runtime_error("request " + std::to_string(rid) +
+                                         " did not complete");
+            return r;
+        };
+        // parts are sent on other HPX tasks; wait until n have arrived
+        auto wait_parts = [&](size_t n) {
+            for (int i = 0; i != 20000; ++i) {
+                {
+                    std::lock_guard<std::mutex> l(lock);
+                    if (parts.size() >= n) return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return false;
+        };
+
+        const request_result r1 = ask(a, 1, p1);
+        const std::vector<llama_token> p2 = concat(
+            concat(p1, r1.generated_tokens), tokens(" Tell me more.", false));
+        const request_result r2 = ask(a, 2, p2);
+        if (!wait_parts(2)) return fail("the parts of r1 and r2 did not arrive");
+
+        std::vector<session_part> first_two;
+        {
+            std::lock_guard<std::mutex> l(lock);
+            first_two = parts;
+        }
+        const session_part_header & h1 = first_two[0].header;
+        const session_part_header & h2 = first_two[1].header;
+        if (h1.from != 0 || h2.from != h1.to || h2.to <= h2.from)
+            return fail("parts of r1 and r2 are not [0, n1) and [n1, n2): [" +
+                        std::to_string(h1.from) + ", " + std::to_string(h1.to) + ") [" +
+                        std::to_string(h2.from) + ", " + std::to_string(h2.to) + ")");
+        const std::vector<llama_token> session2 =
+            concat(session_part_tokens(first_two[0]), session_part_tokens(first_two[1]));
+        std::vector<llama_token> expected2 = concat(p2, r2.generated_tokens);
+        expected2.resize(std::min<size_t>(expected2.size(), h2.to));
+        if (session2 != expected2)
+            return fail("the parts' tokens are not the session's");
+
+        // B continues from the imported parts as A does from its own KV
+        b.import_parts("sA", first_two).get();
+        const std::vector<llama_token> p3 = concat(
+            concat(p2, r2.generated_tokens), tokens(" And then?", false));
+        const request_result r3a = ask(a, 3, p3);
+        const request_result r3b = ask(b, 3, p3);
+        if (r3a.hash != r3b.hash || r3a.n_decoded != r3b.n_decoded)
+            return fail("r3 differs between the engine that kept the session "
+                        "and the one that imported its parts");
+        if (!wait_parts(3)) return fail("the part of r3 did not arrive");
+
+        // trimmed reuse: shares only SHARED with the session
+        const std::vector<llama_token> p4 =
+            tokens(std::string(SHARED) + " The topic is beta, not alpha.", true);
+        ask(a, 4, p4);
+        if (!wait_parts(4)) return fail("the part of r4 did not arrive");
+
+        a.request_shutdown();
+        b.request_shutdown();
+        run_a.get();
+        run_b.get();
+
+        const engine_result & ea = a.result();
+        const session_part_header & h3 = parts[2].header;
+        const session_part_header & h4 = parts[3].header;
+        if (h3.from != h2.to)
+            return fail("r3's part does not start where r2's ended");
+        if (ea.lcp_reuse_admitted_count != 1)
+            return fail("r4 was not a trimmed reuse");
+        const auto matched = static_cast<uint32_t>(ea.lcp_reuse_matched_tokens);
+        if (h4.from != matched)
+            return fail("r4's part starts at " + std::to_string(h4.from) +
+                        ", not at the matched " + std::to_string(matched));
+        if (h4.prefix_hash != session_tokens_hash(p4.data(), matched))
+            return fail("r4's part has the wrong prefix hash");
+        if (parts.size() != 4 || ea.session_parts_sent_count != 4 ||
+            ea.session_parts_send_failed_count != 0)
+            return fail("parts sent " + std::to_string(ea.session_parts_sent_count) +
+                        ", failed " + std::to_string(ea.session_parts_send_failed_count) +
+                        ", received " + std::to_string(parts.size()));
+        if (b.result().session_parts_sent_count != 0)
+            return fail("the engine without a part_sink sent parts");
+        if (!ea.residual_kv_ok || !b.result().residual_kv_ok)
+            return fail("residual KV after teardown");
+
+        std::fprintf(stdout,
+            "parts [%u,%u) [%u,%u) [%u,%u) [%u,%u) matched=%u engine_us=%lld,%lld,%lld,%lld\n"
+            "r3 hash=0x%016llx in both engines\n",
+            h1.from, h1.to, h2.from, h2.to, h3.from, h3.to, h4.from, h4.to, matched,
+            static_cast<long long>(parts[0].engine_us), static_cast<long long>(parts[1].engine_us),
+            static_cast<long long>(parts[2].engine_us), static_cast<long long>(parts[3].engine_us),
+            static_cast<unsigned long long>(r3a.hash));
+        std::fprintf(stdout, "HPX_SESSION_PARTS_AFTER_STEP_SMOKE: ALL_COMPLETED\n");
+        std::fflush(stdout);
+        return cleanup(0);
+    } catch (const std::exception & e) {
+        return fail(std::string("exception: ") + e.what());
+    }
+}
