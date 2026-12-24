@@ -259,6 +259,13 @@ add_executable(llama-hpx-engine-session-evict-inactive-smoke engine_session_evic
 target_compile_features(llama-hpx-engine-session-evict-inactive-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-session-evict-inactive-smoke PRIVATE llama-hpx-engine)
 
+# lib.max_active: three sessions submitted at once run one after the other
+# on their own sequences and stay resident; the first one's next request
+# continues its KV exactly. Built by default; not installed.
+add_executable(llama-hpx-engine-max-active-smoke engine_max_active_smoke.cpp)
+target_compile_features(llama-hpx-engine-max-active-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-max-active-smoke PRIVATE llama-hpx-engine)
+
 # B1 Slice 4: session-mismatch fallback guard. A same-session request whose
 # prompt diverges from the resident prefix must not reuse; with no free slot
 # it evicts the resident slot and full-prefills, matching a baseline. Built

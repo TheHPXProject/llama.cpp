@@ -119,6 +119,15 @@ struct engine_options {
         // `lib.n_seq_max >=
         //    preload.budgets.size() + lib.initial_idle_slots`.
         int32_t             initial_idle_slots = 0;
+        // The most sequences that decode at the same time; 0 (default):
+        // all of them. With session_id requests the other sequences hold
+        // the KV of finished requests of their sessions, so that more
+        // sessions keep their KV than requests decode together: set
+        // n_seq_max to the requests that decode together plus the sessions
+        // to keep, and max_active to the former. Admission (session reuse,
+        // freed and idle slots, eviction) stops while max_active sequences
+        // are active.
+        int32_t             max_active         = 0;
         // M3a: long-running keep-alive mode. With keep_alive=false
         // (default) the decode loop exits as soon as no active seq,
         // waiting queue empty, and inbox empty — byte-identical to M2.
@@ -447,6 +456,11 @@ private:
     // task only; caller guarantees the slot is resident && inactive.
     void evict_resident_slot(int32_t seq_id, llama_memory_t mem);
 
+    // Whether another sequence may become active: always without
+    // lib.max_active, otherwise while fewer than max_active_ sequences
+    // are active (not done).
+    bool may_admit() const;
+
     // M3b + M5a: staged-cancel → cancelled_request_ids_ /
     // cancelled_tokens_ transfer. Engine task only. N1: swaps
     // staged_cancel_rids_ and staged_cancel_tokens_ (already pumped
@@ -629,6 +643,8 @@ private:
     // (== args.n_seqs). Used by the residual-KV-empty sweep so it
     // covers the not-yet-bound slots [n_active, n_seq_max).
     int32_t                          n_seq_max_      = 0;
+    // lib.max_active; 0: no limit
+    int32_t                          max_active_     = 0;
     // B1 Slice 2: engine-monotonic recency counter stamped onto
     // seq_state::resident_lru when a successful session_id completion is
     // kept resident. Starts at 1 (0 is the inert "never resident"

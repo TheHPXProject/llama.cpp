@@ -432,6 +432,7 @@ engine::engine(engine_options opts)
             + static_cast<size_t>(std::max<int32_t>(
                 opts.lib.initial_idle_slots, 0))),
       n_seq_max_(opts.lib.n_seq_max),
+      max_active_(opts.lib.max_active),
       waiting_queue_(opts.preload.waiting_queue),
       reuse_completed_(opts.preload.reuse_completed),
       keep_alive_(opts.lib.keep_alive),
@@ -465,6 +466,10 @@ engine::engine(engine_options opts)
     if (opts.lib.initial_idle_slots < 0) {
         throw std::invalid_argument(
             "engine_options::lib.initial_idle_slots must be >= 0");
+    }
+    if (opts.lib.max_active < 0) {
+        throw std::invalid_argument(
+            "engine_options::lib.max_active must be >= 0");
     }
     if (static_cast<size_t>(opts.lib.n_seq_max) < seqs_.size()) {
         throw std::invalid_argument(
@@ -2049,6 +2054,13 @@ int32_t engine::find_evictable_resident_slot() const {
     return best;
 }
 
+bool engine::may_admit() const {
+    if (max_active_ <= 0) return true;
+    const auto active = std::count_if(seqs_.begin(), seqs_.end(),
+        [](const seq_state & s) { return !s.done; });
+    return active < max_active_;
+}
+
 // B1 Slice 4: reclaim a resident slot for normal admission. Clears the
 // slot's KV, resets its residency metadata, and returns it to free_idle_.
 // Caller guarantees the slot is resident && inactive (see
@@ -2465,7 +2477,7 @@ engine::iter_admission_result engine::iter_run_admissions(
     // scan is a no-op, so the free-queue drains below are unchanged.
     {
         size_t idx = 0;
-        while (idx < waiting_queue_consumable_.size()) {
+        while (idx < waiting_queue_consumable_.size() && may_admit()) {
             const waiting_request & w = waiting_queue_consumable_[idx];
             if (w.session_id.empty()) { idx++; continue; }
             // B+1: pick the SAME-SESSION resident slot with the largest
@@ -2542,6 +2554,7 @@ engine::iter_admission_result engine::iter_run_admissions(
     for (size_t i = 0; i < admission_eligible_count; i++) {
         if (free_due_to_cancel_.empty()) break;
         if (waiting_queue_consumable_.empty()) break;
+        if (!may_admit()) break;
         const int32_t reuse_seq = free_due_to_cancel_.front();
         free_due_to_cancel_.pop_front();
 
@@ -2561,7 +2574,8 @@ engine::iter_admission_result engine::iter_run_admissions(
     // default to preserve Slice-4 behavior.
     if (reuse_completed_) {
         while (!free_due_to_completion_.empty()
-            && !waiting_queue_consumable_.empty()) {
+            && !waiting_queue_consumable_.empty()
+            && may_admit()) {
             const int32_t reuse_seq =
                 free_due_to_completion_.front();
             free_due_to_completion_.pop_front();
@@ -2585,7 +2599,8 @@ engine::iter_admission_result engine::iter_run_admissions(
     // `admission_source=initial_idle` trace event ever fires on
     // the seven canonical gate smokes.
     while (!free_idle_.empty()
-        && !waiting_queue_consumable_.empty()) {
+        && !waiting_queue_consumable_.empty()
+        && may_admit()) {
         const int32_t reuse_seq = free_idle_.front();
         free_idle_.pop_front();
 
@@ -2612,7 +2627,8 @@ engine::iter_admission_result engine::iter_run_admissions(
     while (!waiting_queue_consumable_.empty()
         && free_due_to_cancel_.empty()
         && free_due_to_completion_.empty()
-        && free_idle_.empty()) {
+        && free_idle_.empty()
+        && may_admit()) {
         const int32_t evict_seq = find_evictable_resident_slot();
         if (evict_seq < 0) break;  // nothing reclaimable; leave waiters
         evict_resident_slot(evict_seq, mem);
