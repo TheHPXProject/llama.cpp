@@ -2398,15 +2398,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     state_write_range(io, seq_id, -1, -1);
 }
 
+// p0 < 0: no lower bound, p1 < 0: no upper bound (state_write passes both)
 void llama_kv_cache::state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
-    if (p0 < 0) {
-        p0 = 0;
-    }
-
-    if (p1 < 0) {
-        p1 = std::numeric_limits<llama_pos>::max();
-    }
-
     io.write(&n_stream, sizeof(n_stream));
 
     if (io.layout_only()) {
@@ -2432,7 +2425,7 @@ void llama_kv_cache::state_write_range(llama_io_write_i & io, llama_seq_id seq_i
 
             add_cell = add_cell && !cells.is_empty(i);
             add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
-            add_cell = add_cell && cells.pos_in(i, p0, p1);
+            add_cell = add_cell && (p0 < 0 || cells.pos_get(i) >= p0) && (p1 < 0 || cells.pos_get(i) < p1);
 
             // check the cell is not SWA-masked
             if (add_cell && seq_id != -1) {

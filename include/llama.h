@@ -983,6 +983,11 @@ extern "C" {
                        llama_pos   p0,
                        llama_pos   p1);
 
+    // Whether the model's KV cache keeps per cell only its position and per layer a K and a V row, the cache whose
+    // ranges can be appended to one another. False for MLA caches (no V rows) and for caches that keep an extra
+    // record per cell (several positions per token, per-layer embeddings)
+    LLAMA_API bool llama_state_seq_ranges_appendable(const struct llama_model * model);
+
     //
     // Decoding
     //

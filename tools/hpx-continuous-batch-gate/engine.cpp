@@ -633,7 +633,8 @@ void engine::submit(arrival_msg msg) {
 // accessed exclusively by run().
 bool engine::inbox_has_pending() {
     pump_inbox_nonblocking();
-    return !staged_arrivals_.empty();
+    // session operations are work too: they run between iterations
+    return !staged_arrivals_.empty() || !staged_session_ops_.empty();
 }
 
 // N1: stage one pumped inbox_msg into the engine-task-only
@@ -868,7 +869,7 @@ hpx::future<session_snapshot> engine::export_session(
     im.session->kind = session_op_kind::export_session;
     im.session->snapshot.session_id = std::move(session_id);
     hpx::future<session_snapshot> fut = im.session->exported.get_future();
-    inbox_chan_.set(std::move(im));
+    post_session_op(std::move(im));
     return fut;
 }
 
@@ -879,8 +880,17 @@ hpx::future<void> engine::import_session(session_snapshot snapshot) {
     im.session->kind     = session_op_kind::import_session;
     im.session->snapshot = std::move(snapshot);
     hpx::future<void> fut = im.session->done.get_future();
-    inbox_chan_.set(std::move(im));
+    post_session_op(std::move(im));
     return fut;
+}
+
+void engine::post_session_op(inbox_msg im) {
+    if (stopped_.load()) {
+        fail_session_op(*im.session, std::make_exception_ptr(std::runtime_error(
+            "the engine has stopped; the session export/import didn't run")));
+        return;
+    }
+    inbox_chan_.set(std::move(im));
 }
 
 hpx::future<session_part> engine::export_range(
@@ -893,7 +903,7 @@ hpx::future<session_part> engine::export_range(
     im.session->from       = from;
     im.session->to         = to;
     hpx::future<range_state> fut = im.session->range_exported.get_future();
-    inbox_chan_.set(std::move(im));
+    post_session_op(std::move(im));
     // Runs in the caller's pool, not on the engine task. Does not touch
     // the engine.
     return hpx::async([fut = std::move(fut)]() mutable {
@@ -919,7 +929,7 @@ hpx::future<void> engine::begin_import(
     im.session->session_id = std::move(session_id);
     im.session->header     = std::move(header);
     hpx::future<void> fut = im.session->done.get_future();
-    inbox_chan_.set(std::move(im));
+    post_session_op(std::move(im));
     return fut;
 }
 
@@ -932,7 +942,7 @@ hpx::future<void> engine::import_part(
     im.session->session_id = std::move(session_id);
     im.session->parts.push_back(std::move(part));
     hpx::future<void> fut = im.session->done.get_future();
-    inbox_chan_.set(std::move(im));
+    post_session_op(std::move(im));
     return fut;
 }
 
@@ -946,7 +956,7 @@ hpx::future<void> engine::import_parts(
     im.session->parts      = std::move(parts);
     im.session->begin      = true;
     hpx::future<void> fut = im.session->done.get_future();
-    inbox_chan_.set(std::move(im));
+    post_session_op(std::move(im));
     return fut;
 }
 
@@ -976,6 +986,10 @@ void engine::run() {
     // llama.cpp's compute threads, on the processing units HPX leaves free
     ggml_threadpool * const threadpool = attach_compute_threads(ctx_);
     run_body();
+    // No session operation is accepted from here on; those already sent
+    // are staged and failed below, also after an early exit of run_body.
+    stopped_.store(true);
+    pump_inbox_nonblocking();
     // Fail exports and imports that arrived after the last iteration.
     while (!staged_session_ops_.empty()) {
         session_op_msg op = std::move(staged_session_ops_.front());
@@ -2170,6 +2184,8 @@ bool engine::may_admit() const {
 void engine::evict_resident_slot(int32_t seq_id, llama_memory_t mem) {
     seq_state & rs = seqs_[static_cast<size_t>(seq_id)];
     result_.last_evicted_resident_lru = rs.resident_lru;  // before reset
+    // A part sent for the evicted residency must not continue a later one.
+    pending_imports_.erase(rs.resident_session_id);
     llama_memory_seq_rm(mem, rs.seq_id, /*p0=*/-1, /*p1=*/-1);
     rs.resident_valid = false;
     rs.resident_session_id.clear();
@@ -2179,6 +2195,63 @@ void engine::evict_resident_slot(int32_t seq_id, llama_memory_t mem) {
     rs.kv_cleared       = true;
     free_idle_.push_back(rs.seq_id);
     trace::event("resident_slot_evicted seq=%d", rs.seq_id);
+}
+
+// An import that needs a slot evicts the least recently used resident
+// session, as admission does, but keeps its state until the import is in
+// place, so a refused import can give the slot back to it.
+std::optional<engine::evicted_resident> engine::evict_for_import(
+    llama_memory_t mem, const char * what, const std::string & session_id) {
+    if (!free_idle_.empty()) return std::nullopt;
+    const int32_t evict_seq = find_evictable_resident_slot();
+    if (evict_seq < 0) {
+        throw std::runtime_error(std::string(what) +
+                                 ": no slot available for " + session_id);
+    }
+    const seq_state & rs = seqs_[static_cast<size_t>(evict_seq)];
+    evicted_resident v;
+    v.seq_id     = rs.seq_id;
+    v.kv         = seq_state_bytes(rs.seq_id);
+    v.session_id = rs.resident_session_id;
+    v.tokens     = rs.resident_tokens;
+    v.pos_max    = rs.resident_pos_max;
+    v.lru        = rs.resident_lru;
+    if (auto it = pending_imports_.find(v.session_id);
+        it != pending_imports_.end()) {
+        v.import = it->second;
+    }
+    evict_resident_slot(evict_seq, mem);
+    result_.resident_slots_evicted_count++;
+    return v;
+}
+
+void engine::restore_evicted(std::optional<evicted_resident> & victim,
+                             llama_memory_t mem) {
+    if (!victim) return;
+    evicted_resident & v = *victim;
+    const auto idle = std::find(free_idle_.begin(), free_idle_.end(), v.seq_id);
+    if (idle == free_idle_.end()) return;
+    const size_t read = llama_state_seq_set_data(ctx_, v.kv.data(),
+                                                 v.kv.size(), v.seq_id);
+    if (read != v.kv.size()
+     || llama_memory_seq_pos_max(mem, v.seq_id) != v.pos_max) {
+        llama_memory_seq_rm(mem, v.seq_id, /*p0=*/-1, /*p1=*/-1);
+        trace::event("resident_slot_restore_failed seq=%d", v.seq_id);
+        return;
+    }
+    free_idle_.erase(idle);
+    seq_state & rs = seqs_[static_cast<size_t>(v.seq_id)];
+    rs.done                = true;
+    rs.kv_cleared          = false;
+    rs.resident_valid      = true;
+    rs.resident_session_id = v.session_id;
+    rs.resident_tokens     = std::move(v.tokens);
+    rs.resident_pos_max    = v.pos_max;
+    rs.resident_lru        = v.lru;
+    if (v.import) pending_imports_[v.session_id] = std::move(*v.import);
+    result_.resident_slots_evicted_count--;
+    trace::event("resident_slot_restored seq=%d session=%s", v.seq_id,
+                 v.session_id.c_str());
 }
 
 session_snapshot engine::export_resident(const std::string & session_id) {
@@ -2222,15 +2295,8 @@ void engine::import_resident(session_snapshot snapshot, llama_memory_t mem) {
         }
     }
 
-    if (free_idle_.empty()) {
-        const int32_t evict_seq = find_evictable_resident_slot();
-        if (evict_seq < 0) {
-            throw std::runtime_error(
-                "import_session: no slot available for " + id);
-        }
-        evict_resident_slot(evict_seq, mem);
-        result_.resident_slots_evicted_count++;
-    }
+    std::optional<evicted_resident> victim =
+        evict_for_import(mem, "import_session", id);
     const int32_t s = free_idle_.front();
 
     // The slot leaves free_idle_ only once the state is in place, so it
@@ -2241,6 +2307,7 @@ void engine::import_resident(session_snapshot snapshot, llama_memory_t mem) {
     if (read != snapshot.kv.size()
      || static_cast<size_t>(pmax + 1) != snapshot.tokens.size()) {
         llama_memory_seq_rm(mem, s, /*p0=*/-1, /*p1=*/-1);
+        restore_evicted(victim, mem);
         throw std::runtime_error(
             "import_session: llama.cpp rejected the state of " + id);
     }
@@ -2285,6 +2352,8 @@ void engine::apply_session_ops(llama_memory_t mem) {
         try {
             switch (op.kind) {
                 case session_op_kind::export_session:
+                    refuse_while_decoding(op.snapshot.session_id,
+                                          "export_session");
                     snap = export_resident(op.snapshot.session_id);
                     snap.engine_us = now_us() - t0;
                     break;
@@ -2292,6 +2361,7 @@ void engine::apply_session_ops(llama_memory_t mem) {
                     import_resident(std::move(op.snapshot), mem);
                     break;
                 case session_op_kind::export_range:
+                    refuse_while_decoding(op.session_id, "export_range");
                     range = export_range_resident(op.session_id, op.from,
                                                   op.to, mem);
                     range.engine_us = now_us() - t0;
@@ -2327,6 +2397,20 @@ void engine::apply_session_ops(llama_memory_t mem) {
 }
 
 // ---- Session ranges ---------------------------------------------------
+
+// A request of this session still decodes: its resident slot (if any)
+// holds an older turn, so an export now would hand out stale state.
+void engine::refuse_while_decoding(const std::string & session_id,
+                                   const char * what) const {
+    const bool decoding = std::any_of(seqs_.begin(), seqs_.end(),
+        [&](const seq_state & seq) {
+            return !seq.done && seq.owning_session_id == session_id;
+        });
+    if (decoding) {
+        throw std::runtime_error(std::string(what) +
+            ": a request of the session is still running: " + session_id);
+    }
+}
 
 bool engine::session_exists_here(const std::string & session_id) const {
     for (const seq_state & seq : seqs_) {
@@ -2583,29 +2667,29 @@ void engine::import_parts_resident(const std::string &       session_id,
     // Load. A new session takes an idle slot, or evicts the least
     // recently used resident session, as admission does.
     const bool first = pi.end == 0;
+    std::optional<evicted_resident> victim;
     if (first) {
-        if (free_idle_.empty()) {
-            const int32_t evict_seq = find_evictable_resident_slot();
-            if (evict_seq < 0) {
-                throw std::runtime_error(
-                    "import_part: no slot available for " + session_id);
-            }
-            evict_resident_slot(evict_seq, mem);
-            result_.resident_slots_evicted_count++;
-        }
-        slot = free_idle_.front();
+        victim = evict_for_import(mem, "import_part", session_id);
+        slot   = free_idle_.front();
     }
     const int32_t seq_id = first
         ? slot : seqs_[static_cast<size_t>(slot)].seq_id;
 
-    const std::vector<uint8_t> before = seq_state_bytes(seq_id);
-    const session_seq_state    base   = parse_own_state(before);
-    if (base.n_cells != pi.end) {
-        throw std::runtime_error(
-            "import_part: the KV cache does not hold the session's " +
-            std::to_string(pi.end) + " tokens");
+    std::vector<uint8_t> before;
+    std::vector<uint8_t> after;
+    try {
+        before = seq_state_bytes(seq_id);
+        const session_seq_state base = parse_own_state(before);
+        if (base.n_cells != pi.end) {
+            throw std::runtime_error(
+                "import_part: the KV cache does not hold the session's " +
+                std::to_string(pi.end) + " tokens");
+        }
+        after = session_seq_state_append(base, parts);
+    } catch (...) {
+        restore_evicted(victim, mem);
+        throw;
     }
-    const std::vector<uint8_t> after = session_seq_state_append(base, parts);
 
     const size_t    read = llama_state_seq_set_data(
         ctx_, after.data(), after.size(), seq_id);
@@ -2615,6 +2699,7 @@ void engine::import_parts_resident(const std::string &       session_id,
         bool restored = true;
         if (first) {
             llama_memory_seq_rm(mem, seq_id, /*p0=*/-1, /*p1=*/-1);
+            restore_evicted(victim, mem);
         } else {
             restored =
                 llama_state_seq_set_data(ctx_, before.data(), before.size(),

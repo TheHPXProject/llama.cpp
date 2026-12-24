@@ -74,6 +74,7 @@ if(LLAMA_TOOLS_INSTALL AND LLAMA_BUILD_COMMON)
     install(FILES
             engine.h
             hpx_runtime.h
+            session_parts.h
             token_hash.h
             trace.h
             types.h
@@ -265,6 +266,14 @@ target_link_libraries(llama-hpx-engine-session-exact-reuse-smoke PRIVATE llama-h
 add_executable(llama-hpx-engine-session-evict-inactive-smoke engine_session_evict_inactive_smoke.cpp)
 target_compile_features(llama-hpx-engine-session-evict-inactive-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-session-evict-inactive-smoke PRIVATE llama-hpx-engine)
+
+# Refused and late session operations: a refused import gives the evicted
+# resident session its slot back, a part for an evicted residency does not
+# continue a later one, an operation after the engine stopped fails at once.
+# Built by default; not installed.
+add_executable(llama-hpx-engine-session-import-refusal-smoke engine_session_import_refusal_smoke.cpp)
+target_compile_features(llama-hpx-engine-session-import-refusal-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-session-import-refusal-smoke PRIVATE llama-hpx-engine)
 
 # lib.max_active: three sessions submitted at once run one after the other
 # on their own sequences and stay resident; the first one's next request

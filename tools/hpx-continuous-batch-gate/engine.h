@@ -44,6 +44,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <atomic>
 #include <exception>
 #include <optional>
 #include <set>
@@ -386,6 +387,8 @@ public:
     // session is not resident (unknown, evicted, or currently
     // decoding). Safe to call from any HPX or foreign thread; the
     // engine task does the copy between iterations.
+    // This and the other session calls below fail at once once run() has
+    // returned; those still queued then fail as run() returns.
     hpx::future<session_snapshot> export_session(std::string session_id);
 
     // Make a session resident from a snapshot taken by export_session.
@@ -706,6 +709,21 @@ private:
         session_part_header header;
         uint32_t            end = 0;
     };
+    // A resident session an import evicted, kept until the import is in
+    // place.
+    struct evicted_resident {
+        int32_t                       seq_id  = -1;
+        std::vector<uint8_t>          kv;
+        std::string                   session_id;
+        std::vector<llama_token>      tokens;
+        llama_pos                     pos_max = -1;
+        uint64_t                      lru     = 0;
+        std::optional<pending_import> import;
+    };
+    std::optional<evicted_resident> evict_for_import(
+        llama_memory_t mem, const char * what, const std::string & session_id);
+    void restore_evicted(std::optional<evicted_resident> & victim,
+                         llama_memory_t mem);
     struct inbox_msg {
         inbox_msg_kind             k       = inbox_msg_kind::shutdown;
         std::optional<arrival_msg> arrival;        // valid iff k == submission
@@ -749,6 +767,8 @@ private:
                                llama_memory_t            mem);
     // Helpers for the range calls; engine-task-only.
     bool session_exists_here(const std::string & session_id) const;
+    void refuse_while_decoding(const std::string & session_id,
+                               const char * what) const;
     std::vector<uint8_t> seq_state_bytes(int32_t seq_id);
     session_seq_state    parse_own_state(const std::vector<uint8_t> & bytes);
     void                 learn_kv_layout();
@@ -864,6 +884,12 @@ private:
     // engine's own KV state the first time it is read; model_id_ is
     // computed on first use.
     std::unordered_map<std::string, pending_import> pending_imports_;
+
+    // Set when run() ends; session operations sent later fail at once.
+    std::atomic<bool> stopped_{false};
+    // Send a session operation to the engine task, or fail it if the
+    // engine has stopped.
+    void post_session_op(inbox_msg im);
     std::optional<session_kv_layout>                kv_layout_;
     std::optional<uint64_t>                         model_id_;
     hpx::spinlock                                   submit_publish_mtx_;

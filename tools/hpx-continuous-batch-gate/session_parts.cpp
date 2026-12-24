@@ -100,6 +100,14 @@ std::string layout_problem(const session_kv_layout & l) {
         return "layout rows are not whole blocks";
     }
     if (l.v_trans && ggml_blck_size(vt) != 1) return "transposed V with a block type";
+    // The 32-bit dimensions can still make byte counts that overflow size_t
+    // or, times a range's length, the payload size. A position's bytes over
+    // all layers stay far below 2^31 in any real model.
+    const uint64_t k_row = nk / ggml_blck_size(kt) * ggml_type_size(kt);
+    const uint64_t v_pos = nv / ggml_blck_size(vt) * ggml_type_size(vt);
+    if (uint64_t(l.n_layer) * (k_row + v_pos) > (uint64_t(1) << 31)) {
+        return "layout is too large";
+    }
     return {};
 }
 
@@ -216,6 +224,10 @@ std::string session_model_unsupported(const llama_model * model) {
             return "the model uses several positions per token";
         default:
             break;
+    }
+    // MLA caches have no V rows, per-layer embeddings keep a record per cell
+    if (!llama_state_seq_ranges_appendable(model)) {
+        return "the model's KV cache keeps more than K and V rows per cell, or no V rows";
     }
     return {};
 }

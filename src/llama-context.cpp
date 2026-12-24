@@ -5493,6 +5493,11 @@ size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t s
     return ctx->state_seq_get_data(seq_id, dst, size, flags);
 }
 
+bool llama_state_seq_ranges_appendable(const llama_model * model) {
+    const llama_hparams & hp = model->hparams;
+    return !hp.is_mla() && hp.n_pos_per_embd() == 1 && hp.ple_n_heads == 0;
+}
+
 size_t llama_state_seq_get_size_range(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     return ctx->state_seq_get_size_range(seq_id, p0, p1);
 }
