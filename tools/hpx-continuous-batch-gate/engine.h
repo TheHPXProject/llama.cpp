@@ -46,6 +46,8 @@
 #include <deque>
 #include <atomic>
 #include <exception>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -183,6 +185,23 @@ struct engine_options {
         // treated as unbounded. See
         // docs/hpx/prefill_budget_policy_design.md §4.
         int32_t             prefill_budget_rows = 0;
+        // Where the parts of the sessions go. If set, the engine exports
+        // what each request with a session_id added to its session's KV,
+        // when the request completes: a part of the session's positions
+        // [from, to), as export_range gives it, where `to` is the end of
+        // the session's KV and `from` is where the previous part of the
+        // session ended, or where the KV that the request reused ends, if
+        // that is earlier (a trimmed prefix; 0 for a request that
+        // prefilled its whole prompt). After an import, the imported
+        // parts count as sent. Only the copy out of the KV cache runs on
+        // the engine task; the part is built on another HPX task and
+        // handed to part_sink there. The parts of one session go to
+        // part_sink in order: the next one only after the future returned
+        // for the previous one is ready. If that future holds an
+        // exception, the session's next part starts at 0. run() returns
+        // after every part has gone to part_sink and its future is ready.
+        // Empty (default): nothing is exported.
+        std::function<hpx::future<void>(session_part)> part_sink;
     } lib;
 
     // M4e: preload bucket. Ctor-time seeding for the gate / preload
@@ -890,6 +909,23 @@ private:
     // Send a session operation to the engine task, or fail it if the
     // engine has stopped.
     void post_session_op(inbox_msg im);
+    // Parts after each step (lib.part_sink), engine-task-only except for
+    // the counters and the `failed` flags, which the sending tasks set.
+    struct session_export {
+        uint32_t                           end = 0;  // sent up to here
+        hpx::shared_future<void>           last;     // the previous send
+        std::shared_ptr<std::atomic<bool>> failed =
+            std::make_shared<std::atomic<bool>>(false);
+    };
+    std::function<hpx::future<void>(session_part)>  part_sink_;
+    std::unordered_map<std::string, session_export> session_exports_;
+    std::atomic<int32_t>                            parts_sent_{0};
+    std::atomic<int32_t>                            parts_failed_{0};
+    // Export what the completed request of `seq` added to its resident
+    // session, and send it to part_sink_. Engine-task-only.
+    void export_after_step(const seq_state & seq, llama_memory_t mem);
+    // Wait until every part has been sent; at the end of run().
+    void wait_for_parts();
     std::optional<session_kv_layout>                kv_layout_;
     std::optional<uint64_t>                         model_id_;
     hpx::spinlock                                   submit_publish_mtx_;
