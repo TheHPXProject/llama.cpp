@@ -42,6 +42,7 @@
 
 #include "common.h"
 #include "llama.h"
+#include "llama-cpp.h"
 
 #include "engine.h"
 #include "hpx_runtime.h"
@@ -287,7 +288,9 @@ int main(int argc, char ** argv) {
         std::vector<llama_token> ref_r1;
         std::vector<llama_token> ref_r2;
         {
-            llama_context * ref_ctx = llama_init_from_model(model, ctx_params);
+            // freed when an exception leaves this block, and below
+            llama_context_ptr ref(llama_init_from_model(model, ctx_params));
+            llama_context * ref_ctx = ref.get();
             if (ref_ctx == nullptr) {
                 return fail_and_cleanup("reference context create failed");
             }
@@ -304,9 +307,15 @@ int main(int argc, char ** argv) {
                     b.logits[i]    = i + 1 == tokens.size();
                 }
                 b.n_tokens = static_cast<int32_t>(tokens.size());
-                decoded = decoded && llama_decode(ref_ctx, b) == 0;
+                decoded = llama_decode(ref_ctx, b) == 0;
                 llama_batch_free(b);
-                const float * logits = llama_get_logits_ith(ref_ctx, -1);
+                // no logits after a failed decode
+                const float * logits =
+                    decoded ? llama_get_logits_ith(ref_ctx, -1) : nullptr;
+                if (logits == nullptr) {
+                    decoded = false;
+                    return LLAMA_TOKEN_NULL;
+                }
                 return static_cast<llama_token>(
                     std::max_element(logits, logits + n_vocab) - logits);
             };
@@ -318,7 +327,7 @@ int main(int argc, char ** argv) {
                 std::vector<llama_token> out;
                 llama_token next = decode_greedy(first, pos);
                 pos += static_cast<llama_pos>(first.size());
-                while (!llama_vocab_is_eog(vocab, next)) {
+                while (decoded && !llama_vocab_is_eog(vocab, next)) {
                     out.push_back(next);
                     if (static_cast<int32_t>(out.size()) == k_budget) break;
                     next = decode_greedy({next}, pos++);
@@ -326,8 +335,12 @@ int main(int argc, char ** argv) {
                 return out;
             };
             ref_r1 = generate(p1, 0);
-            ref_r2 = generate(suffix, static_cast<llama_pos>(resident_len));
-            llama_free(ref_ctx);
+            if (decoded) {
+                ref_r2 = generate(
+                    suffix, static_cast<llama_pos>(resident_len));
+            }
+            // before fail_and_cleanup frees the model and the backend
+            ref.reset();
             if (!decoded) {
                 return fail_and_cleanup("reference llama_decode failed");
             }
