@@ -293,12 +293,72 @@ void run(uint32_t v_trans) {
     check(tag + "refuse_other_layout", throws([&] { session_seq_state_append(s1, {op}); }));
 }
 
+// Layouts whose byte counts overflow 64 bits, or are only far too large,
+// must be refused before any size is computed from them. A sealed part
+// with a four-byte payload: one token and, if the row sizes wrapped to 0,
+// nothing else.
+void overflow_checks() {
+    auto check_layout = [](const std::string & name, session_kv_layout l) {
+        session_part p;
+        p.header.session_id = "s0";
+        p.header.from       = 0;
+        p.header.to         = 1;
+        p.header.model_id   = 1;
+        p.header.layout     = l;
+        p.payload.assign(4, 0);
+        session_part_seal(p);
+        check(name, session_part_check(p) == "layout is too large");
+    };
+    session_kv_layout l;
+    l.n_layer    = 1;
+    l.n_head_kv  = 1u << 31;
+    l.head_dim_k = 1u << 31;
+    l.head_dim_v = 1u << 31;
+    l.k_type     = GGML_TYPE_F32;
+    l.v_type     = GGML_TYPE_F32;
+    check_layout("refuse_row_size_wrap", l);  // 2^62 elements of 4 bytes
+    l.v_trans = 1;
+    check_layout("refuse_row_size_wrap_trans", l);
+    l.v_trans    = 0;
+    l.n_head_kv  = 1;
+    l.head_dim_k = 1u << 31;
+    l.head_dim_v = 1;
+    check_layout("refuse_row_size_large", l);  // 2^31 elements of 4 bytes
+    l.n_layer    = 0xffffffffu;
+    l.head_dim_k = 1u << 20;
+    l.head_dim_v = 1u << 20;
+    check_layout("refuse_layer_product", l);   // 2^32 layers of 8 MB
+    l.n_layer    = 1u << 20;
+    l.head_dim_k = 1u << 10;
+    l.head_dim_v = 1u << 10;
+    check_layout("refuse_layer_product_small_rows", l);  // 2^20 layers of 8 KB
+
+    // a real model's layout passes the check (the part then fails on its
+    // payload size, not on the layout)
+    session_part ok;
+    ok.header.session_id        = "s0";
+    ok.header.from              = 0;
+    ok.header.to                = 1;
+    ok.header.model_id          = 1;
+    ok.header.layout.n_layer    = 36;
+    ok.header.layout.n_head_kv  = 8;
+    ok.header.layout.head_dim_k = 128;
+    ok.header.layout.head_dim_v = 128;
+    ok.header.layout.k_type     = GGML_TYPE_F16;
+    ok.header.layout.v_type     = GGML_TYPE_F16;
+    ok.payload.assign(4, 0);
+    session_part_seal(ok);
+    check("real_layout_not_too_large",
+          session_part_check(ok) == "payload size does not fit the range and layout");
+}
+
 }  // namespace
 
 int main() {
     try {
         run(0);
         run(1);
+        overflow_checks();
     } catch (const std::exception & e) {
         std::printf("CHECK unexpected_exception ok=0 what=%s\n", e.what());
         n_fail++;

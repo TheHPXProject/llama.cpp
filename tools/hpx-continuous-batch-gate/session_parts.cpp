@@ -94,20 +94,25 @@ std::string layout_problem(const session_kv_layout & l) {
     if (l.v_trans > 1) return "layout has a bad v_trans";
     const auto kt = static_cast<ggml_type>(l.k_type);
     const auto vt = static_cast<ggml_type>(l.v_type);
+    // The 32-bit dimensions can make byte counts that overflow size_t or,
+    // times a range's length, the payload size. A position's bytes over all
+    // layers stay far below 2^31 in any real model. Every step is checked
+    // before it is computed: the products of two 32-bit values fit in 64
+    // bits, a product with a type size of at most 2^31 bytes does once the
+    // element count is at most 2^31.
+    constexpr uint64_t limit = uint64_t(1) << 31;
     const uint64_t nk = uint64_t(l.n_head_kv) * l.head_dim_k;
     const uint64_t nv = uint64_t(l.n_head_kv) * l.head_dim_v;
+    if (nk > limit || nv > limit) return "layout is too large";
     if (nk % ggml_blck_size(kt) != 0 || nv % ggml_blck_size(vt) != 0) {
         return "layout rows are not whole blocks";
     }
     if (l.v_trans && ggml_blck_size(vt) != 1) return "transposed V with a block type";
-    // The 32-bit dimensions can still make byte counts that overflow size_t
-    // or, times a range's length, the payload size. A position's bytes over
-    // all layers stay far below 2^31 in any real model.
     const uint64_t k_row = nk / ggml_blck_size(kt) * ggml_type_size(kt);
     const uint64_t v_pos = nv / ggml_blck_size(vt) * ggml_type_size(vt);
-    if (uint64_t(l.n_layer) * (k_row + v_pos) > (uint64_t(1) << 31)) {
-        return "layout is too large";
-    }
+    if (k_row > limit || v_pos > limit) return "layout is too large";
+    const uint64_t per_layer = k_row + v_pos;  // at most 2^32, not 0
+    if (l.n_layer > limit / per_layer) return "layout is too large";
     return {};
 }
 
