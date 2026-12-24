@@ -199,6 +199,29 @@ namespace ggml_tensix {
                         (b->type == GGML_TYPE_I32 || b->type == GGML_TYPE_I64) &&
                         is_float(node->type);
 
+                // fused attention over the KV cache: Q F32, K and V float
+                // (F16 in llama.cpp's cache), an optional mask; without
+                // ALiBi, soft-capping, sinks, row lists or biases, none of
+                // which Qwen3 uses
+                case GGML_OP_FLASH_ATTN_EXT:
+                {
+                    for (int i = 4; i != GGML_MAX_SRC; ++i)
+                    {
+                        if (node->src[i] != nullptr)
+                            return false;
+                    }
+                    float params[3];    // scale, max_bias, logit_softcap
+                    std::memcpy(params, node->op_params, sizeof(params));
+                    ggml_tensor const* const v = node->src[2];
+                    ggml_tensor const* const mask = node->src[3];
+                    return a->type == GGML_TYPE_F32 && is_float(b->type) &&
+                        is_float(v->type) &&
+                        (mask == nullptr || mask->type == GGML_TYPE_F16 ||
+                            mask->type == GGML_TYPE_F32) &&
+                        node->type == GGML_TYPE_F32 && params[1] == 0.0f &&
+                        params[2] == 0.0f;
+                }
+
                 default:
                     return false;
                 }
