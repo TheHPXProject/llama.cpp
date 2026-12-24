@@ -400,6 +400,40 @@ session_part session_parts_merge(const std::vector<session_part> & parts) {
     return out;
 }
 
+session_part session_part_head(const session_part & part, uint32_t to) {
+    const std::string problem = session_part_check(part);
+    if (!problem.empty()) bad("head of a part: " + problem);
+    const session_part_header & h = part.header;
+    if (to <= h.from || to > h.to) {
+        bad("head of a part: " + std::to_string(to) + " is not in (" + std::to_string(h.from) + ", " +
+            std::to_string(h.to) + "]");
+    }
+    if (to == h.to) return part;
+
+    session_part out;
+    out.header    = h;
+    out.header.to = to;
+    const session_kv_layout & L = h.layout;
+    const size_t n_embd_v = size_t(L.n_head_kv) * L.head_dim_v;
+    const size_t v_el     = ggml_type_size(static_cast<ggml_type>(L.v_type));
+    const size_t c        = to - h.from;
+    const part_view v(part);
+    out.payload.reserve(session_part_expected_payload(out.header));
+
+    // the same order as in the part, each block shortened to c positions
+    put_bytes(out.payload, part.payload.data(), 4 * c);
+    for (size_t l = 0; l < L.n_layer; l++) {
+        put_bytes(out.payload, v.k(l, 0), c * v.k_row);
+        if (!L.v_trans) {
+            put_bytes(out.payload, v.v_row(l, 0), c * v.v_pos);
+        } else {
+            for (size_t j = 0; j < n_embd_v; j++) put_bytes(out.payload, v.v_run(l, j), c * v_el);
+        }
+    }
+    session_part_seal(out);
+    return out;
+}
+
 session_seq_state session_seq_state_parse(const uint8_t * data, size_t n, uint32_t n_head_kv) {
     if (n_head_kv == 0) bad("n_head_kv is 0");
     session_seq_state st;
