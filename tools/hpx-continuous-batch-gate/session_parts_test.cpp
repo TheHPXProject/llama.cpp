@@ -65,6 +65,8 @@ std::vector<uint8_t> make_state(const shape & sh, const std::vector<int> & cell_
     const size_t el     = ggml_type_size(GGML_TYPE_F16);
     const size_t row    = n_embd * el;
     std::vector<uint8_t> out;
+    put<uint32_t>(out, session_seq_state_magic);
+    put<int32_t>(out, 2);  // the sequence id in the donor
     put<uint32_t>(out, sh.n_stream);
     for (uint32_t s = 0; s < sh.n_stream; s++) {
         if (s != sh.stream || cell_pos.empty()) {
@@ -79,6 +81,8 @@ std::vector<uint8_t> make_state(const shape & sh, const std::vector<int> & cell_
         }
         put<uint32_t>(out, sh.v_trans);
         put<uint32_t>(out, sh.n_layer);
+        put<uint32_t>(out, 0);  // n_rot_k
+        put<uint32_t>(out, 0);  // n_rot_v
         for (size_t l = 0; l < sh.n_layer; l++) {
             put<int32_t>(out, GGML_TYPE_F16);
             put<uint64_t>(out, row);

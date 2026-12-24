@@ -58,6 +58,10 @@
 
 inline constexpr uint32_t session_part_format_version = 1;
 
+// The first word of a sequence state as llama_state_seq_get_data writes it
+// (llama.cpp's io_magic), followed by the sequence id it was read from.
+inline constexpr uint32_t session_seq_state_magic = 0xaf143cd8;
+
 struct session_kv_layout {
     uint32_t n_layer    = 0;
     uint32_t n_head_kv  = 0;

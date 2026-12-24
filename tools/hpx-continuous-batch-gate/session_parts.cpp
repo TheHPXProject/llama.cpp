@@ -389,6 +389,8 @@ session_seq_state session_seq_state_parse(const uint8_t * data, size_t n, uint32
     st.data = data;
     st.size = n;
     state_reader r{data, n};
+    if (r.get<uint32_t>() != session_seq_state_magic) bad("sequence state has the wrong magic");
+    (void) r.get<llama_seq_id>();  // the sequence it was read from
     st.n_stream = r.get<uint32_t>();
     if (st.n_stream == 0) bad("sequence state has no streams");
 
@@ -408,6 +410,12 @@ session_seq_state session_seq_state_parse(const uint8_t * data, size_t n, uint32
         const uint32_t v_trans = r.get<uint32_t>();
         const uint32_t n_layer = r.get<uint32_t>();
         if (v_trans > 1 || n_layer == 0) bad("sequence state has a bad data header");
+        // llama.cpp rotates K and V only in quantized caches; the rotation
+        // isn't part of the layout, so a part could be loaded into a cache
+        // that rotates differently
+        const uint32_t n_rot_k = r.get<uint32_t>();
+        const uint32_t n_rot_v = r.get<uint32_t>();
+        if (n_rot_k != 0 || n_rot_v != 0) bad("rotated KV caches are not supported");
 
         int32_t  k_type = -1, v_type = -1;
         uint64_t k_row = 0, v_row = 0, n_embd_v = 0;
@@ -567,8 +575,10 @@ std::vector<uint8_t> session_seq_state_append(const session_seq_state &         
     const size_t n_embd_v = size_t(L.n_head_kv) * L.head_dim_v;
 
     std::vector<uint8_t> out;
-    out.reserve(4 + 4 * size_t(base.n_stream) + size_t(total) * 12 + 8 +
+    out.reserve(12 + 4 * size_t(base.n_stream) + size_t(total) * 12 + 16 +
                 size_t(L.n_layer) * (24 + size_t(total) * (k_row + v_pos)));
+    put_native<uint32_t>(out, session_seq_state_magic);
+    put_native<llama_seq_id>(out, 0);  // llama.cpp loads into the destination instead
     put_native<uint32_t>(out, base.n_stream);
     // All cells go into the first stream entry: llama.cpp loads a
     // sequence's cells into that sequence's own stream, whichever entry
@@ -581,6 +591,8 @@ std::vector<uint8_t> session_seq_state_append(const session_seq_state &         
     }
     put_native<uint32_t>(out, L.v_trans);
     put_native<uint32_t>(out, L.n_layer);
+    put_native<uint32_t>(out, 0);  // n_rot_k
+    put_native<uint32_t>(out, 0);  // n_rot_v
     for (size_t l = 0; l < L.n_layer; l++) {
         put_native<int32_t>(out, L.k_type);
         put_native<uint64_t>(out, k_row);
