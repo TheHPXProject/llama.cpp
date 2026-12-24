@@ -3,18 +3,30 @@
 // SPDX-License-Identifier: MIT
 
 // The emulated engine of the Tensix backend: the card's memory is host
-// memory, the operations are computed on the CPU, one after the other, in the
-// simplest way that is obviously right. It exists to test the backend's
-// plumbing (buffers, device addresses, views, the order of operations) with
-// test-backend-ops without a card, and as the reference the replay engine is
-// compared with. Speed doesn't matter here.
+// memory, and each operation runs on ggml's own CPU backend. It exists to test
+// the backend's plumbing (buffers, device addresses, views, the order of
+// operations, which operations a step needs) with test-backend-ops and real
+// models without a card, and as the reference the replay engine is compared
+// with. Speed doesn't matter here.
+//
+// Which operations it takes is an explicit list (supports()): the operations
+// of the models we target (Qwen3), with the types the replay engine is to get
+// recordings for. That the CPU backend could do more doesn't matter: the list
+// says what the card has to do.
+//
+// An operation runs by copying its inputs out of the emulated memory into
+// host tensors with the same shapes and strides, running a graph of that one
+// operation on the CPU backend, and copying the result back. The CPU backend
+// is found through ggml's registry, not linked, so this works when backends
+// are loaded dynamically too.
 
 #include "memory.hpp"
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
+#include <array>
 #include <cstring>
-#include <iterator>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -33,24 +45,32 @@ namespace ggml_tensix {
         // catch code that assumes host alignment.
         constexpr std::size_t emulated_alignment = 64;
 
-        float to_float(ggml_type type, void const* p)
+        bool is_float(ggml_type t) noexcept
         {
-            switch (type)
-            {
-            case GGML_TYPE_F32:
-                return *static_cast<float const*>(p);
-            case GGML_TYPE_F16:
-                return ggml_fp16_to_fp32(*static_cast<ggml_fp16_t const*>(p));
-            case GGML_TYPE_BF16:
-                return ggml_bf16_to_fp32(*static_cast<ggml_bf16_t const*>(p));
-            default:
-                throw std::logic_error("ggml-tensix: unsupported type");
-            }
+            return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16;
+        }
+
+        // The rows of t are contiguous (ne[0] elements one after the other)
+        bool rows_contiguous(ggml_tensor const* t) noexcept
+        {
+            return t->nb[0] == ggml_type_size(t->type);
         }
 
         class emulated_engine final : public engine
         {
         public:
+            emulated_engine()
+              : cpu_(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr))
+            {
+                if (cpu_ == nullptr)
+                    throw std::runtime_error(
+                        "ggml-tensix: the emulated engine needs ggml's CPU backend");
+            }
+            ~emulated_engine() override
+            {
+                ggml_backend_free(cpu_);
+            }
+
             char const* name() const noexcept override
             {
                 return "emulated";
@@ -73,7 +93,7 @@ namespace ggml_tensix {
                     return 0;
 
                 // Addresses aren't reused: 64 bits are plenty, and a stale
-                // pointer into a freed buffer then fails loudly in find().
+                // pointer into a freed buffer then fails loudly in host().
                 device_address const a = next_;
                 std::size_t const rounded = (size + emulated_alignment - 1) /
                     emulated_alignment * emulated_alignment;
@@ -115,40 +135,78 @@ namespace ggml_tensix {
                 std::memset(host(to, size), value, size);
             }
 
-            // The matrix product of ggml: dst = src0^T x src1 per 2-d slice,
-            // src0 (the weights) broadcast over the slices of src1. Rows of
-            // both inputs contiguous (nb[0] = element size); any other
-            // strides. src0 F32, F16 or BF16, src1 and dst F32: the types
-            // the replay engine's first recordings will take. No scales.
+            // The operations of a Qwen3 step, for float types only (the
+            // weights as F32/F16/BF16; quantized types come with the block
+            // formats of the Tensix cores later).
             bool supports(ggml_tensor const* node) const override
             {
-                // ggml_mul_mat_ext's scales of a and b (src[2], src[3]) are
-                // for types that need them (FP8 and the like); not taken yet
-                if (node->op != GGML_OP_MUL_MAT || node->src[2] != nullptr ||
-                    node->src[3] != nullptr)
-                    return false;
                 ggml_tensor const* const a = node->src[0];
                 ggml_tensor const* const b = node->src[1];
-                bool const type_a = a->type == GGML_TYPE_F32 ||
-                    a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16;
-                return type_a && b->type == GGML_TYPE_F32 &&
-                    node->type == GGML_TYPE_F32 &&
-                    a->nb[0] == ggml_type_size(a->type) &&
-                    b->nb[0] == ggml_type_size(b->type) &&
-                    b->ne[2] % a->ne[2] == 0 && b->ne[3] % a->ne[3] == 0;
+                switch (node->op)
+                {
+                case GGML_OP_MUL_MAT:
+                    // no scales (ggml_mul_mat_ext's src[2], src[3], for FP8
+                    // and the like); rows contiguous: the recordings read
+                    // tiles of whole rows
+                    return node->src[2] == nullptr && node->src[3] == nullptr &&
+                        is_float(a->type) && b->type == GGML_TYPE_F32 &&
+                        node->type == GGML_TYPE_F32 && rows_contiguous(a) &&
+                        rows_contiguous(b);
+
+                // element-wise, with ggml's broadcasting of the second input
+                case GGML_OP_ADD:
+                case GGML_OP_MUL:
+                    return a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                        node->type == GGML_TYPE_F32;
+
+                case GGML_OP_SCALE:
+                case GGML_OP_RMS_NORM:
+                    return a->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32;
+
+                // Qwen3's rope (NEOX), positions as I32
+                case GGML_OP_ROPE:
+                    return a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_I32 &&
+                        node->type == GGML_TYPE_F32 && node->src[2] == nullptr;
+
+                // attention's softmax, with an optional F32 or F16 mask, no
+                // sinks
+                case GGML_OP_SOFT_MAX:
+                    return a->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                        (b == nullptr || b->type == GGML_TYPE_F32 ||
+                            b->type == GGML_TYPE_F16) &&
+                        node->src[2] == nullptr;
+
+                // the gated feed-forward
+                case GGML_OP_GLU:
+                    return ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
+                        a->type == GGML_TYPE_F32 &&
+                        (b == nullptr || b->type == GGML_TYPE_F32) &&
+                        node->type == GGML_TYPE_F32;
+
+                // copies, also between F32 and F16 (the KV cache)
+                case GGML_OP_CPY:
+                case GGML_OP_DUP:
+                case GGML_OP_CONT:
+                    return is_float(a->type) && is_float(node->type);
+
+                // the token embedding, and the KV cache's rows
+                case GGML_OP_GET_ROWS:
+                    return is_float(a->type) &&
+                        (b->type == GGML_TYPE_I32 || b->type == GGML_TYPE_I64) &&
+                        node->type == GGML_TYPE_F32;
+                case GGML_OP_SET_ROWS:
+                    return a->type == GGML_TYPE_F32 &&
+                        (b->type == GGML_TYPE_I32 || b->type == GGML_TYPE_I64) &&
+                        is_float(node->type);
+
+                default:
+                    return false;
+                }
             }
 
             void start(ggml_tensor const* node) override
             {
-                switch (node->op)
-                {
-                case GGML_OP_MUL_MAT:
-                    mul_mat(node);
-                    break;
-                default:
-                    throw std::logic_error(
-                        "ggml-tensix: emulated engine got an unsupported op");
-                }
+                run_on_cpu(node);
             }
 
             void finish() override {}    // everything ran in start()
@@ -170,53 +228,77 @@ namespace ggml_tensix {
                 return const_cast<std::uint8_t*>(it->second.data()) + offset;
             }
 
-            void mul_mat(ggml_tensor const* dst)
+            // A host tensor like t (type, shape, strides), its bytes copied
+            // out of the emulated memory into storage. A view keeps its
+            // strides: the copy covers ggml_nbytes from its first byte.
+            ggml_tensor* copy_out(ggml_context* ctx, ggml_tensor const* t,
+                std::vector<std::uint8_t>& storage) const
             {
-                ggml_tensor const* const a = dst->src[0];
-                ggml_tensor const* const b = dst->src[1];
-                std::int64_t const k = a->ne[0];    // the dot products' length
-                GGML_ASSERT(b->ne[0] == k);
-                GGML_ASSERT(dst->ne[0] == a->ne[1] && dst->ne[1] == b->ne[1]);
-
-                // Each tensor whole as host memory: views can start anywhere
-                // in their buffer, so ask for their extent from data on.
-                auto const* const pa = host(address_of(a->data), ggml_nbytes(a));
-                auto const* const pb = host(address_of(b->data), ggml_nbytes(b));
-                auto* const pd = host(address_of(dst->data), ggml_nbytes(dst));
-
-                // ggml's broadcasting: a slice of a serves several of b
-                std::int64_t const r2 = b->ne[2] / a->ne[2];
-                std::int64_t const r3 = b->ne[3] / a->ne[3];
-
-                std::size_t const ea = ggml_type_size(a->type);
-                for (std::int64_t i3 = 0; i3 != dst->ne[3]; ++i3)
-                {
-                    for (std::int64_t i2 = 0; i2 != dst->ne[2]; ++i2)
-                    {
-                        auto const* const sa = pa + (i3 / r3) * a->nb[3] +
-                            (i2 / r2) * a->nb[2];
-                        auto const* const sb = pb + i3 * b->nb[3] + i2 * b->nb[2];
-                        auto* const sd = pd + i3 * dst->nb[3] + i2 * dst->nb[2];
-                        for (std::int64_t i1 = 0; i1 != dst->ne[1]; ++i1)
-                        {
-                            auto const* const row_b =
-                                reinterpret_cast<float const*>(sb + i1 * b->nb[1]);
-                            for (std::int64_t i0 = 0; i0 != dst->ne[0]; ++i0)
-                            {
-                                auto const* const row_a = sa + i0 * a->nb[1];
-                                // double sums: this is the reference
-                                double sum = 0;
-                                for (std::int64_t j = 0; j != k; ++j)
-                                    sum += double(to_float(a->type, row_a + j * ea)) *
-                                        row_b[j];
-                                *reinterpret_cast<float*>(
-                                    sd + i1 * dst->nb[1] + i0 * dst->nb[0]) =
-                                    static_cast<float>(sum);
-                            }
-                        }
-                    }
-                }
+                ggml_tensor* const c = ggml_new_tensor(ctx, t->type, GGML_MAX_DIMS, t->ne);
+                std::memcpy(c->nb, t->nb, sizeof(c->nb));
+                std::memcpy(c->name, t->name, sizeof(c->name));
+                std::size_t const n = ggml_nbytes(t);
+                storage.resize(n);
+                if (n != 0)
+                    std::memcpy(storage.data(), host(address_of(t->data), n), n);
+                c->data = storage.data();
+                return c;
             }
+
+            void run_on_cpu(ggml_tensor const* node)
+            {
+                // a context only for the tensor headers and the graph
+                ggml_init_params const params = {
+                    /* .mem_size   = */ (GGML_MAX_SRC + 1) * ggml_tensor_overhead() +
+                        ggml_graph_overhead(),
+                    /* .mem_buffer = */ nullptr,
+                    /* .no_alloc   = */ true,
+                };
+                ggml_context* const ctx = ggml_init(params);
+                if (ctx == nullptr)
+                    throw std::runtime_error("ggml-tensix: ggml_init failed");
+
+                std::array<std::vector<std::uint8_t>, GGML_MAX_SRC + 1> storage;
+                try
+                {
+                    // the inputs, then the output: its old content too, as
+                    // an operation may write only part of it (SET_ROWS into
+                    // the KV cache)
+                    std::array<ggml_tensor*, GGML_MAX_SRC> srcs = {};
+                    for (int i = 0; i != GGML_MAX_SRC; ++i)
+                    {
+                        if (node->src[i] != nullptr)
+                            srcs[i] = copy_out(ctx, node->src[i], storage[i]);
+                    }
+                    ggml_tensor* const dst =
+                        copy_out(ctx, node, storage[GGML_MAX_SRC]);
+                    dst->op = node->op;
+                    std::memcpy(dst->op_params, node->op_params, sizeof(dst->op_params));
+                    dst->flags = node->flags;
+                    for (int i = 0; i != GGML_MAX_SRC; ++i)
+                        dst->src[i] = srcs[i];
+
+                    ggml_cgraph* const graph = ggml_new_graph(ctx);
+                    ggml_build_forward_expand(graph, dst);
+                    if (ggml_backend_graph_compute(cpu_, graph) != GGML_STATUS_SUCCESS)
+                        throw std::runtime_error(
+                            "ggml-tensix: the CPU backend failed an operation");
+
+                    // the result back into the emulated memory
+                    std::size_t const n = ggml_nbytes(node);
+                    if (n != 0)
+                        std::memcpy(host(address_of(node->data), n),
+                            storage[GGML_MAX_SRC].data(), n);
+                }
+                catch (...)
+                {
+                    ggml_free(ctx);
+                    throw;
+                }
+                ggml_free(ctx);
+            }
+
+            ggml_backend_t cpu_;
 
             mutable std::mutex mutex_;
             std::map<device_address, std::vector<std::uint8_t>> blocks_;

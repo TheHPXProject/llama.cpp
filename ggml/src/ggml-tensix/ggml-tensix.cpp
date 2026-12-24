@@ -20,6 +20,7 @@
 #include "memory.hpp"
 
 #include <cstdlib>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -425,9 +426,16 @@ namespace ggml_tensix {
     {
         char const* const name = std::getenv("GGML_TENSIX_ENGINE");
         std::string const which = name != nullptr && *name != '\0' ? name : "emulated";
-        if (which == "emulated")
-            return make_emulated_engine();
-        error = "unknown engine \"" + which + "\" (GGML_TENSIX_ENGINE)";
+        try
+        {
+            if (which == "emulated")
+                return make_emulated_engine();
+            error = "unknown engine \"" + which + "\" (GGML_TENSIX_ENGINE)";
+        }
+        catch (std::exception const& e)
+        {
+            error = e.what();
+        }
         return nullptr;
     }
 }    // namespace ggml_tensix
