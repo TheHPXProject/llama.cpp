@@ -85,5 +85,8 @@ namespace ggml_tensix {
     // isn't known or can't start.
     std::unique_ptr<engine> make_engine(std::string& error);
 
+    // Whether GGML_TENSIX_ENGINE names a known engine, without starting it
+    bool engine_known();
+
     std::unique_ptr<engine> make_emulated_engine();
 }    // namespace ggml_tensix

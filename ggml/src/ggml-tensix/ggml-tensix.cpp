@@ -361,9 +361,13 @@ namespace {
         return "Tensix";
     }
 
+    // no device if GGML_TENSIX_ENGINE names no known engine (as a GPU
+    // backend on a machine without a GPU: the layers then stay on the CPU).
+    // Only the name is checked: starting the engine here would recurse, as
+    // the emulated engine itself looks up the CPU device.
     size_t reg_get_device_count(ggml_backend_reg_t)
     {
-        return 1;
+        return ggml_tensix::engine_known() ? 1 : 0;
     }
 
     ggml_backend_dev_t reg_get_device(ggml_backend_reg_t reg, size_t index);
@@ -422,10 +426,22 @@ namespace {
 ///////////////////////////////////////////////////////////////////////////////
 namespace ggml_tensix {
 
+    namespace {
+        std::string engine_name()
+        {
+            char const* const name = std::getenv("GGML_TENSIX_ENGINE");
+            return name != nullptr && *name != '\0' ? name : "emulated";
+        }
+    }    // namespace
+
+    bool engine_known()
+    {
+        return engine_name() == "emulated";
+    }
+
     std::unique_ptr<engine> make_engine(std::string& error)
     {
-        char const* const name = std::getenv("GGML_TENSIX_ENGINE");
-        std::string const which = name != nullptr && *name != '\0' ? name : "emulated";
+        std::string const which = engine_name();
         try
         {
             if (which == "emulated")
