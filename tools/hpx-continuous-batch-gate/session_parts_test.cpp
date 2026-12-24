@@ -187,6 +187,19 @@ void run(uint32_t v_trans) {
 
     check(tag + "merge_equals_whole", same_part(session_parts_merge(parts), whole));
 
+    // a head equals the part made for the shorter range
+    const session_part tail = session_part_from_state(st, tokens, "s0", model, 5, 37);
+    check(tag + "head_equals_range", same_part(session_part_head(tail, 17), parts[1]));
+    check(tag + "head_one_token",
+          same_part(session_part_head(tail, 6), session_part_from_state(st, tokens, "s0", model, 5, 6)));
+    check(tag + "head_whole_is_part", same_part(session_part_head(tail, 37), tail));
+    check(tag + "head_of_whole", same_part(session_part_head(whole, 5), parts[0]));
+    check(tag + "refuse_head_empty", throws([&] { session_part_head(tail, 5); }));
+    check(tag + "refuse_head_past_end", throws([&] { session_part_head(tail, 38); }));
+    session_part bad_tail = tail;
+    bad_tail.payload[bad_tail.payload.size() / 2] ^= 0x40;
+    check(tag + "refuse_head_corrupt", throws([&] { session_part_head(bad_tail, 17); }));
+
     session_seq_state empty;
     const std::vector<uint8_t> empty_state = make_state(sh, {});
     empty = session_seq_state_parse(empty_state.data(), empty_state.size(), sh.n_head_kv);

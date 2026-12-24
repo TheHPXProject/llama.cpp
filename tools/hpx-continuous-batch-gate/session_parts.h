@@ -149,6 +149,13 @@ std::vector<llama_token> session_part_tokens(const session_part & part);
 // parts that disagree on session, model or layout.
 session_part session_parts_merge(const std::vector<session_part> & parts);
 
+// The first tokens of a part: [part.from, to), with the same prefix hash.
+// For a store that keeps a session as parts and gets one that starts
+// inside its last part (the session was trimmed there). Throws
+// std::runtime_error on a part that fails session_part_check, or if `to`
+// isn't in (part.from, part.to]; `to` == part.to gives the part itself.
+session_part session_part_head(const session_part & part, uint32_t to);
+
 // ---- llama.cpp sequence state ----------------------------------------
 // The output of llama_state_seq_get_data or
 // llama_state_seq_get_data_range for one sequence, indexed in place (no
