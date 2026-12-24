@@ -1,0 +1,451 @@
+// Copyright (c) 2026 TheHPXProject
+//
+// SPDX-License-Identifier: MIT
+
+// The Tensix backend of ggml: its registry, device, buffer type, buffers and
+// backend. Everything that depends on how operations run and where the memory
+// is lives behind ggml_tensix::engine (memory.hpp); this file only adapts that
+// to ggml's interfaces.
+//
+// One device: a card's Tensix cores as seen from the node this process runs
+// on. The device is of type GPU, so that llama.cpp puts layers' weights in
+// its buffers (-ngl) and ggml's scheduler sends the operations on them to it;
+// operations it doesn't support run on the CPU, with ggml copying their
+// inputs and outputs.
+
+#include "ggml-tensix.h"
+
+#include "ggml-backend-impl.h"
+#include "ggml-impl.h"
+#include "memory.hpp"
+
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <string>
+
+namespace {
+
+    using ggml_tensix::address_of;
+    using ggml_tensix::device_address;
+    using ggml_tensix::pointer_to;
+
+    ///////////////////////////////////////////////////////////////////////////
+    // The device's context: the engine, made on first use and kept for the
+    // process (the card's memory and command queue are the process's).
+    struct device_context
+    {
+        std::once_flag once;
+        std::unique_ptr<ggml_tensix::engine> engine;
+        std::string error;
+        std::string description;
+
+        ggml_tensix::engine* get()
+        {
+            std::call_once(once, [this] {
+                engine = ggml_tensix::make_engine(error);
+                description = engine ?
+                    std::string("Tensix cores (") + engine->name() + ")" :
+                    std::string("Tensix cores (unavailable: ") + error + ")";
+                if (!engine)
+                    GGML_LOG_WARN("ggml-tensix: %s\n", error.c_str());
+            });
+            return engine.get();
+        }
+    };
+
+    device_context& the_device_context()
+    {
+        static device_context context;
+        return context;
+    }
+
+    ggml_tensix::engine& engine_of(ggml_backend_buffer_t buffer)
+    {
+        return *static_cast<device_context*>(buffer->buft->device->context)
+                    ->engine;
+    }
+
+    // Where a tensor's bytes start in the card's memory
+    device_address address_in_device(ggml_tensor const* tensor, std::size_t offset)
+    {
+        return address_of(tensor->data) + offset;
+    }
+
+    ///////////////////////////////////////////////////////////////////////////
+    // Buffers: one block of the card's memory each. The buffer's context is
+    // its device address; tensor->data are device addresses as pointers.
+
+    void buffer_free(ggml_backend_buffer_t buffer)
+    {
+        engine_of(buffer).deallocate(address_of(buffer->context));
+    }
+
+    void* buffer_get_base(ggml_backend_buffer_t buffer)
+    {
+        return buffer->context;    // the device address, as a pointer
+    }
+
+    void buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
+        uint8_t value, size_t offset, size_t size)
+    {
+        engine_of(buffer).fill(address_in_device(tensor, offset), value, size);
+    }
+
+    void buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
+        void const* data, size_t offset, size_t size)
+    {
+        engine_of(buffer).write(address_in_device(tensor, offset), data, size);
+    }
+
+    void buffer_get_tensor(ggml_backend_buffer_t buffer,
+        ggml_tensor const* tensor, void* data, size_t offset, size_t size)
+    {
+        engine_of(buffer).read(data, address_in_device(tensor, offset), size);
+    }
+
+    void buffer_clear(ggml_backend_buffer_t buffer, uint8_t value)
+    {
+        engine_of(buffer).fill(address_of(buffer->context), value, buffer->size);
+    }
+
+    ggml_backend_buffer_i const buffer_interface = {
+        /* .free_buffer     = */ buffer_free,
+        /* .get_base        = */ buffer_get_base,
+        /* .init_tensor     = */ nullptr,
+        /* .memset_tensor   = */ buffer_memset_tensor,
+        /* .set_tensor      = */ buffer_set_tensor,
+        /* .get_tensor      = */ buffer_get_tensor,
+        /* .set_tensor_2d   = */ nullptr,
+        /* .get_tensor_2d   = */ nullptr,
+        // copies between tensors fall back to get and set through the CPU
+        /* .cpy_tensor      = */ nullptr,
+        /* .clear           = */ buffer_clear,
+        /* .reset           = */ nullptr,
+        /* .set_tensor_n    = */ nullptr,
+        /* .get_tensor_n    = */ nullptr,
+        /* .cpy_tensor_n    = */ nullptr,
+    };
+
+    ///////////////////////////////////////////////////////////////////////////
+    // The buffer type
+    char const* buft_get_name(ggml_backend_buffer_type_t)
+    {
+        return "Tensix";
+    }
+
+    ggml_backend_buffer_t buft_alloc_buffer(
+        ggml_backend_buffer_type_t buft, size_t size)
+    {
+        auto* const engine =
+            static_cast<device_context*>(buft->device->context)->get();
+        if (engine == nullptr)
+            return nullptr;
+        // ggml asks for empty buffers too; they still need an address
+        device_address const a = engine->allocate(size == 0 ? 1 : size);
+        if (a == 0)
+        {
+            GGML_LOG_ERROR("ggml-tensix: can't allocate %zu bytes in the card's "
+                           "memory\n",
+                size);
+            return nullptr;
+        }
+        return ggml_backend_buffer_init(buft, buffer_interface, pointer_to(a), size);
+    }
+
+    size_t buft_get_alignment(ggml_backend_buffer_type_t buft)
+    {
+        auto* const engine =
+            static_cast<device_context*>(buft->device->context)->get();
+        return engine ? engine->alignment() : 64;
+    }
+
+    size_t buft_get_max_size(ggml_backend_buffer_type_t buft)
+    {
+        auto* const engine =
+            static_cast<device_context*>(buft->device->context)->get();
+        return engine ? engine->memory_total() : 0;
+    }
+
+    bool buft_is_host(ggml_backend_buffer_type_t)
+    {
+        return false;    // the CPU can't dereference tensor->data
+    }
+
+    ///////////////////////////////////////////////////////////////////////////
+    // The backend (a stream of operations)
+    char const* backend_get_name(ggml_backend_t)
+    {
+        return "Tensix";
+    }
+
+    void backend_free(ggml_backend_t backend)
+    {
+        delete backend;
+    }
+
+    // Operations that only describe another view of their source: nothing to
+    // run, their data pointer is set by ggml already.
+    bool is_view(ggml_tensor const* node)
+    {
+        switch (node->op)
+        {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* graph)
+    {
+        auto* const engine =
+            static_cast<device_context*>(backend->device->context)->get();
+        if (engine == nullptr)
+            return GGML_STATUS_FAILED;
+
+        // Start every operation of the split, then wait once: on the card,
+        // all of them go into the command queue and run while this waits.
+        for (int i = 0; i != graph->n_nodes; ++i)
+        {
+            ggml_tensor* const node = graph->nodes[i];
+            if (is_view(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)
+                continue;
+            if (!engine->supports(node))
+            {
+                GGML_LOG_ERROR("ggml-tensix: got %s, which it doesn't support\n",
+                    ggml_op_desc(node));
+                return GGML_STATUS_FAILED;
+            }
+            engine->start(node);
+        }
+        engine->finish();
+        return GGML_STATUS_SUCCESS;
+    }
+
+    ggml_backend_i const backend_interface = {
+        /* .get_name                = */ backend_get_name,
+        /* .free                    = */ backend_free,
+        /* .set_tensor_async        = */ nullptr,
+        /* .get_tensor_async        = */ nullptr,
+        /* .set_tensor_2d_async     = */ nullptr,
+        /* .get_tensor_2d_async     = */ nullptr,
+        /* .cpy_tensor_async        = */ nullptr,
+        /* .synchronize             = */ nullptr,
+        /* .graph_plan_create       = */ nullptr,
+        /* .graph_plan_free         = */ nullptr,
+        /* .graph_plan_update       = */ nullptr,
+        /* .graph_plan_compute      = */ nullptr,
+        /* .graph_compute           = */ backend_graph_compute,
+        /* .event_record            = */ nullptr,
+        /* .event_wait              = */ nullptr,
+        /* .graph_optimize          = */ nullptr,
+    };
+
+    ggml_guid_t backend_guid()
+    {
+        static ggml_guid guid = {0x54, 0x65, 0x6e, 0x73, 0x69, 0x78, 0x2d, 0x42,
+            0x48, 0x2d, 0x68, 0x70, 0x78, 0x2d, 0x30, 0x31};
+        return &guid;
+    }
+
+    ///////////////////////////////////////////////////////////////////////////
+    // The device
+    char const* device_get_name(ggml_backend_dev_t)
+    {
+        return "Tensix";
+    }
+
+    char const* device_get_description(ggml_backend_dev_t dev)
+    {
+        auto* const context = static_cast<device_context*>(dev->context);
+        context->get();
+        return context->description.c_str();
+    }
+
+    void device_get_memory(ggml_backend_dev_t dev, size_t* free, size_t* total)
+    {
+        auto* const engine = static_cast<device_context*>(dev->context)->get();
+        *free = engine ? engine->memory_free() : 0;
+        *total = engine ? engine->memory_total() : 0;
+    }
+
+    // enum: ggml has a function of the same name
+    enum ggml_backend_dev_type device_get_type(ggml_backend_dev_t)
+    {
+        return GGML_BACKEND_DEVICE_TYPE_GPU;
+    }
+
+    void device_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props* props)
+    {
+        props->name = device_get_name(dev);
+        props->description = device_get_description(dev);
+        props->type = device_get_type(dev);
+        device_get_memory(dev, &props->memory_free, &props->memory_total);
+        props->device_id = nullptr;    // not a PCI device seen from here
+        props->caps = {
+            /* .async                 = */ false,
+            /* .host_buffer           = */ false,
+            /* .buffer_from_host_ptr  = */ false,
+            /* .events                = */ false,
+            /* .mmap_support          = */ false,
+            /* .fast_async_host_input = */ false,
+        };
+    }
+
+    ggml_backend_buffer_type_t device_get_buffer_type(ggml_backend_dev_t dev);
+
+    ggml_backend_t device_init_backend(ggml_backend_dev_t dev, char const*)
+    {
+        if (static_cast<device_context*>(dev->context)->get() == nullptr)
+            return nullptr;
+        return new ggml_backend{
+            /* .guid    = */ backend_guid(),
+            /* .iface   = */ backend_interface,
+            /* .device  = */ dev,
+            /* .context = */ nullptr,
+        };
+    }
+
+    bool device_supports_op(ggml_backend_dev_t dev, ggml_tensor const* op)
+    {
+        if (is_view(op))
+            return true;
+        auto* const engine = static_cast<device_context*>(dev->context)->get();
+        if (engine == nullptr || !engine->supports(op))
+            return false;
+        // the inputs have to be in the card's memory already, or ggml copies
+        // them there: both work, see supports_buft
+        return true;
+    }
+
+    bool device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft)
+    {
+        return buft == device_get_buffer_type(dev);
+    }
+
+    // Operations whose weights are in another buffer: only worth moving to
+    // the card if it pays for copying the weights, which it doesn't yet.
+    bool device_offload_op(ggml_backend_dev_t, ggml_tensor const*)
+    {
+        return false;
+    }
+
+    ggml_backend_device_i const device_interface = {
+        /* .get_name             = */ device_get_name,
+        /* .get_description      = */ device_get_description,
+        /* .get_memory           = */ device_get_memory,
+        /* .get_type             = */ device_get_type,
+        /* .get_props            = */ device_get_props,
+        /* .init_backend         = */ device_init_backend,
+        /* .get_buffer_type      = */ device_get_buffer_type,
+        /* .get_host_buffer_type = */ nullptr,
+        /* .buffer_from_host_ptr = */ nullptr,
+        /* .supports_op          = */ device_supports_op,
+        /* .supports_buft        = */ device_supports_buft,
+        /* .offload_op           = */ device_offload_op,
+        /* .event_new            = */ nullptr,
+        /* .event_free           = */ nullptr,
+        /* .event_synchronize    = */ nullptr,
+    };
+
+    ///////////////////////////////////////////////////////////////////////////
+    // The registry
+    char const* reg_get_name(ggml_backend_reg_t)
+    {
+        return "Tensix";
+    }
+
+    size_t reg_get_device_count(ggml_backend_reg_t)
+    {
+        return 1;
+    }
+
+    ggml_backend_dev_t reg_get_device(ggml_backend_reg_t reg, size_t index);
+
+    void* reg_get_proc_address(ggml_backend_reg_t, char const*)
+    {
+        return nullptr;
+    }
+
+    ggml_backend_reg_i const reg_interface = {
+        /* .get_name         = */ reg_get_name,
+        /* .get_device_count = */ reg_get_device_count,
+        /* .get_device       = */ reg_get_device,
+        /* .get_proc_address = */ reg_get_proc_address,
+    };
+
+    ggml_backend_reg the_reg = {
+        /* .api_version = */ GGML_BACKEND_API_VERSION,
+        /* .iface       = */ reg_interface,
+        /* .context     = */ nullptr,
+    };
+
+    ggml_backend_device the_device = {
+        /* .iface   = */ device_interface,
+        /* .reg     = */ &the_reg,
+        /* .context = */ &the_device_context(),
+    };
+
+    ggml_backend_buffer_type the_buffer_type = {
+        /* .iface   = */ {
+            /* .get_name         = */ buft_get_name,
+            /* .alloc_buffer     = */ buft_alloc_buffer,
+            /* .alloc_buffer_n   = */ nullptr,
+            /* .get_alignment    = */ buft_get_alignment,
+            /* .get_max_size     = */ buft_get_max_size,
+            /* .get_alloc_size   = */ nullptr,
+            /* .get_alloc_size_n = */ nullptr,
+            /* .is_host          = */ buft_is_host,
+        },
+        /* .device  = */ &the_device,
+        /* .context = */ nullptr,
+    };
+
+    ggml_backend_buffer_type_t device_get_buffer_type(ggml_backend_dev_t)
+    {
+        return &the_buffer_type;
+    }
+
+    ggml_backend_dev_t reg_get_device(ggml_backend_reg_t, size_t index)
+    {
+        GGML_ASSERT(index == 0);
+        return &the_device;
+    }
+}    // namespace
+
+///////////////////////////////////////////////////////////////////////////////
+namespace ggml_tensix {
+
+    std::unique_ptr<engine> make_engine(std::string& error)
+    {
+        char const* const name = std::getenv("GGML_TENSIX_ENGINE");
+        std::string const which = name != nullptr && *name != '\0' ? name : "emulated";
+        if (which == "emulated")
+            return make_emulated_engine();
+        error = "unknown engine \"" + which + "\" (GGML_TENSIX_ENGINE)";
+        return nullptr;
+    }
+}    // namespace ggml_tensix
+
+///////////////////////////////////////////////////////////////////////////////
+ggml_backend_t ggml_backend_tensix_init(void)
+{
+    return device_init_backend(&the_device, nullptr);
+}
+
+bool ggml_backend_is_tensix(ggml_backend_t backend)
+{
+    return backend != nullptr && ggml_guid_matches(backend->guid, backend_guid());
+}
+
+ggml_backend_reg_t ggml_backend_tensix_reg(void)
+{
+    return &the_reg;
+}
+
+GGML_BACKEND_DL_IMPL(ggml_backend_tensix_reg)
