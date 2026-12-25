@@ -79,6 +79,23 @@ engine_options options(llama_context * ctx, const llama_vocab * vocab,
     return opts;
 }
 
+// Whether a context's KV cache is unified: the state of a sequence, also of
+// an empty one, starts with the cache's stream count, which is 1 for a
+// unified cache and n_seq_max for one with a stream for each sequence.
+// llama.cpp may choose the mode itself (a unified cache for models that need
+// one), so the smoke checks the mode it got instead of the one it asked for.
+bool kv_unified(llama_context * ctx) {
+    std::vector<uint8_t> bytes(llama_state_seq_get_size(ctx, 0));
+    if (bytes.empty() ||
+        llama_state_seq_get_data(ctx, bytes.data(), bytes.size(), 0) != bytes.size()) {
+        throw std::runtime_error("llama_state_seq_get_data failed");
+    }
+    const session_seq_state st = session_seq_state_parse(
+        bytes.data(), bytes.size(),
+        static_cast<uint32_t>(llama_model_n_head_kv(llama_get_model(ctx))));
+    return st.n_stream == 1;
+}
+
 std::vector<llama_token> concat(std::vector<llama_token> a,
                                 const std::vector<llama_token> & b) {
     a.insert(a.end(), b.begin(), b.end());
@@ -91,13 +108,21 @@ int main(int argc, char ** argv) {
     std::string model_path;
     bool        unified_a = false;
     bool        unified_b = false;
-    for (int i = 1; i + 1 < argc; i += 2) {
-        const std::string arg = argv[i];
-        if (arg == "--model") model_path = argv[i + 1];
-        if (arg == "--unified-a") unified_a = std::string(argv[i + 1]) == "1";
-        if (arg == "--unified-b") unified_b = std::string(argv[i + 1]) == "1";
+    // every option has a value; a cache mode is 0 or 1
+    bool usage_error = false;
+    for (int i = 1; i < argc; i += 2) {
+        const std::string arg   = argv[i];
+        const std::string value = i + 1 < argc ? argv[i + 1] : "";
+        if (arg == "--model" && !value.empty()) {
+            model_path = value;
+        } else if ((arg == "--unified-a" || arg == "--unified-b") &&
+                   (value == "0" || value == "1")) {
+            (arg == "--unified-a" ? unified_a : unified_b) = value == "1";
+        } else {
+            usage_error = true;
+        }
     }
-    if (model_path.empty()) {
+    if (usage_error || model_path.empty()) {
         std::fprintf(stderr, "usage: %s --model <path> [--unified-a 0|1] [--unified-b 0|1]\n",
                      argv[0]);
         return 2;
@@ -141,6 +166,12 @@ int main(int argc, char ** argv) {
     cp.kv_unified      = unified_b;
     ctx_b = llama_init_from_model(model, cp);
     if (ctx_a == nullptr || ctx_b == nullptr) return fail("context create failed");
+    try {
+        if (kv_unified(ctx_a) != unified_a || kv_unified(ctx_b) != unified_b)
+            return fail("llama.cpp chose another KV cache mode than the one asked for");
+    } catch (const std::exception & e) {
+        return fail(std::string("exception: ") + e.what());
+    }
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     auto tokens = [&](const std::string & text, bool bos) {
