@@ -13,6 +13,10 @@
 // whose prefix hash is the hash of the session's tokens before `matched`.
 // Asserts the part boundaries, that the parts' tokens are the session's,
 // the counters, and that nothing is lost on the way to the sink.
+//
+// --unified-a 1 and --unified-b 1 give A or B a unified KV cache (one
+// stream that both sequences share) instead of a stream for each sequence,
+// so that parts can be checked between all four combinations.
 
 #include "common.h"
 #include "llama.h"
@@ -85,11 +89,17 @@ std::vector<llama_token> concat(std::vector<llama_token> a,
 
 int main(int argc, char ** argv) {
     std::string model_path;
+    bool        unified_a = false;
+    bool        unified_b = false;
     for (int i = 1; i + 1 < argc; i += 2) {
-        if (std::string(argv[i]) == "--model") model_path = argv[i + 1];
+        const std::string arg = argv[i];
+        if (arg == "--model") model_path = argv[i + 1];
+        if (arg == "--unified-a") unified_a = std::string(argv[i + 1]) == "1";
+        if (arg == "--unified-b") unified_b = std::string(argv[i + 1]) == "1";
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "usage: %s --model <path>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s --model <path> [--unified-a 0|1] [--unified-b 0|1]\n",
+                     argv[0]);
         return 2;
     }
 
@@ -126,7 +136,9 @@ int main(int argc, char ** argv) {
     cp.n_seq_max       = 2;
     cp.n_threads       = 2;
     cp.n_threads_batch = 2;
+    cp.kv_unified      = unified_a;
     ctx_a = llama_init_from_model(model, cp);
+    cp.kv_unified      = unified_b;
     ctx_b = llama_init_from_model(model, cp);
     if (ctx_a == nullptr || ctx_b == nullptr) return fail("context create failed");
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -243,11 +255,11 @@ int main(int argc, char ** argv) {
 
         std::fprintf(stdout,
             "parts [%u,%u) [%u,%u) [%u,%u) [%u,%u) matched=%u engine_us=%lld,%lld,%lld,%lld\n"
-            "r3 hash=0x%016llx in both engines\n",
+            "r3 hash=0x%016llx in both engines (unified A=%d B=%d)\n",
             h1.from, h1.to, h2.from, h2.to, h3.from, h3.to, h4.from, h4.to, matched,
             static_cast<long long>(parts[0].engine_us), static_cast<long long>(parts[1].engine_us),
             static_cast<long long>(parts[2].engine_us), static_cast<long long>(parts[3].engine_us),
-            static_cast<unsigned long long>(r3a.hash));
+            static_cast<unsigned long long>(r3a.hash), unified_a ? 1 : 0, unified_b ? 1 : 0);
         std::fprintf(stdout, "HPX_SESSION_PARTS_AFTER_STEP_SMOKE: ALL_COMPLETED\n");
         std::fflush(stdout);
         return cleanup(0);
