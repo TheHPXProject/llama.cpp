@@ -664,6 +664,11 @@ void engine::stage_one(inbox_msg m) {
             staged_shutdown_ = true;
             break;
         case inbox_msg_kind::session_op:
+            // The arrivals staged before an end_session were submitted
+            // before it; none is drained before the operation runs.
+            if (m.session->kind == session_op_kind::end_session) {
+                m.session->arrivals_before = staged_arrivals_.size();
+            }
             staged_session_ops_.push_back(std::move(*m.session));
             break;
     }
@@ -894,12 +899,15 @@ hpx::future<void> engine::import_session(session_snapshot snapshot) {
 }
 
 void engine::post_session_op(inbox_msg im) {
-    if (stopped_.load()) {
-        fail_session_op(*im.session, std::make_exception_ptr(std::runtime_error(
-            "the engine has stopped; the session export/import didn't run")));
-        return;
+    {
+        std::lock_guard<hpx::spinlock> lk(session_ops_mtx_);
+        if (!stopped_.load()) {
+            inbox_chan_.set(std::move(im));
+            return;
+        }
     }
-    inbox_chan_.set(std::move(im));
+    fail_session_op(*im.session, std::make_exception_ptr(std::runtime_error(
+        "the engine has stopped; the session export/import didn't run")));
 }
 
 hpx::future<session_part> engine::export_range(
@@ -1024,6 +1032,17 @@ hpx::future<void> engine::import_parts(
     return fut;
 }
 
+hpx::future<void> engine::end_session(std::string session_id) {
+    inbox_msg im;
+    im.k = inbox_msg_kind::session_op;
+    im.session.emplace();
+    im.session->kind       = session_op_kind::end_session;
+    im.session->session_id = std::move(session_id);
+    hpx::future<void> fut = im.session->done.get_future();
+    post_session_op(std::move(im));
+    return fut;
+}
+
 external_release_handle engine::register_external_release_iter(int32_t K) {
     if (K < 0 || static_cast<size_t>(K) >= iter_release_promises_.size()) {
         throw std::runtime_error(
@@ -1052,7 +1071,10 @@ void engine::run() {
     run_body();
     // No session operation is accepted from here on; those already sent
     // are staged and failed below, also after an early exit of run_body.
-    stopped_.store(true);
+    {
+        std::lock_guard<hpx::spinlock> lk(session_ops_mtx_);
+        stopped_.store(true);
+    }
     pump_inbox_nonblocking();
     wait_for_parts();
     // Fail exports and imports that arrived after the last iteration.
@@ -1103,7 +1125,7 @@ void engine::run() {
     for (auto & kv : external_stream_channels_) {
         try {
             kv.second.set(token_stream_event{
-                stream_event_kind::closed, 0,
+                0, stream_event_kind::closed,
                 stream_close_reason::error});
         } catch (...) {
             // Already closed; fall through to close().
@@ -1226,7 +1248,7 @@ void engine::publish_token(seq_state & seq, int32_t token_id) {
     }
     try {
         seq.stream_channel.set(
-            token_stream_event{stream_event_kind::token, token_id,
+            token_stream_event{token_id, stream_event_kind::token,
                                stream_close_reason::completed});
     } catch (...) {
         // Channel closed unexpectedly (single-producer discipline
@@ -1245,7 +1267,7 @@ void engine::close_stream(seq_state & seq, stream_close_reason reason) {
     if (!seq.stream_enabled || seq.stream_closed) return;
     try {
         seq.stream_channel.set(
-            token_stream_event{stream_event_kind::closed, 0, reason});
+            token_stream_event{0, stream_event_kind::closed, reason});
     } catch (...) {
         // Already closed; fall through to bookkeeping.
     }
@@ -1360,7 +1382,9 @@ bool engine::finalize_and_fulfill(seq_state & seq, int32_t iter,
     // a later slice can reuse the prefix. Slice 2 only records metadata;
     // nothing reads it yet, and the slot is cleared at teardown. A
     // no-session completion takes the unchanged full-clear path.
-    const bool make_resident = !seq.owning_session_id.empty();
+    // A session ended while this request ran isn't kept.
+    const bool make_resident = !seq.owning_session_id.empty() &&
+                               !seq.end_session_on_finish;
 
     if (make_resident) {
         // Mark done WITHOUT seq_rm (clear_and_check would normally set
@@ -1654,7 +1678,7 @@ void engine::drain_external_inbox(int32_t iter) {
             if (msg.stream_channel.has_value()) {
                 try {
                     msg.stream_channel->set(token_stream_event{
-                        stream_event_kind::closed, 0, stream_close_reason::error});
+                        0, stream_event_kind::closed, stream_close_reason::error});
                     msg.stream_channel->close();
                 } catch (...) {
                     // the receiver may have dropped its half
@@ -1799,7 +1823,7 @@ bool engine::fulfill_queued_cancelled(
     if (channel.has_value()) {
         try {
             channel->set(token_stream_event{
-                stream_event_kind::closed, 0,
+                0, stream_event_kind::closed,
                 stream_close_reason::cancelled});
         } catch (...) {
             // Receiver may have dropped its half; nothing to do.
@@ -1892,7 +1916,7 @@ bool engine::fulfill_queued_shutdown_aborted(
     if (channel.has_value()) {
         try {
             channel->set(token_stream_event{
-                stream_event_kind::closed, 0,
+                0, stream_event_kind::closed,
                 stream_close_reason::error});
         } catch (...) {
             // Receiver may have dropped its half; nothing to do.
@@ -2657,6 +2681,7 @@ void engine::apply_session_ops(llama_memory_t mem) {
         staged_session_ops_.pop_front();
         session_snapshot   snap;
         range_state        range;
+        hpx::shared_future<void> sending;  // end_session
         std::exception_ptr err;
         const int64_t      t0 = now_us();
         try {
@@ -2683,6 +2708,9 @@ void engine::apply_session_ops(llama_memory_t mem) {
                     import_parts_resident(op.session_id, std::move(op.parts),
                                           op.begin, mem);
                     break;
+                case session_op_kind::end_session:
+                    sending = end_resident(op.session_id, op.arrivals_before, mem);
+                    break;
             }
         } catch (...) {
             err = std::current_exception();
@@ -2699,11 +2727,78 @@ void engine::apply_session_ops(llama_memory_t mem) {
             case session_op_kind::export_range:
                 op.range_exported.set_value(std::move(range));
                 break;
+            case session_op_kind::end_session:
+                if (sending.valid() && !sending.is_ready()) {
+                    // done once the session's last part is sent; not on
+                    // the engine task, which goes on
+                    hpx::post([done = std::move(op.done),
+                               sending = std::move(sending)]() mutable {
+                        sending.wait();
+                        done.set_value();
+                    });
+                } else {
+                    op.done.set_value();
+                }
+                break;
             default:
                 op.done.set_value();
                 break;
         }
     }
+}
+
+hpx::shared_future<void> engine::end_resident(const std::string & session_id,
+                                              size_t              arrivals_before,
+                                              llama_memory_t      mem) {
+    bool ended = false;
+    // A request of the session still runs: it isn't kept when it ends.
+    for (seq_state & seq : seqs_) {
+        if (!seq.done && seq.owning_session_id == session_id &&
+            !seq.end_session_on_finish) {
+            seq.end_session_on_finish = true;
+            ended = true;
+        }
+    }
+    // Requests submitted before the call that haven't started run without
+    // a session. The waiting ones were all submitted before: arrivals are
+    // drained only after the session operations of an iteration.
+    auto drop_session = [&](std::string & id) {
+        if (id == session_id) {
+            id.clear();
+            ended = true;
+        }
+    };
+    for (waiting_request & w : waiting_queue_consumable_) {
+        drop_session(w.session_id);
+    }
+    const size_t staged_before = std::min(arrivals_before, staged_arrivals_.size());
+    std::for_each(staged_arrivals_.begin(),
+                  staged_arrivals_.begin() + static_cast<std::ptrdiff_t>(staged_before),
+                  [&](arrival_msg & a) { drop_session(a.session_id); });
+    // the resident session's cells go, without an eviction to the store;
+    // not an eviction either
+    const uint64_t last_evicted = result_.last_evicted_resident_lru;
+    for (int32_t s = find_resident_slot(session_id); s >= 0;
+         s = find_resident_slot(session_id)) {
+        evict_resident_slot(s, mem);
+        ended = true;
+    }
+    result_.last_evicted_resident_lru = last_evicted;
+    pending_imports_.erase(session_id);
+    hpx::shared_future<void> sending;
+    if (auto it = session_exports_.find(session_id);
+        it != session_exports_.end()) {
+        if (it->second.last.valid() && !it->second.last.is_ready()) {
+            sending = it->second.last;
+            it->second.end = 0;
+        } else {
+            session_exports_.erase(it);
+        }
+    }
+    if (ended) result_.sessions_ended_count++;
+    trace::event("session_ended session=%s dropped=%d", session_id.c_str(),
+                 ended ? 1 : 0);
+    return sending;
 }
 
 // ---- Session ranges ---------------------------------------------------
@@ -3165,6 +3260,7 @@ bool engine::admit_one(int32_t              reuse_seq,
     // that already occupies [0, prefill_start).
     rseq.pos_next               = prefill_start;
     rseq.session_kept_prefix    = prefill_start;
+    rseq.end_session_on_finish  = false;
     // Slice B: a reused slot starts a fresh prefill. The admitted-prefill
     // pass in iter_build_batch sets these to (size, true) in the admission
     // iter, before sampling, so behavior is unchanged.
@@ -3993,6 +4089,7 @@ void engine::run_body() {
     result_.lcp_reuse_trimmed_tokens              = 0;
     result_.sessions_exported_count               = 0;
     result_.sessions_imported_count               = 0;
+    result_.sessions_ended_count                  = 0;
     result_.session_parts_exported_count          = 0;
     result_.session_parts_imported_count          = 0;
     result_.iter_release_fired_set.clear();

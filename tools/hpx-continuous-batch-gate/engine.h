@@ -493,6 +493,20 @@ public:
     hpx::future<void> import_parts(std::string session_id,
                                    std::vector<session_part> parts);
 
+    // end_session: the session is finished, and the engine forgets it. A
+    // resident session's cells are freed at once, without sending its
+    // tail to part_sink or evict_sink; no more parts of it are sent, and
+    // an import begun for it is dropped. A request of the session that is
+    // still running, or that was submitted before this call and hasn't
+    // started yet, isn't kept resident when it ends. The future becomes
+    // ready once the parts of the session already on their way have been
+    // sent, so that whoever keeps them can drop them after it. A session
+    // that isn't here is not an error. A request with the same session_id
+    // submitted after this call starts a new session. The engine can't
+    // tell two sessions with the same id apart: the caller doesn't end a
+    // session again once it may have started a new one with that id.
+    hpx::future<void> end_session(std::string session_id);
+
     // M4a: LIBRARY — stable engine entry point.
     // Sole entry point that touches llama_context / llama_batch /
     // llama_decode / llama_memory_seq_* / llama_get_logits_ith.
@@ -787,6 +801,7 @@ private:
         export_range   = 2,
         begin_import   = 3,
         import_parts   = 4,
+        end_session    = 5,
     };
     struct session_op_msg {
         // Declared here, defaulted in engine.cpp: clang does not see the
@@ -795,18 +810,20 @@ private:
         // std::optional<session_op_msg>::emplace() unusable.
         session_op_msg();
 
-        session_op_kind                kind = session_op_kind::export_session;
         // export_session: session_id only; import_session: full state.
         session_snapshot               snapshot;
         std::string                    session_id;  // range calls
-        uint32_t                       from = 0;    // export_range
-        uint32_t                       to   = 0;    // export_range
         session_part_header            header;      // begin_import
         std::vector<session_part>      parts;       // import_parts
-        bool                           begin = false;  // import_parts: begin first
         hpx::promise<session_snapshot> exported;        // export_session
         hpx::promise<range_state>      range_exported;  // export_range
         hpx::promise<void>             done;            // all other kinds
+        // end_session: how many arrivals were staged before it
+        size_t                         arrivals_before = 0;
+        uint32_t                       from = 0;    // export_range
+        uint32_t                       to   = 0;    // export_range
+        session_op_kind                kind = session_op_kind::export_session;
+        bool                           begin = false;  // import_parts: begin first
     };
     // An import from parts in progress: what begin_import accepted and
     // how many tokens are in place.
@@ -817,13 +834,13 @@ private:
     // A resident session an import evicted, kept until the import is in
     // place.
     struct evicted_resident {
-        int32_t                       seq_id  = -1;
         std::vector<uint8_t>          kv;
         std::string                   session_id;
         std::vector<llama_token>      tokens;
-        llama_pos                     pos_max = -1;
         uint64_t                      lru     = 0;
         std::optional<pending_import> import;
+        int32_t                       seq_id  = -1;
+        llama_pos                     pos_max = -1;
         // where the session's parts to part_sink_ had got to, and whether
         // it was evicted for cells
         uint32_t                      export_end = 0;
@@ -844,11 +861,11 @@ private:
     void restore_import_evictions(import_evictions & held, llama_memory_t mem);
     void report_import_evictions(import_evictions & held);
     struct inbox_msg {
-        inbox_msg_kind             k       = inbox_msg_kind::shutdown;
         std::optional<arrival_msg> arrival;        // valid iff k == submission
-        int32_t                    rid     = -1;   // valid iff k == cancel_rid
         ::cancel_token             token   = {};   // valid iff k == cancel_token
         std::optional<session_op_msg> session;     // valid iff k == session_op
+        int32_t                    rid     = -1;   // valid iff k == cancel_rid
+        inbox_msg_kind             k       = inbox_msg_kind::shutdown;
     };
 
     // pump_inbox_nonblocking: pull every channel message that is
@@ -880,6 +897,11 @@ private:
                                       llama_memory_t mem);
     void begin_import_resident(const std::string &         session_id,
                                const session_part_header & header);
+    // the part of end_session on the engine task: what has to be sent of
+    // the session before the call is done
+    hpx::shared_future<void> end_resident(const std::string & session_id,
+                                          size_t              arrivals_before,
+                                          llama_memory_t      mem);
     void import_parts_resident(const std::string &       session_id,
                                std::vector<session_part> parts,
                                bool                      begin,
@@ -1005,7 +1027,10 @@ private:
     std::unordered_map<std::string, pending_import> pending_imports_;
 
     // Set when run() ends; session operations sent later fail at once.
+    // session_ops_mtx_ makes sending one and setting stopped_ exclusive,
+    // so that one sent before is in the inbox for the final drain.
     std::atomic<bool> stopped_{false};
+    hpx::spinlock     session_ops_mtx_;
     // Send a session operation to the engine task, or fail it if the
     // engine has stopped.
     void post_session_op(inbox_msg im);
