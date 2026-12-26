@@ -664,6 +664,11 @@ void engine::stage_one(inbox_msg m) {
             staged_shutdown_ = true;
             break;
         case inbox_msg_kind::session_op:
+            // The arrivals staged before an end_session were submitted
+            // before it; none is drained before the operation runs.
+            if (m.session->kind == session_op_kind::end_session) {
+                m.session->arrivals_before = staged_arrivals_.size();
+            }
             staged_session_ops_.push_back(std::move(*m.session));
             break;
     }
@@ -894,12 +899,15 @@ hpx::future<void> engine::import_session(session_snapshot snapshot) {
 }
 
 void engine::post_session_op(inbox_msg im) {
-    if (stopped_.load()) {
-        fail_session_op(*im.session, std::make_exception_ptr(std::runtime_error(
-            "the engine has stopped; the session export/import didn't run")));
-        return;
+    {
+        std::lock_guard<hpx::spinlock> lk(session_ops_mtx_);
+        if (!stopped_.load()) {
+            inbox_chan_.set(std::move(im));
+            return;
+        }
     }
-    inbox_chan_.set(std::move(im));
+    fail_session_op(*im.session, std::make_exception_ptr(std::runtime_error(
+        "the engine has stopped; the session export/import didn't run")));
 }
 
 hpx::future<session_part> engine::export_range(
@@ -1063,7 +1071,10 @@ void engine::run() {
     run_body();
     // No session operation is accepted from here on; those already sent
     // are staged and failed below, also after an early exit of run_body.
-    stopped_.store(true);
+    {
+        std::lock_guard<hpx::spinlock> lk(session_ops_mtx_);
+        stopped_.store(true);
+    }
     pump_inbox_nonblocking();
     wait_for_parts();
     // Fail exports and imports that arrived after the last iteration.
@@ -2698,7 +2709,7 @@ void engine::apply_session_ops(llama_memory_t mem) {
                                           op.begin, mem);
                     break;
                 case session_op_kind::end_session:
-                    sending = end_resident(op.session_id, mem);
+                    sending = end_resident(op.session_id, op.arrivals_before, mem);
                     break;
             }
         } catch (...) {
@@ -2737,15 +2748,33 @@ void engine::apply_session_ops(llama_memory_t mem) {
 }
 
 hpx::shared_future<void> engine::end_resident(const std::string & session_id,
+                                              size_t              arrivals_before,
                                               llama_memory_t      mem) {
     bool ended = false;
-    // a request of the session still runs: it isn't kept when it ends
+    // A request of the session still runs: it isn't kept when it ends.
     for (seq_state & seq : seqs_) {
-        if (!seq.done && seq.owning_session_id == session_id) {
+        if (!seq.done && seq.owning_session_id == session_id &&
+            !seq.end_session_on_finish) {
             seq.end_session_on_finish = true;
             ended = true;
         }
     }
+    // Requests submitted before the call that haven't started run without
+    // a session. The waiting ones were all submitted before: arrivals are
+    // drained only after the session operations of an iteration.
+    auto drop_session = [&](std::string & id) {
+        if (id == session_id) {
+            id.clear();
+            ended = true;
+        }
+    };
+    for (waiting_request & w : waiting_queue_consumable_) {
+        drop_session(w.session_id);
+    }
+    const size_t staged_before = std::min(arrivals_before, staged_arrivals_.size());
+    std::for_each(staged_arrivals_.begin(),
+                  staged_arrivals_.begin() + static_cast<std::ptrdiff_t>(staged_before),
+                  [&](arrival_msg & a) { drop_session(a.session_id); });
     // the resident session's cells go, without an eviction to the store;
     // not an eviction either
     const uint64_t last_evicted = result_.last_evicted_resident_lru;

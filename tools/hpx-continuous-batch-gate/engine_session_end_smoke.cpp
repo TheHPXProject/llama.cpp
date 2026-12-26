@@ -2,17 +2,23 @@
 // finished session.
 //
 // One engine with a part_sink, which sends each part slowly, and an
-// evict_sink. Requests, greedy:
-//   sA r1: a prompt                    -> part [0, n1), sA stays resident
-//   end_session("sA")                  -> ready once that part is sent;
-//                                         sA's cells are freed
-//   sA r2: r1's prompt, reply and more -> a new session: part [0, n2)
-//   sB r3: streamed; end_session("sB") once its first token arrived
-//                                      -> r3 isn't kept: no part for it
-//   sB r4: r3's prompt, reply and more -> a new session: part [0, n4)
-//   end_session("nobody")              -> nothing to do, no error
-// Asserts the parts, the counters, that nothing was evicted or reported
-// to evict_sink, and that no KV is left after teardown.
+// evict_sink. The engine parks at the end of its first iteration (the gate
+// release barrier), with sB r3 running; while it is parked, in this order:
+//   sC r5 submitted, end_session("sC"), sC r6 submitted,
+//   end_session("sB") twice
+// and then it goes on:
+//   sB r3: ended while it runs          -> not kept: no part for it
+//   sC r5: submitted before its end     -> runs without a session: no part
+//   sC r6: submitted after the end      -> a new session: part [0, n6)
+// Then, greedy:
+//   sA r1: a prompt                     -> part [0, n1), sA stays resident
+//   end_session("sA")                   -> ready once that part is sent;
+//                                          sA's cells are freed
+//   sA r2: r1's prompt, reply and more  -> a new session: part [0, n2)
+//   end_session("nobody")               -> nothing to do, no error
+// Asserts the parts, the counters (the second end of sB isn't counted),
+// that nothing was evicted or reported to evict_sink, and that no KV is
+// left after teardown.
 
 #include "common.h"
 #include "llama.h"
@@ -31,6 +37,7 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -58,6 +65,16 @@ submit_request build(int32_t rid, const std::vector<llama_token> & prompt,
     req.want_stream   = stream;
     req.session_id    = session;
     return req;
+}
+
+template <typename Fut>
+bool poll_ready(Fut & f, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!f.is_ready()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return true;
 }
 
 std::vector<llama_token> concat(std::vector<llama_token> a,
@@ -93,8 +110,24 @@ int main(int argc, char ** argv) {
         hpx_runtime::stop();
         return rc;
     };
+    // The engine and its run task, stopped and joined on every exit,
+    // before the context goes.
+    std::optional<engine> e;
+    hpx::future<void>     run;
+    auto stop_engine = [&]() {
+        if (run.valid()) {
+            e->request_shutdown();
+            try {
+                run.get();
+            } catch (...) {
+                // the failure is reported already
+            }
+        }
+        e.reset();
+    };
     auto fail = [&](const std::string & reason) {
         emit_fail(reason);
+        stop_engine();
         return cleanup(1);
     };
 
@@ -132,7 +165,9 @@ int main(int argc, char ** argv) {
     opts.lib.keep_alive             = true;
     opts.preload.waiting_queue      = &empty;
     opts.gate_test.cancel_after     = -1;
-    opts.gate_test.max_decode_iters = 0;
+    // the engine parks at the end of its first iteration
+    opts.gate_test.release_iter_set = {1};
+    opts.gate_test.max_decode_iters = 1;
     opts.lib.part_sink = [&](session_part part) {
         {
             std::lock_guard<std::mutex> l(lock);
@@ -152,24 +187,65 @@ int main(int argc, char ** argv) {
     };
 
     try {
-        engine e(std::move(opts));
-        hpx::future<void> run = hpx::async([&] { e.run(); });
+        e.emplace(std::move(opts));
+        external_release_handle rel = e->register_external_release_iter(1);
+        run = hpx::async([&] { e->run(); });
 
         auto ask = [&](int32_t rid, const std::vector<llama_token> & p,
                        const char * session) {
             request_result r =
-                e.submit_request(build(rid, p, session, 8, false)).result.get();
+                e->submit_request(build(rid, p, session, 8, false)).result.get();
             if (r.status != request_status::completed)
                 throw std::runtime_error("request " + std::to_string(rid) +
                                          " did not complete");
             return r;
         };
+        constexpr auto timeout = std::chrono::milliseconds(60000);
+
+        // sB r3 runs when the engine parks; the calls below reach it in
+        // this order while it is parked
+        const std::vector<llama_token> p3 =
+            tokens(std::string(SHARED) + " The topic is beta.", true);
+        const std::vector<llama_token> p5 =
+            tokens(std::string(SHARED) + " The topic is gamma.", true);
+        submit_handle h3 = e->submit_request(build(3, p3, "sB", 64, false));
+        if (!poll_ready(rel.release_future, timeout)) {
+            rel.ack_promise.set_value();
+            return fail("the engine did not park at the end of iteration 1");
+        }
+        rel.release_future.get();
+        submit_handle h5 = e->submit_request(build(5, p5, "sC", 8, false));
+        hpx::future<void> end_c = e->end_session("sC");
+        submit_handle h6 = e->submit_request(build(6, p5, "sC", 8, false));
+        hpx::future<void> end_b1 = e->end_session("sB");
+        hpx::future<void> end_b2 = e->end_session("sB");
+        rel.ack_promise.set_value();
+        end_c.get();
+        end_b1.get();
+        end_b2.get();
+        const request_result r3 = h3.result.get();
+        const request_result r5 = h5.result.get();
+        const request_result r6 = h6.result.get();
+        if (r3.status != request_status::completed ||
+            r5.status != request_status::completed ||
+            r6.status != request_status::completed)
+            return fail("r3, r5 or r6 did not complete");
+        if (r3.n_decoded != 64)
+            return fail("r3 decoded " + std::to_string(r3.n_decoded) + ", not 64");
+        // r6's part is sent on another task; wait for it, so that sA's
+        // count below starts from it (the parts of all sessions are
+        // checked once the engine has stopped)
+        for (int i = 0; i != 20000 && sent.load() == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (sent.load() != 1)
+            return fail("parts sent after r6: " + std::to_string(sent.load()) +
+                        ", not 1");
 
         const std::vector<llama_token> p1 =
             tokens(std::string(SHARED) + " The topic is alpha.", true);
         const request_result r1 = ask(1, p1, "sA");
-        e.end_session("sA").get();
-        if (count("sA") != 1 || sent.load() != 1)
+        e->end_session("sA").get();
+        if (count("sA") != 1 || sent.load() != 2)
             return fail("end_session(sA) was done before the part of r1 was "
                         "sent: parts " + std::to_string(count("sA")) +
                         ", sent " + std::to_string(sent.load()));
@@ -177,59 +253,37 @@ int main(int argc, char ** argv) {
         const std::vector<llama_token> p2 = concat(
             concat(p1, r1.generated_tokens), tokens(" Tell me more.", false));
         ask(2, p2, "sA");
-        e.end_session("sA").get();
+        e->end_session("sA").get();
         if (count("sA") != 2)
             return fail("r2 sent " + std::to_string(count("sA") - 1) + " parts, not 1");
 
-        // sB ends while its request still runs
-        const std::vector<llama_token> p3 =
-            tokens(std::string(SHARED) + " The topic is beta.", true);
-        submit_handle h = e.submit_request(build(3, p3, "sB", 64, true));
-        if (!h.stream.has_value()) return fail("r3 has no stream");
-        bool ended_while_running = false;
-        for (;;) {
-            const token_stream_event ev = h.stream->get(hpx::launch::sync);
-            if (ev.kind != stream_event_kind::token) break;
-            if (!ended_while_running) {
-                e.end_session("sB").get();
-                ended_while_running = true;
-            }
-        }
-        const request_result r3 = h.result.get();
-        if (r3.status != request_status::completed)
-            return fail("r3 did not complete");
-        if (!ended_while_running) return fail("r3 streamed no token");
-        if (r3.n_decoded < 2)
-            return fail("r3 ended before end_session could reach it");
-        if (count("sB") != 0)
-            return fail("r3 was kept after its session ended: " +
-                        std::to_string(count("sB")) + " parts");
+        e->end_session("nobody").get();
 
-        const std::vector<llama_token> p4 = concat(
-            concat(p3, r3.generated_tokens), tokens(" And then?", false));
-        ask(4, p4, "sB");
+        e->request_shutdown();
+        hpx::future<void> stopped = std::move(run);
+        stopped.get();
 
-        e.end_session("nobody").get();
-
-        e.request_shutdown();
-        run.get();
-
-        const engine_result & er = e.result();
+        const engine_result & er = e->result();
         std::lock_guard<std::mutex> l(lock);
         const std::vector<session_part> & a = parts["sA"];
-        const std::vector<session_part> & b = parts["sB"];
-        if (b.size() != 1)
-            return fail("sB has " + std::to_string(b.size()) + " parts, not 1");
+        const std::vector<session_part> & c = parts["sC"];
+        if (!parts["sB"].empty())
+            return fail("r3 was kept after its session ended: " +
+                        std::to_string(parts["sB"].size()) + " parts");
+        if (c.size() != 1)
+            return fail("sC has " + std::to_string(c.size()) +
+                        " parts, not 1 (r6 only)");
         if (a[0].header.from != 0 || a[1].header.from != 0 ||
-            b[0].header.from != 0)
+            c[0].header.from != 0)
             return fail("a part after end_session does not start at 0: " +
                         std::to_string(a[1].header.from) + ", " +
-                        std::to_string(b[0].header.from));
-        if (a[1].header.to < p2.size() || b[0].header.to < p4.size())
+                        std::to_string(c[0].header.from));
+        if (a[1].header.to < p2.size() || c[0].header.to < p5.size())
             return fail("a part after end_session does not hold its prompt");
-        if (er.sessions_ended_count != 3)
+        // sC (r5 waiting), sB (r3 running) and sA twice; not the second sB
+        if (er.sessions_ended_count != 4)
             return fail("sessions_ended_count " +
-                        std::to_string(er.sessions_ended_count) + ", not 3");
+                        std::to_string(er.sessions_ended_count) + ", not 4");
         if (er.session_reuse_admitted_count != 0 ||
             er.lcp_reuse_admitted_count != 0)
             return fail("a request reused the KV of an ended session");
@@ -244,13 +298,14 @@ int main(int argc, char ** argv) {
         if (!er.residual_kv_ok) return fail("residual KV after teardown");
 
         std::fprintf(stdout,
-            "sA parts [%u,%u) [%u,%u), sB part [%u,%u), r3 decoded %d, "
+            "sA parts [%u,%u) [%u,%u), sC part [%u,%u), r3 decoded %d, "
             "sessions ended %d\n",
             a[0].header.from, a[0].header.to, a[1].header.from, a[1].header.to,
-            b[0].header.from, b[0].header.to, r3.n_decoded,
+            c[0].header.from, c[0].header.to, r3.n_decoded,
             er.sessions_ended_count);
         std::fprintf(stdout, "HPX_SESSION_END_SMOKE: ALL_COMPLETED\n");
         std::fflush(stdout);
+        stop_engine();
         return cleanup(0);
     } catch (const std::exception & ex) {
         return fail(std::string("exception: ") + ex.what());

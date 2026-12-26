@@ -497,11 +497,14 @@ public:
     // resident session's cells are freed at once, without sending its
     // tail to part_sink or evict_sink; no more parts of it are sent, and
     // an import begun for it is dropped. A request of the session that is
-    // still running isn't kept resident when it ends. The future becomes
+    // still running, or that was submitted before this call and hasn't
+    // started yet, isn't kept resident when it ends. The future becomes
     // ready once the parts of the session already on their way have been
     // sent, so that whoever keeps them can drop them after it. A session
-    // that isn't here is not an error. A later request with the same
-    // session_id starts a new session.
+    // that isn't here is not an error. A request with the same session_id
+    // submitted after this call starts a new session. The engine can't
+    // tell two sessions with the same id apart: the caller doesn't end a
+    // session again once it may have started a new one with that id.
     hpx::future<void> end_session(std::string session_id);
 
     // M4a: LIBRARY — stable engine entry point.
@@ -815,6 +818,8 @@ private:
         hpx::promise<session_snapshot> exported;        // export_session
         hpx::promise<range_state>      range_exported;  // export_range
         hpx::promise<void>             done;            // all other kinds
+        // end_session: how many arrivals were staged before it
+        size_t                         arrivals_before = 0;
         uint32_t                       from = 0;    // export_range
         uint32_t                       to   = 0;    // export_range
         session_op_kind                kind = session_op_kind::export_session;
@@ -895,6 +900,7 @@ private:
     // the part of end_session on the engine task: what has to be sent of
     // the session before the call is done
     hpx::shared_future<void> end_resident(const std::string & session_id,
+                                          size_t              arrivals_before,
                                           llama_memory_t      mem);
     void import_parts_resident(const std::string &       session_id,
                                std::vector<session_part> parts,
@@ -1021,7 +1027,10 @@ private:
     std::unordered_map<std::string, pending_import> pending_imports_;
 
     // Set when run() ends; session operations sent later fail at once.
+    // session_ops_mtx_ makes sending one and setting stopped_ exclusive,
+    // so that one sent before is in the inbox for the final drain.
     std::atomic<bool> stopped_{false};
+    hpx::spinlock     session_ops_mtx_;
     // Send a session operation to the engine task, or fail it if the
     // engine has stopped.
     void post_session_op(inbox_msg im);
