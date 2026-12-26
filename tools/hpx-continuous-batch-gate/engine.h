@@ -588,18 +588,33 @@ private:
     // slots finish. Always true with a stream for each sequence.
     bool make_room(size_t waiter_idx, int32_t seq_id, llama_memory_t mem);
 
+    // The report of an eviction to evict_sink_, once `sent` is ready.
+    struct eviction_report {
+        std::string                        session_id;
+        hpx::shared_future<void>           sent;
+        std::shared_ptr<std::atomic<bool>> stored;
+    };
+    // What an import evicted: the evicted sessions, to put back if the
+    // import fails, and their reports, made only once it succeeded.
+    struct evicted_resident;
+    struct import_evictions;
+
     // As make_room, for `need` cells of slot `seq_id` (-1: a free slot)
     // in all, those it holds already included. `why` names the cause in
-    // the trace. False at once, without evicting, if `need` exceeds the
-    // whole cache.
+    // the trace. False at once, without evicting, if `need` doesn't fit
+    // beside the active slots even with every inactive resident session
+    // gone. With `held` (an import), each victim is kept there instead
+    // of being reported.
     bool make_room_for(uint64_t need, int32_t seq_id, llama_memory_t mem,
-                       const char * why);
+                       const char * why, import_evictions * held = nullptr);
 
     // Evicts an inactive resident slot (evict_resident_slot) after it has
     // sent the part of its session that part_sink_ hasn't accepted yet;
     // reports the eviction to evict_sink_ once that part is sent. Engine
     // task only.
-    void evict_to_store(int32_t seq_id, llama_memory_t mem);
+    void evict_to_store(int32_t seq_id, llama_memory_t mem,
+                        std::vector<eviction_report> * held = nullptr);
+    void report_eviction(eviction_report r);
     std::function<void(std::string, bool)> evict_sink_;
     // the eviction reports still running, waited for in wait_for_parts
     std::vector<hpx::shared_future<void>> eviction_reports_;
@@ -804,10 +819,20 @@ private:
         uint64_t                      lru     = 0;
         std::optional<pending_import> import;
     };
+    struct import_evictions {
+        std::vector<evicted_resident> saved;
+        std::vector<eviction_report>  reports;
+    };
+    evicted_resident save_resident(int32_t seq_id);
     std::optional<evicted_resident> evict_for_import(
-        llama_memory_t mem, const char * what, const std::string & session_id);
+        llama_memory_t mem, const char * what, const std::string & session_id,
+        import_evictions & held);
     void restore_evicted(std::optional<evicted_resident> & victim,
                          llama_memory_t mem);
+    // After a failed import: the sessions it evicted back in place, their
+    // reports dropped. After a successful one: the reports made.
+    void restore_import_evictions(import_evictions & held, llama_memory_t mem);
+    void report_import_evictions(import_evictions & held);
     struct inbox_msg {
         inbox_msg_kind             k       = inbox_msg_kind::shutdown;
         std::optional<arrival_msg> arrival;        // valid iff k == submission

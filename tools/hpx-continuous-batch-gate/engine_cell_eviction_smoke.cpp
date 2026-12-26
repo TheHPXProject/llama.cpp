@@ -3,7 +3,8 @@
 //
 // One engine, a unified cache of P cells (n_ctx 512) shared by 4 sequences,
 // a part_sink that keeps the parts (and refuses session sA's first one),
-// and an evict_sink. Prompts of L = 2P/5 and L2 = 3P/5 tokens, budget 8:
+// and an evict_sink. Prompts of L = 2P/5 and L2 = 3P/5 + 16 tokens, budget
+// 8; L + L2 > P even if no generated token stays in the cache:
 //   1. sA, sB: both resident (about 2L cells). sC needs L + 8 more cells:
 //      the engine evicts sA, the least recently used. The store lacks sA
 //      (its part was refused), so the engine sends sA from 0 before the
@@ -15,7 +16,10 @@
 //   4. sA imported again from its parts in the store: sE holds L2 + 8
 //      cells, so the import has to evict sE (to the store) before it can
 //      write sA's cells.
-// Asserts the counters (5 cell evictions, 1 part sent for an eviction,
+//   5. A damaged snapshot of 3P/5 tokens: the import evicts sA for room,
+//      llama.cpp rejects the snapshot, and sA is back in place, neither
+//      reported nor changed.
+// Asserts the counters (6 cell evictions, the one undone in 5 included, 1 part sent for an eviction,
 // 1 refused request), the evicted sessions (each report runs on its own
 // task, so their order isn't fixed), that the store held each evicted
 // session up to its last token when it was reported, the part of sA (from
@@ -141,7 +145,7 @@ int main(int argc, char ** argv) {
         return t;
     };
     const size_t L  = pool * 2 / 5;
-    const size_t L2 = pool * 3 / 5;
+    const size_t L2 = pool * 3 / 5 + 16;
 
     std::mutex                lock;
     std::vector<session_part> parts;       // the parts the sink kept
@@ -232,6 +236,25 @@ int main(int argc, char ** argv) {
                          [](const session_part & p) { return p.header.session_id == "sA"; });
         }
         e->import_parts("sA", std::move(sa_parts)).get();
+        const uint32_t sa_end = session_end["sA"];
+        const session_part sa_before = e->export_range("sA", 0, sa_end).get();
+
+        // 5. a failed import puts back what it evicted
+        session_snapshot bad;
+        bad.session_id = "sX";
+        bad.tokens     = prompt("rope", pool * 3 / 5);
+        bad.kv.assign(64, 0xff);
+        bool rejected = false;
+        try {
+            e->import_session(std::move(bad)).get();
+        } catch (const std::exception &) {
+            rejected = true;
+        }
+        if (!rejected) return fail("a damaged snapshot was imported");
+        const session_part sa_after = e->export_range("sA", 0, sa_end).get();
+        if (session_part_tokens(sa_after) != session_part_tokens(sa_before) ||
+            sa_after.payload != sa_before.payload)
+            return fail("sA was not put back as it was after the failed import");
 
         e->request_shutdown();
         run.get();
@@ -242,9 +265,9 @@ int main(int argc, char ** argv) {
         std::sort(sorted.begin(), sorted.end());
         std::string names;
         for (const std::string & s : sorted) names += s + " ";
-        if (er.cell_evictions_count != 5 || names != "sA sB sC sD sE ")
+        if (er.cell_evictions_count != 6 || names != "sA sB sC sD sE ")
             return fail("evictions: " + std::to_string(er.cell_evictions_count) + " counted, [" +
-                        names + "] reported, expected 5 [sA sB sC sD sE]");
+                        names + "] reported, expected 6 [sA sB sC sD sE]");
         if (!all_stored) return fail("an eviction was reported as not stored");
         for (const auto & [s, end] : evicted_end) {
             if (end != session_end[s])
