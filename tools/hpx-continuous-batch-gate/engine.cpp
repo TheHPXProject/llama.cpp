@@ -2381,6 +2381,9 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem,
         }
         sent = e.last;
     }
+    // The slot is cleared before the report is made, so that the report
+    // knows the session isn't resident any more.
+    evict_resident_slot(seq_id, mem);
     if (evict_sink_) {
         eviction_report r{session_id, std::move(sent), std::move(stored)};
         if (held) {
@@ -2389,7 +2392,6 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem,
             report_eviction(std::move(r));
         }
     }
-    evict_resident_slot(seq_id, mem);
 }
 
 void engine::report_eviction(eviction_report r) {

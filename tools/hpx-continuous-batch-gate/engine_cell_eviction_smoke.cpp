@@ -16,7 +16,7 @@
 //   4. sA imported again from its parts in the store: sE holds L2 + 8
 //      cells, so the import has to evict sE (to the store) before it can
 //      write sA's cells.
-//   5. A damaged snapshot of 3P/5 tokens: the import evicts sA for room,
+//   5. A damaged snapshot of L2 tokens: the import evicts sA for room,
 //      llama.cpp rejects the snapshot, and sA is back in place, neither
 //      reported nor changed.
 //   6. sA and sF resident, the damaged snapshot again, and the second
@@ -247,7 +247,7 @@ int main(int argc, char ** argv) {
         // 5. a failed import puts back what it evicted
         session_snapshot bad;
         bad.session_id = "sX";
-        bad.tokens     = prompt("rope", pool * 3 / 5);
+        bad.tokens     = prompt("rope", L2);
         bad.kv.assign(64, 0xff);
         bool rejected = false;
         try {
@@ -267,7 +267,7 @@ int main(int argc, char ** argv) {
         const session_part sf_before = e->export_range("sF", 0, sf_end).get();
         session_snapshot bad2;
         bad2.session_id = "sY";
-        bad2.tokens     = prompt("rope", pool * 3 / 5);
+        bad2.tokens     = prompt("rope", L2);
         bad2.kv.assign(64, 0xff);
         bool failed_save = false;
         try {
