@@ -23,10 +23,10 @@ constexpr uint64_t k_fnv_basis      = 0xcbf29ce484222325ull;
 
 // ---- little-endian wire integers --------------------------------------
 
-void put_u32(std::vector<uint8_t> & out, uint32_t v) {
+template <typename Bytes> void put_u32(Bytes & out, uint32_t v) {
     for (int i = 0; i < 4; i++) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
 }
-void put_u64(std::vector<uint8_t> & out, uint64_t v) {
+template <typename Bytes> void put_u64(Bytes & out, uint64_t v) {
     for (int i = 0; i < 8; i++) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
 }
 uint32_t get_u32(const uint8_t * p) {
@@ -60,14 +60,22 @@ struct state_reader {
     }
 };
 
-template <typename T> void put_native(std::vector<uint8_t> & out, T v) {
+template <typename T, typename Bytes> void put_native(Bytes & out, T v) {
     const size_t at = out.size();
     out.resize(at + sizeof(T));
     std::memcpy(out.data() + at, &v, sizeof(T));
 }
 
-void put_bytes(std::vector<uint8_t> & out, const uint8_t * p, size_t n) {
-    out.insert(out.end(), p, p + n);
+template <typename Bytes> void put_bytes(Bytes & out, const uint8_t * p, size_t n) {
+    if constexpr (std::is_same_v<Bytes, session_bytes>) {
+        // sized without zeroing, then copied with memmove: insert would
+        // construct byte by byte with an allocator other than std::allocator
+        const size_t at = out.size();
+        out.resize(at + n);
+        std::copy(p, p + n, out.data() + at);
+    } else {
+        out.insert(out.end(), p, p + n);
+    }
 }
 
 // ---- layout ------------------------------------------------------------

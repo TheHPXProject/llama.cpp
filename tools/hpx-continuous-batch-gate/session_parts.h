@@ -51,9 +51,14 @@
 
 #include "llama.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 inline constexpr uint32_t session_part_format_version = 1;
@@ -97,13 +102,62 @@ struct session_part_header {
     session_kv_layout layout;
 };
 
+// An allocator that leaves the elements uninitialized where
+// std::allocator would value-initialize them (resize, the size
+// constructor), for buffers that are written whole right after they are
+// sized: KV state copied out of llama.cpp, and payloads that a
+// deserializer (HPX) reads into. Zeroing them first would touch every
+// byte once more, 100 MiB and more for a whole conversation.
+template <typename T>
+struct session_no_init_allocator : std::allocator<T> {
+    using value_type = T;
+
+    template <typename U>
+    struct rebind {
+        using other = session_no_init_allocator<U>;
+    };
+
+    session_no_init_allocator() noexcept = default;
+
+    template <typename U>
+    session_no_init_allocator(const session_no_init_allocator<U> &) noexcept {}
+
+    template <typename U>
+    void construct(U * p) noexcept(std::is_nothrow_default_constructible_v<U>) {
+        ::new (static_cast<void *>(p)) U;
+    }
+
+    template <typename U, typename... Args>
+    void construct(U * p, Args &&... args) {
+        ::new (static_cast<void *>(p)) U(std::forward<Args>(args)...);
+    }
+};
+
+// Bytes of KV state and of part payloads (see session_no_init_allocator)
+using session_bytes = std::vector<uint8_t, session_no_init_allocator<uint8_t>>;
+
+// A copy of bytes: sized without zeroing, then copied with memmove. The
+// copy constructor of a vector with an allocator other than std::allocator
+// constructs byte by byte, which is fast only where the compiler vectorizes
+// the loop (at -O3, not at -O2).
+inline session_bytes session_bytes_copy(const session_bytes & bytes) {
+    session_bytes copy(bytes.size());
+    std::copy(bytes.begin(), bytes.end(), copy.begin());
+    return copy;
+}
+
 struct session_part {
     session_part_header  header;
-    std::vector<uint8_t> payload;
+    session_bytes        payload;
     // Time the exporting engine's task spent on this part. Local to the
     // process that exported it: not part of the wire format, not checked.
     int64_t              engine_us = 0;
 };
+
+// A copy of a part, its payload copied as session_bytes_copy does
+inline session_part session_part_copy(const session_part & part) {
+    return {part.header, session_bytes_copy(part.payload), part.engine_us};
+}
 
 // FNV-1a 64 over bytes, continuing from `h`.
 uint64_t session_fnv1a(const void * data, size_t n,

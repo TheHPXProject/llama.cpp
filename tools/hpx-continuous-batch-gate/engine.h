@@ -787,7 +787,7 @@ private:
     struct range_state {
         std::string              session_id;
         std::vector<llama_token> tokens;  // the whole session's
-        std::vector<uint8_t>     bytes;   // llama_state_seq_get_data_range
+        session_bytes            bytes;   // llama_state_seq_get_data_range
         uint32_t                 from      = 0;
         uint32_t                 to        = 0;
         uint32_t                 n_head_kv = 0;
@@ -834,7 +834,7 @@ private:
     // A resident session an import evicted, kept until the import is in
     // place.
     struct evicted_resident {
-        std::vector<uint8_t>          kv;
+        session_bytes                 kv;
         std::string                   session_id;
         std::vector<llama_token>      tokens;
         uint64_t                      lru     = 0;
@@ -910,8 +910,8 @@ private:
     bool session_exists_here(const std::string & session_id) const;
     void refuse_while_decoding(const std::string & session_id,
                                const char * what) const;
-    std::vector<uint8_t> seq_state_bytes(int32_t seq_id);
-    session_seq_state    parse_own_state(const std::vector<uint8_t> & bytes);
+    session_bytes        seq_state_bytes(int32_t seq_id);
+    session_seq_state    parse_own_state(const session_bytes & bytes);
     void                 learn_kv_layout();
     std::string          layout_mismatch(const session_kv_layout & layout) const;
     uint64_t             model_id();

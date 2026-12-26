@@ -2827,8 +2827,8 @@ bool engine::session_exists_here(const std::string & session_id) const {
     return false;
 }
 
-std::vector<uint8_t> engine::seq_state_bytes(int32_t seq_id) {
-    std::vector<uint8_t> bytes(llama_state_seq_get_size(ctx_, seq_id));
+session_bytes engine::seq_state_bytes(int32_t seq_id) {
+    session_bytes bytes(llama_state_seq_get_size(ctx_, seq_id));
     const size_t written = llama_state_seq_get_data(
         ctx_, bytes.data(), bytes.size(), seq_id);
     if (written == 0 || written != bytes.size()) {
@@ -2838,7 +2838,7 @@ std::vector<uint8_t> engine::seq_state_bytes(int32_t seq_id) {
     return bytes;
 }
 
-session_seq_state engine::parse_own_state(const std::vector<uint8_t> & bytes) {
+session_seq_state engine::parse_own_state(const session_bytes & bytes) {
     const llama_model * model = llama_get_model(ctx_);
     session_seq_state st = session_seq_state_parse(
         bytes.data(), bytes.size(),
@@ -3095,7 +3095,7 @@ void engine::import_parts_resident(const std::string &       session_id,
     const int32_t seq_id = first
         ? slot : seqs_[static_cast<size_t>(slot)].seq_id;
 
-    std::vector<uint8_t> before;
+    session_bytes        before;
     std::vector<uint8_t> after;
     try {
         before = seq_state_bytes(seq_id);

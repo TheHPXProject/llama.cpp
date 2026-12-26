@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "session_parts.h"
 #include "token_hash.h"
 
 #include "llama.h"
@@ -639,7 +640,7 @@ struct submit_request {
 struct session_snapshot {
     std::string              session_id;
     std::vector<llama_token> tokens;
-    std::vector<uint8_t>     kv;
+    session_bytes            kv;
     // Time the exporting engine's task spent on this snapshot.
     int64_t                  engine_us = 0;
 };
