@@ -85,16 +85,16 @@ struct session_kv_layout {
 };
 
 struct session_part_header {
-    uint32_t          format_version   = session_part_format_version;
     std::string       session_id;
-    uint32_t          from             = 0;
-    uint32_t          to               = 0;
     uint64_t          model_id         = 0;
-    session_kv_layout layout;
     uint64_t          prefix_hash      = 0;
     uint64_t          payload_bytes    = 0;
     uint64_t          payload_checksum = 0;
     uint64_t          header_checksum  = 0;
+    uint32_t          format_version   = session_part_format_version;
+    uint32_t          from             = 0;
+    uint32_t          to               = 0;
+    session_kv_layout layout;
 };
 
 struct session_part {

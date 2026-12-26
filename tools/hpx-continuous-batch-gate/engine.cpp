@@ -1114,7 +1114,7 @@ void engine::run() {
     for (auto & kv : external_stream_channels_) {
         try {
             kv.second.set(token_stream_event{
-                stream_event_kind::closed, 0,
+                0, stream_event_kind::closed,
                 stream_close_reason::error});
         } catch (...) {
             // Already closed; fall through to close().
@@ -1237,7 +1237,7 @@ void engine::publish_token(seq_state & seq, int32_t token_id) {
     }
     try {
         seq.stream_channel.set(
-            token_stream_event{stream_event_kind::token, token_id,
+            token_stream_event{token_id, stream_event_kind::token,
                                stream_close_reason::completed});
     } catch (...) {
         // Channel closed unexpectedly (single-producer discipline
@@ -1256,7 +1256,7 @@ void engine::close_stream(seq_state & seq, stream_close_reason reason) {
     if (!seq.stream_enabled || seq.stream_closed) return;
     try {
         seq.stream_channel.set(
-            token_stream_event{stream_event_kind::closed, 0, reason});
+            token_stream_event{0, stream_event_kind::closed, reason});
     } catch (...) {
         // Already closed; fall through to bookkeeping.
     }
@@ -1667,7 +1667,7 @@ void engine::drain_external_inbox(int32_t iter) {
             if (msg.stream_channel.has_value()) {
                 try {
                     msg.stream_channel->set(token_stream_event{
-                        stream_event_kind::closed, 0, stream_close_reason::error});
+                        0, stream_event_kind::closed, stream_close_reason::error});
                     msg.stream_channel->close();
                 } catch (...) {
                     // the receiver may have dropped its half
@@ -1812,7 +1812,7 @@ bool engine::fulfill_queued_cancelled(
     if (channel.has_value()) {
         try {
             channel->set(token_stream_event{
-                stream_event_kind::closed, 0,
+                0, stream_event_kind::closed,
                 stream_close_reason::cancelled});
         } catch (...) {
             // Receiver may have dropped its half; nothing to do.
@@ -1905,7 +1905,7 @@ bool engine::fulfill_queued_shutdown_aborted(
     if (channel.has_value()) {
         try {
             channel->set(token_stream_event{
-                stream_event_kind::closed, 0,
+                0, stream_event_kind::closed,
                 stream_close_reason::error});
         } catch (...) {
             // Receiver may have dropped its half; nothing to do.

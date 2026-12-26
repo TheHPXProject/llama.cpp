@@ -807,18 +807,18 @@ private:
         // std::optional<session_op_msg>::emplace() unusable.
         session_op_msg();
 
-        session_op_kind                kind = session_op_kind::export_session;
         // export_session: session_id only; import_session: full state.
         session_snapshot               snapshot;
         std::string                    session_id;  // range calls
-        uint32_t                       from = 0;    // export_range
-        uint32_t                       to   = 0;    // export_range
         session_part_header            header;      // begin_import
         std::vector<session_part>      parts;       // import_parts
-        bool                           begin = false;  // import_parts: begin first
         hpx::promise<session_snapshot> exported;        // export_session
         hpx::promise<range_state>      range_exported;  // export_range
         hpx::promise<void>             done;            // all other kinds
+        uint32_t                       from = 0;    // export_range
+        uint32_t                       to   = 0;    // export_range
+        session_op_kind                kind = session_op_kind::export_session;
+        bool                           begin = false;  // import_parts: begin first
     };
     // An import from parts in progress: what begin_import accepted and
     // how many tokens are in place.
@@ -829,13 +829,13 @@ private:
     // A resident session an import evicted, kept until the import is in
     // place.
     struct evicted_resident {
-        int32_t                       seq_id  = -1;
         std::vector<uint8_t>          kv;
         std::string                   session_id;
         std::vector<llama_token>      tokens;
-        llama_pos                     pos_max = -1;
         uint64_t                      lru     = 0;
         std::optional<pending_import> import;
+        int32_t                       seq_id  = -1;
+        llama_pos                     pos_max = -1;
         // where the session's parts to part_sink_ had got to, and whether
         // it was evicted for cells
         uint32_t                      export_end = 0;
@@ -856,11 +856,11 @@ private:
     void restore_import_evictions(import_evictions & held, llama_memory_t mem);
     void report_import_evictions(import_evictions & held);
     struct inbox_msg {
-        inbox_msg_kind             k       = inbox_msg_kind::shutdown;
         std::optional<arrival_msg> arrival;        // valid iff k == submission
-        int32_t                    rid     = -1;   // valid iff k == cancel_rid
         ::cancel_token             token   = {};   // valid iff k == cancel_token
         std::optional<session_op_msg> session;     // valid iff k == session_op
+        int32_t                    rid     = -1;   // valid iff k == cancel_rid
+        inbox_msg_kind             k       = inbox_msg_kind::shutdown;
     };
 
     // pump_inbox_nonblocking: pull every channel message that is
