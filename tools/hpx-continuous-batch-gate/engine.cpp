@@ -445,6 +445,7 @@ engine::engine(engine_options opts)
 {
     part_sink_  = std::move(opts.lib.part_sink);
     evict_sink_ = std::move(opts.lib.evict_sink);
+    fail_resident_save_ = opts.gate_test.fail_resident_save;
     if (opts.lib.ctx == nullptr) {
         throw std::invalid_argument(
             "engine_options::lib.ctx must be non-null");
@@ -2323,6 +2324,7 @@ bool engine::make_room_for(uint64_t need, int32_t seq_id, llama_memory_t mem,
                      static_cast<unsigned long long>(taken), cell_pool_);
         if (held) {
             held->saved.push_back(save_resident(victim));
+            held->saved.back().for_cells = true;
             evict_to_store(victim, mem, &held->reports);
         } else {
             evict_to_store(victim, mem);
@@ -2451,6 +2453,9 @@ void engine::evict_resident_slot(int32_t seq_id, llama_memory_t mem) {
 // session, as admission does, but keeps its state until the import is in
 // place, so a refused import can give the slot back to it.
 engine::evicted_resident engine::save_resident(int32_t seq_id) {
+    if (resident_saves_++ == fail_resident_save_) {
+        throw std::runtime_error("gate_test: save_resident fails");
+    }
     const seq_state & rs = seqs_[static_cast<size_t>(seq_id)];
     evicted_resident v;
     v.seq_id     = rs.seq_id;
@@ -2462,6 +2467,10 @@ engine::evicted_resident engine::save_resident(int32_t seq_id) {
     if (auto it = pending_imports_.find(v.session_id);
         it != pending_imports_.end()) {
         v.import = it->second;
+    }
+    if (auto it = session_exports_.find(v.session_id);
+        it != session_exports_.end()) {
+        v.export_end = it->second.end;
     }
     return v;
 }
@@ -2526,7 +2535,13 @@ void engine::restore_evicted(std::optional<evicted_resident> & victim,
     rs.resident_pos_max    = v.pos_max;
     rs.resident_lru        = v.lru;
     if (v.import) pending_imports_[v.session_id] = std::move(*v.import);
+    // Its parts go on from where they were; a part sent at the eviction
+    // only overlaps the next one, which the receiver cuts back to.
+    if (part_sink_ && v.export_end > 0) {
+        session_exports_[v.session_id].end = v.export_end;
+    }
     result_.resident_slots_evicted_count--;
+    if (v.for_cells) result_.cell_evictions_count--;
     trace::event("resident_slot_restored seq=%d session=%s", v.seq_id,
                  v.session_id.c_str());
 }
@@ -2576,13 +2591,13 @@ void engine::import_resident(session_snapshot snapshot, llama_memory_t mem) {
     // the store; it is put back if the import fails, and reported once
     // the import is in place.
     import_evictions held;
-    if (!make_room_for(snapshot.tokens.size(), -1, mem, "import", &held)) {
-        throw std::runtime_error(
-            "import_session: the unified KV cache has no room for the " +
-            std::to_string(snapshot.tokens.size()) + " tokens of " + id);
-    }
     std::optional<evicted_resident> victim;
     try {
+        if (!make_room_for(snapshot.tokens.size(), -1, mem, "import", &held)) {
+            throw std::runtime_error(
+                "import_session: the unified KV cache has no room for the " +
+                std::to_string(snapshot.tokens.size()) + " tokens of " + id);
+        }
         victim = evict_for_import(mem, "import_session", id, held);
     } catch (...) {
         restore_import_evictions(held, mem);
@@ -2965,20 +2980,20 @@ void engine::import_parts_resident(const std::string &       session_id,
     // goes to the store; it is put back if the import fails, and reported
     // once the import is in place.
     import_evictions held;
-    if (!make_room_for(end, slot, mem, "import", &held)) {
-        throw std::runtime_error(
-            "import_part: the unified KV cache has no room for the " +
-            std::to_string(end) + " tokens of " + session_id);
-    }
     std::optional<evicted_resident> victim;
-    if (first) {
-        try {
-            victim = evict_for_import(mem, "import_part", session_id, held);
-        } catch (...) {
-            restore_import_evictions(held, mem);
-            throw;
+    try {
+        if (!make_room_for(end, slot, mem, "import", &held)) {
+            throw std::runtime_error(
+                "import_part: the unified KV cache has no room for the " +
+                std::to_string(end) + " tokens of " + session_id);
         }
-        slot = free_idle_.front();
+        if (first) {
+            victim = evict_for_import(mem, "import_part", session_id, held);
+            slot   = free_idle_.front();
+        }
+    } catch (...) {
+        restore_import_evictions(held, mem);
+        throw;
     }
     const int32_t seq_id = first
         ? slot : seqs_[static_cast<size_t>(slot)].seq_id;

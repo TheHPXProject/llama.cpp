@@ -867,7 +867,9 @@ struct engine_result {
     int32_t        session_parts_sent_count              = 0;
     int32_t        session_parts_send_failed_count       = 0;
     // Evictions of inactive resident slots for the cells of a unified KV
-    // cache (also counted in resident_slots_evicted_count), the parts sent
+    // cache (also counted in resident_slots_evicted_count; both taken back
+    // for a session an import evicted and put back when it failed), the
+    // parts sent
     // before an eviction (also counted in session_parts_sent_count once
     // sent), and requests refused because they need more cells than the
     // whole unified cache has. All 0 with a stream for each sequence.

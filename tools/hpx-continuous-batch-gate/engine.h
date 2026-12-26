@@ -263,6 +263,9 @@ struct engine_options {
         int32_t              cancel_after     = -1;
         std::set<int32_t>    release_iter_set;
         int32_t              max_decode_iters = 0;
+        // The save_resident call (counted from 0) that throws, to test
+        // the rollback of an import; -1: none.
+        int32_t              fail_resident_save = -1;
     } gate_test;
 };
 
@@ -616,6 +619,9 @@ private:
                         std::vector<eviction_report> * held = nullptr);
     void report_eviction(eviction_report r);
     std::function<void(std::string, bool)> evict_sink_;
+    // gate_test.fail_resident_save, and the save_resident calls so far
+    int32_t fail_resident_save_ = -1;
+    int32_t resident_saves_     = 0;
     // the eviction reports still running, waited for in wait_for_parts
     std::vector<hpx::shared_future<void>> eviction_reports_;
 
@@ -818,6 +824,10 @@ private:
         llama_pos                     pos_max = -1;
         uint64_t                      lru     = 0;
         std::optional<pending_import> import;
+        // where the session's parts to part_sink_ had got to, and whether
+        // it was evicted for cells
+        uint32_t                      export_end = 0;
+        bool                          for_cells  = false;
     };
     struct import_evictions {
         std::vector<evicted_resident> saved;

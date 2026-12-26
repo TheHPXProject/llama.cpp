@@ -19,7 +19,11 @@
 //   5. A damaged snapshot of 3P/5 tokens: the import evicts sA for room,
 //      llama.cpp rejects the snapshot, and sA is back in place, neither
 //      reported nor changed.
-// Asserts the counters (6 cell evictions, the one undone in 5 included, 1 part sent for an eviction,
+//   6. sA and sF resident, the damaged snapshot again, and the second
+//      save_resident fails (gate_test.fail_resident_save; the saves of
+//      sE in 4 and of sA in 5 and 6 come first): the import fails after
+//      evicting sA, and sA and sF are both in place, unchanged.
+// Asserts the counters (5 cell evictions, those undone in 5 and 6 taken back, 1 part sent for an eviction,
 // 1 refused request), the evicted sessions (each report runs on its own
 // task, so their order isn't fixed), that the store held each evicted
 // session up to its last token when it was reported, the part of sA (from
@@ -166,6 +170,7 @@ int main(int argc, char ** argv) {
     opts.preload.waiting_queue      = &empty;
     opts.gate_test.cancel_after     = -1;
     opts.gate_test.max_decode_iters = 0;
+    opts.gate_test.fail_resident_save = 3;
     opts.lib.part_sink = [&](session_part part) {
         std::lock_guard<std::mutex> l(lock);
         if (part.header.session_id == "sA" && !refused_a) {
@@ -256,6 +261,26 @@ int main(int argc, char ** argv) {
             sa_after.payload != sa_before.payload)
             return fail("sA was not put back as it was after the failed import");
 
+        // 6. a failure while making room puts back what was evicted so far
+        ask(7, prompt("cord", L), "sF");
+        const uint32_t sf_end = session_end["sF"];
+        const session_part sf_before = e->export_range("sF", 0, sf_end).get();
+        session_snapshot bad2;
+        bad2.session_id = "sY";
+        bad2.tokens     = prompt("rope", pool * 3 / 5);
+        bad2.kv.assign(64, 0xff);
+        bool failed_save = false;
+        try {
+            e->import_session(std::move(bad2)).get();
+        } catch (const std::exception & ex) {
+            failed_save = std::string(ex.what()).find("save_resident") != std::string::npos;
+        }
+        if (!failed_save) return fail("the import did not fail in save_resident");
+        const session_part sa_6 = e->export_range("sA", 0, sa_end).get();
+        const session_part sf_6 = e->export_range("sF", 0, sf_end).get();
+        if (sa_6.payload != sa_before.payload || sf_6.payload != sf_before.payload)
+            return fail("sA or sF was not put back after the failure while making room");
+
         e->request_shutdown();
         run.get();
 
@@ -265,9 +290,9 @@ int main(int argc, char ** argv) {
         std::sort(sorted.begin(), sorted.end());
         std::string names;
         for (const std::string & s : sorted) names += s + " ";
-        if (er.cell_evictions_count != 6 || names != "sA sB sC sD sE ")
+        if (er.cell_evictions_count != 5 || names != "sA sB sC sD sE ")
             return fail("evictions: " + std::to_string(er.cell_evictions_count) + " counted, [" +
-                        names + "] reported, expected 6 [sA sB sC sD sE]");
+                        names + "] reported, expected 5 [sA sB sC sD sE]");
         if (!all_stored) return fail("an eviction was reported as not stored");
         for (const auto & [s, end] : evicted_end) {
             if (end != session_end[s])
