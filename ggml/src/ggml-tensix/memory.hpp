@@ -3,14 +3,16 @@
 // SPDX-License-Identifier: MIT
 
 // What the Tensix backend needs from whatever runs its operations: the
-// card's memory and the operations themselves. Two engines are planned:
+// card's memory and the operations themselves. Two engines:
 //
 //   emulated  host memory behind this interface, the operations computed on
 //             the CPU (emulated.cpp): checks the backend's plumbing with
 //             test-backend-ops anywhere, and is the reference for the other
-//   replay    the card's DRAM, reached from an L2CPU of the card; the
-//             operations replayed as command lists that tt-metal recorded on
-//             the host (HPX's async_tensix, replay.hpp); not written yet
+//   replay    the card's DRAM; the operations replayed as command lists that
+//             tt-metal recorded on a host (replay.cpp, built with
+//             GGML_TENSIX_REPLAY). So far in ttsim, with tt-metal in the same
+//             process; on the card from an L2CPU through HPX's async_tensix
+//             later (chip.hpp)
 //
 // Device addresses are plain 64-bit numbers in the card's memory. ggml keeps
 // a tensor's place as a pointer (tensor->data), so the backend hands out
@@ -71,6 +73,29 @@ namespace ggml_tensix {
         virtual void fill(
             device_address to, std::uint8_t value, std::size_t size) = 0;
 
+        // The same for the bytes [offset, offset + size) of tensor t as ggml
+        // sees them (its type, row-major). An engine that keeps some tensors
+        // in a layout of its own (the replay engine: tiles, bfloat16 and
+        // bfloat8_b) converts here, knowing the tensor; by default the bytes
+        // are copied as they are, at t's address.
+        virtual void write_tensor(ggml_tensor const* t, void const* from,
+            std::size_t offset, std::size_t size)
+        {
+            write(address_of(t->data) + offset, from, size);
+        }
+        virtual void read_tensor(ggml_tensor const* t, void* to,
+            std::size_t offset, std::size_t size) const
+        {
+            read(to, address_of(t->data) + offset, size);
+        }
+
+        // The bytes tensor t takes in the card's memory: more than ggml's
+        // when the engine's layout needs more (padding to whole tiles)
+        virtual std::size_t alloc_size(ggml_tensor const* t) const
+        {
+            return ggml_nbytes(t);
+        }
+
         // Whether this engine can run the operation of node (its op, types
         // and shapes), and starts it. Operations run in the order they were
         // started; finish() waits for all of them. A start may return before
@@ -89,4 +114,7 @@ namespace ggml_tensix {
     bool engine_known();
 
     std::unique_ptr<engine> make_emulated_engine();
+#ifdef GGML_TENSIX_REPLAY
+    std::unique_ptr<engine> make_replay_engine();
+#endif
 }    // namespace ggml_tensix

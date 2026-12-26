@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -67,12 +68,6 @@ namespace {
                     ->engine;
     }
 
-    // Where a tensor's bytes start in the card's memory
-    device_address address_in_device(ggml_tensor const* tensor, std::size_t offset)
-    {
-        return address_of(tensor->data) + offset;
-    }
-
     ///////////////////////////////////////////////////////////////////////////
     // Buffers: one block of the card's memory each. The buffer's context is
     // its device address; tensor->data are device addresses as pointers.
@@ -87,22 +82,26 @@ namespace {
         return buffer->context;    // the device address, as a pointer
     }
 
+    // Tensors go through the engine's tensor-aware copies, which know their
+    // layout in the card's memory (memory.hpp); a memset of a tensor too, as
+    // its bytes may not be where ggml thinks.
     void buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
         uint8_t value, size_t offset, size_t size)
     {
-        engine_of(buffer).fill(address_in_device(tensor, offset), value, size);
+        std::vector<uint8_t> const bytes(size, value);
+        engine_of(buffer).write_tensor(tensor, bytes.data(), offset, size);
     }
 
     void buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
         void const* data, size_t offset, size_t size)
     {
-        engine_of(buffer).write(address_in_device(tensor, offset), data, size);
+        engine_of(buffer).write_tensor(tensor, data, offset, size);
     }
 
     void buffer_get_tensor(ggml_backend_buffer_t buffer,
         ggml_tensor const* tensor, void* data, size_t offset, size_t size)
     {
-        engine_of(buffer).read(data, address_in_device(tensor, offset), size);
+        engine_of(buffer).read_tensor(tensor, data, offset, size);
     }
 
     void buffer_clear(ggml_backend_buffer_t buffer, uint8_t value)
@@ -166,6 +165,13 @@ namespace {
         auto* const engine =
             static_cast<device_context*>(buft->device->context)->get();
         return engine ? engine->memory_total() : 0;
+    }
+
+    size_t buft_get_alloc_size(ggml_backend_buffer_type_t buft, ggml_tensor const* tensor)
+    {
+        auto* const engine =
+            static_cast<device_context*>(buft->device->context)->get();
+        return engine ? engine->alloc_size(tensor) : ggml_nbytes(tensor);
     }
 
     bool buft_is_host(ggml_backend_buffer_type_t)
@@ -403,7 +409,7 @@ namespace {
             /* .alloc_buffer_n   = */ nullptr,
             /* .get_alignment    = */ buft_get_alignment,
             /* .get_max_size     = */ buft_get_max_size,
-            /* .get_alloc_size   = */ nullptr,
+            /* .get_alloc_size   = */ buft_get_alloc_size,
             /* .get_alloc_size_n = */ nullptr,
             /* .is_host          = */ buft_is_host,
         },
@@ -436,7 +442,12 @@ namespace ggml_tensix {
 
     bool engine_known()
     {
-        return engine_name() == "emulated";
+        std::string const which = engine_name();
+#ifdef GGML_TENSIX_REPLAY
+        if (which == "replay")
+            return true;
+#endif
+        return which == "emulated";
     }
 
     std::unique_ptr<engine> make_engine(std::string& error)
@@ -446,6 +457,10 @@ namespace ggml_tensix {
         {
             if (which == "emulated")
                 return make_emulated_engine();
+#ifdef GGML_TENSIX_REPLAY
+            if (which == "replay")
+                return make_replay_engine();
+#endif
             error = "unknown engine \"" + which + "\" (GGML_TENSIX_ENGINE)";
         }
         catch (std::exception const& e)

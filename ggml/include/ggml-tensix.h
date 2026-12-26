@@ -14,7 +14,9 @@
 // host memory behind the same interface, and the operations are computed on
 // the CPU. That checks everything but the kernels themselves, with
 // test-backend-ops, anywhere. Chosen with the environment variable
-// GGML_TENSIX_ENGINE ("emulated", the only engine so far).
+// GGML_TENSIX_ENGINE: "emulated" (the default) or, built with
+// GGML_TENSIX_REPLAY, "replay", which replays the recordings in the card's
+// memory (so far in ttsim, with the matrix products only).
 
 #pragma once
 
