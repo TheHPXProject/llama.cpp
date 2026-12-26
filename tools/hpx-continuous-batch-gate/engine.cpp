@@ -443,10 +443,15 @@ engine::engine(engine_options opts)
       max_decode_iters_(opts.gate_test.max_decode_iters),
       stream_all_(opts.preload.stream_all)
 {
-    part_sink_ = std::move(opts.lib.part_sink);
+    part_sink_  = std::move(opts.lib.part_sink);
+    evict_sink_ = std::move(opts.lib.evict_sink);
     if (opts.lib.ctx == nullptr) {
         throw std::invalid_argument(
             "engine_options::lib.ctx must be non-null");
+    }
+    // a unified cache gives each sequence the whole context
+    if (llama_n_ctx_seq(opts.lib.ctx) == llama_n_ctx(opts.lib.ctx)) {
+        cell_pool_ = llama_n_ctx(opts.lib.ctx);
     }
     if (opts.lib.vocab == nullptr) {
         throw std::invalid_argument(
@@ -1632,6 +1637,30 @@ void engine::drain_external_inbox(int32_t iter) {
                 "inbox");
             continue;
         }
+        // A request that needs more cells than the whole unified cache has
+        // could never be admitted
+        if (cell_pool_ != 0 &&
+            msg.prompt_tokens.size() + static_cast<size_t>(std::max(bud, 0)) >
+                cell_pool_) {
+            result_.arrival_drained_count++;
+            result_.requests_refused_cells_count++;
+            trace::event("request_refused_cells request=%d prompt=%zu budget=%d cells=%u",
+                         rid, msg.prompt_tokens.size(), bud, cell_pool_);
+            if (msg.stream_channel.has_value()) {
+                try {
+                    msg.stream_channel->set(token_stream_event{
+                        stream_event_kind::closed, 0, stream_close_reason::error});
+                    msg.stream_channel->close();
+                } catch (...) {
+                    // the receiver may have dropped its half
+                }
+            }
+            msg.promise.set_exception(std::make_exception_ptr(std::runtime_error(
+                "the request needs " +
+                std::to_string(msg.prompt_tokens.size() + static_cast<size_t>(std::max(bud, 0))) +
+                " KV cells, the unified KV cache has " + std::to_string(cell_pool_))));
+            continue;
+        }
         external_promises_.emplace(rid, std::move(msg.promise));
         // M2g: stash any caller-supplied stream channel for this
         // request. admit_one's external branch checks the map at
@@ -2225,6 +2254,105 @@ int32_t engine::find_evictable_resident_slot() const {
         }
     }
     return best;
+}
+
+uint32_t engine::cells_held(const seq_state & seq) const {
+    if (!seq.done) {
+        return static_cast<uint32_t>(seq.prompt_tokens.size()) +
+               static_cast<uint32_t>(std::max(seq.decode_budget, 0));
+    }
+    if (seq.resident_valid) return static_cast<uint32_t>(seq.resident_pos_max + 1);
+    return 0;
+}
+
+bool engine::make_room(size_t waiter_idx, int32_t seq_id, llama_memory_t mem) {
+    if (cell_pool_ == 0 || waiter_idx >= waiting_queue_consumable_.size()) return true;
+    const waiting_request & w = waiting_queue_consumable_[waiter_idx];
+    const uint64_t need = w.prompt_tokens.size() +
+                          static_cast<uint64_t>(std::max(w.decode_budget, 0));
+    auto used = [&]() {
+        uint64_t n = 0;
+        for (size_t s = 0; s < seqs_.size(); s++) {
+            if (static_cast<int32_t>(s) != seq_id) n += cells_held(seqs_[s]);
+        }
+        return n;
+    };
+    uint64_t taken = used();
+    while (taken + need > cell_pool_) {
+        // the least recently used inactive resident slot, not seq_id
+        int32_t  victim = -1;
+        uint64_t lru    = 0;
+        for (size_t s = 0; s < seqs_.size(); s++) {
+            const seq_state & rs = seqs_[s];
+            if (static_cast<int32_t>(s) == seq_id || !rs.resident_valid || !rs.done) continue;
+            if (victim < 0 || rs.resident_lru < lru) {
+                victim = static_cast<int32_t>(s);
+                lru    = rs.resident_lru;
+            }
+        }
+        if (victim < 0) return false;
+        trace::event("cell_eviction seq=%d session=%s cells=%u need=%llu taken=%llu pool=%u",
+                     victim, seqs_[static_cast<size_t>(victim)].resident_session_id.c_str(),
+                     cells_held(seqs_[static_cast<size_t>(victim)]),
+                     static_cast<unsigned long long>(need),
+                     static_cast<unsigned long long>(taken), cell_pool_);
+        evict_to_store(victim, mem);
+        result_.resident_slots_evicted_count++;
+        result_.cell_evictions_count++;
+        taken = used();
+    }
+    return true;
+}
+
+void engine::evict_to_store(int32_t seq_id, llama_memory_t mem) {
+    seq_state &       rs         = seqs_[static_cast<size_t>(seq_id)];
+    const std::string session_id = rs.resident_session_id;
+    hpx::shared_future<void> sent;
+    if (part_sink_) {
+        session_export & e = session_exports_[session_id];
+        // Whether the store has the parts sent so far is only known once
+        // their sends are done. Rare: a part is sent right after its step.
+        if (e.last.valid() && !e.last.is_ready()) e.last.wait();
+        if (e.failed->exchange(false)) e.end = 0;
+        const auto to = static_cast<uint32_t>(rs.resident_pos_max + 1);
+        if (e.end < to) {
+            range_state r;
+            bool        exported = false;
+            try {
+                r        = export_range_resident(session_id, e.end, to, mem);
+                exported = true;
+            } catch (const std::exception & ex) {
+                parts_failed_.fetch_add(1, std::memory_order_relaxed);
+                trace::event("session_part_export_failed seq=%d session=%s error=%s",
+                             seq_id, session_id.c_str(), ex.what());
+            }
+            if (exported) {
+                e.end = to;
+                result_.eviction_parts_count++;
+                e.last = hpx::async([r = std::move(r), sink = part_sink_, failed = e.failed,
+                                     sent_count = &parts_sent_,
+                                     lost = &parts_failed_]() mutable {
+                    try {
+                        sink(build_part(std::move(r))).get();
+                        sent_count->fetch_add(1, std::memory_order_relaxed);
+                    } catch (...) {
+                        failed->store(true);
+                        lost->fetch_add(1, std::memory_order_relaxed);
+                    }
+                }).share();
+            }
+        }
+        sent = e.last;
+    }
+    if (evict_sink_) {
+        // after the part, if any: then the store holds the whole session
+        hpx::shared_future<void> report = hpx::async([sent, sink = evict_sink_, session_id]() {
+            if (sent.valid()) sent.wait();
+            sink(session_id);
+        }).share();
+        if (part_sink_) session_exports_[session_id].last = report;
+    }
+    evict_resident_slot(seq_id, mem);
 }
 
 bool engine::may_admit() const {
@@ -3236,6 +3364,10 @@ engine::iter_admission_result engine::iter_run_admissions(
                 continue;
             }
 
+            // the cells of a unified cache: the waiter waits if they are
+            // taken by active slots, and so do the ones behind it
+            if (!make_room(idx, rseq, mem)) return r;
+
             int32_t trimmed = 0;
             if (!exact) {
                 // B+1 tail trim: drop the divergent resident tail
@@ -3286,6 +3418,7 @@ engine::iter_admission_result engine::iter_run_admissions(
         if (free_due_to_cancel_.empty()) break;
         if (waiting_queue_consumable_.empty()) break;
         if (!may_admit()) break;
+        if (!make_room(0, -1, mem)) return r;
         const int32_t reuse_seq = free_due_to_cancel_.front();
         free_due_to_cancel_.pop_front();
 
@@ -3307,6 +3440,7 @@ engine::iter_admission_result engine::iter_run_admissions(
         while (!free_due_to_completion_.empty()
             && !waiting_queue_consumable_.empty()
             && may_admit()) {
+            if (!make_room(0, -1, mem)) return r;
             const int32_t reuse_seq =
                 free_due_to_completion_.front();
             free_due_to_completion_.pop_front();
@@ -3332,6 +3466,7 @@ engine::iter_admission_result engine::iter_run_admissions(
     while (!free_idle_.empty()
         && !waiting_queue_consumable_.empty()
         && may_admit()) {
+        if (!make_room(0, -1, mem)) return r;
         const int32_t reuse_seq = free_idle_.front();
         free_idle_.pop_front();
 
@@ -3362,11 +3497,13 @@ engine::iter_admission_result engine::iter_run_admissions(
         && may_admit()) {
         const int32_t evict_seq = find_evictable_resident_slot();
         if (evict_seq < 0) break;  // nothing reclaimable; leave waiters
-        evict_resident_slot(evict_seq, mem);
+        // sends what the store lacks of the session first, and reports it
+        evict_to_store(evict_seq, mem);
         result_.resident_slots_evicted_count++;
         // evict_resident_slot pushed evict_seq onto the (previously empty)
         // free_idle_; admit the FIFO-front waiter onto it via normal full
         // prefill (empty-KV precondition holds — the slot was just cleared).
+        if (!make_room(0, -1, mem)) return r;
         const int32_t reuse_seq = free_idle_.front();
         free_idle_.pop_front();
         if (!admit_one(reuse_seq,

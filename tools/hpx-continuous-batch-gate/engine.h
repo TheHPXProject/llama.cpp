@@ -202,6 +202,16 @@ struct engine_options {
         // after every part has gone to part_sink and its future is ready.
         // Empty (default): nothing is exported.
         std::function<hpx::future<void>(session_part)> part_sink;
+
+        // Called with the session id of a resident session the engine has
+        // evicted to make room for a request: no sequence was free, or the
+        // cells of a unified KV cache were taken. With a part_sink, the
+        // engine first sends the part of the session that part_sink hasn't
+        // accepted yet, and calls evict_sink once that part's future is
+        // ready, so whoever keeps the parts holds the whole session then.
+        // Called on another HPX task, never on the engine task. Empty
+        // (default): evictions aren't reported.
+        std::function<void(std::string)> evict_sink;
     } lib;
 
     // M4e: preload bucket. Ctor-time seeding for the gate / preload
@@ -544,6 +554,33 @@ private:
     // metadata, and push it onto free_idle_ for normal admission. Engine
     // task only; caller guarantees the slot is resident && inactive.
     void evict_resident_slot(int32_t seq_id, llama_memory_t mem);
+
+    // A unified KV cache (one stream that all sequences share) has
+    // cell_pool_ cells; 0 with a stream for each sequence, where a
+    // sequence's cells don't depend on the others. Set at construction.
+    uint32_t cell_pool_ = 0;
+
+    // The cells a slot holds or has reserved in a unified cache: an active
+    // slot its prompt and its whole decode budget, so that it never runs
+    // out of cells while it decodes; an inactive resident slot the cells
+    // of its KV; a free slot none.
+    uint32_t cells_held(const seq_state & seq) const;
+
+    // Makes room in a unified cache for the waiter at waiter_idx in the
+    // queue, which is to be bound to slot `seq_id` (-1: a free slot): its
+    // prompt and its decode budget have to fit beside what the other
+    // slots hold. Evicts inactive resident slots, least recently used
+    // first and never seq_id, until they fit (evict_to_store). False if
+    // they don't fit even then: the waiter has to wait until active
+    // slots finish. Always true with a stream for each sequence.
+    bool make_room(size_t waiter_idx, int32_t seq_id, llama_memory_t mem);
+
+    // Evicts an inactive resident slot (evict_resident_slot) after it has
+    // sent the part of its session that part_sink_ hasn't accepted yet;
+    // reports the eviction to evict_sink_ once that part is sent. Engine
+    // task only.
+    void evict_to_store(int32_t seq_id, llama_memory_t mem);
+    std::function<void(std::string)> evict_sink_;
 
     // Whether another sequence may become active: always without
     // lib.max_active, otherwise while fewer than max_active_ sequences
