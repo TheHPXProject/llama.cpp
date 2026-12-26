@@ -964,6 +964,10 @@ void engine::wait_for_parts() {
     for (auto & [id, e] : session_exports_) {
         if (e.last.valid()) e.last.wait();
     }
+    for (const hpx::shared_future<void> & report : eviction_reports_) {
+        report.wait();
+    }
+    eviction_reports_.clear();
     result_.session_parts_sent_count =
         parts_sent_.load(std::memory_order_relaxed);
     result_.session_parts_send_failed_count =
@@ -1654,6 +1658,11 @@ void engine::drain_external_inbox(int32_t iter) {
                 } catch (...) {
                     // the receiver may have dropped its half
                 }
+                result_.streams_opened++;
+                result_.streams_closed_error++;
+                trace::event("token_stream_opened request=%d seq_id=-1", rid);
+                trace::event("token_stream_closed request=%d seq_id=-1 n_tokens=0 "
+                             "reason=error", rid);
             }
             msg.promise.set_exception(std::make_exception_ptr(std::runtime_error(
                 "the request needs " +
@@ -2268,8 +2277,16 @@ uint32_t engine::cells_held(const seq_state & seq) const {
 bool engine::make_room(size_t waiter_idx, int32_t seq_id, llama_memory_t mem) {
     if (cell_pool_ == 0 || waiter_idx >= waiting_queue_consumable_.size()) return true;
     const waiting_request & w = waiting_queue_consumable_[waiter_idx];
-    const uint64_t need = w.prompt_tokens.size() +
-                          static_cast<uint64_t>(std::max(w.decode_budget, 0));
+    return make_room_for(w.prompt_tokens.size() +
+                             static_cast<uint64_t>(std::max(w.decode_budget, 0)),
+                         seq_id, mem, "request");
+}
+
+bool engine::make_room_for(uint64_t need, int32_t seq_id, llama_memory_t mem,
+                           const char * why) {
+    if (cell_pool_ == 0) return true;
+    // more than the whole cache: evicting would lose sessions for nothing
+    if (need > cell_pool_) return false;
     auto used = [&]() {
         uint64_t n = 0;
         for (size_t s = 0; s < seqs_.size(); s++) {
@@ -2291,8 +2308,8 @@ bool engine::make_room(size_t waiter_idx, int32_t seq_id, llama_memory_t mem) {
             }
         }
         if (victim < 0) return false;
-        trace::event("cell_eviction seq=%d session=%s cells=%u need=%llu taken=%llu pool=%u",
-                     victim, seqs_[static_cast<size_t>(victim)].resident_session_id.c_str(),
+        trace::event("cell_eviction for=%s seq=%d session=%s cells=%u need=%llu taken=%llu pool=%u",
+                     why, victim, seqs_[static_cast<size_t>(victim)].resident_session_id.c_str(),
                      cells_held(seqs_[static_cast<size_t>(victim)]),
                      static_cast<unsigned long long>(need),
                      static_cast<unsigned long long>(taken), cell_pool_);
@@ -2308,6 +2325,8 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem) {
     seq_state &       rs         = seqs_[static_cast<size_t>(seq_id)];
     const std::string session_id = rs.resident_session_id;
     hpx::shared_future<void> sent;
+    // whether part_sink_ holds the whole session once `sent` is ready
+    auto stored = std::make_shared<std::atomic<bool>>(part_sink_ != nullptr);
     if (part_sink_) {
         session_export & e = session_exports_[session_id];
         // Whether the store has the parts sent so far is only known once
@@ -2323,6 +2342,7 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem) {
                 exported = true;
             } catch (const std::exception & ex) {
                 parts_failed_.fetch_add(1, std::memory_order_relaxed);
+                stored->store(false);
                 trace::event("session_part_export_failed seq=%d session=%s error=%s",
                              seq_id, session_id.c_str(), ex.what());
             }
@@ -2330,13 +2350,14 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem) {
                 e.end = to;
                 result_.eviction_parts_count++;
                 e.last = hpx::async([r = std::move(r), sink = part_sink_, failed = e.failed,
-                                     sent_count = &parts_sent_,
+                                     stored, sent_count = &parts_sent_,
                                      lost = &parts_failed_]() mutable {
                     try {
                         sink(build_part(std::move(r))).get();
                         sent_count->fetch_add(1, std::memory_order_relaxed);
                     } catch (...) {
                         failed->store(true);
+                        stored->store(false);
                         lost->fetch_add(1, std::memory_order_relaxed);
                     }
                 }).share();
@@ -2346,11 +2367,17 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem) {
     }
     if (evict_sink_) {
         // after the part, if any: then the store holds the whole session
-        hpx::shared_future<void> report = hpx::async([sent, sink = evict_sink_, session_id]() {
-            if (sent.valid()) sent.wait();
-            sink(session_id);
-        }).share();
+        hpx::shared_future<void> report =
+            hpx::async([sent, stored, sink = evict_sink_, session_id]() {
+                if (sent.valid()) sent.wait();
+                sink(session_id, stored->load());
+            }).share();
         if (part_sink_) session_exports_[session_id].last = report;
+        eviction_reports_.erase(
+            std::remove_if(eviction_reports_.begin(), eviction_reports_.end(),
+                           [](const hpx::shared_future<void> & f) { return f.is_ready(); }),
+            eviction_reports_.end());
+        eviction_reports_.push_back(std::move(report));
     }
     evict_resident_slot(seq_id, mem);
 }
@@ -2415,7 +2442,10 @@ std::optional<engine::evicted_resident> engine::evict_for_import(
         it != pending_imports_.end()) {
         v.import = it->second;
     }
-    evict_resident_slot(evict_seq, mem);
+    // Sent to the store and reported like any other eviction: if the
+    // import fails, restore_evicted puts the session back, and a store
+    // that has it too doesn't hurt.
+    evict_to_store(evict_seq, mem);
     result_.resident_slots_evicted_count++;
     return v;
 }
@@ -2485,11 +2515,18 @@ void engine::import_resident(session_snapshot snapshot, llama_memory_t mem) {
                            && seq.resident_session_id == id;
         const bool active   = !seq.done && seq.owning_session_id == id;
         if (resident || active) {
-            throw std::runtime_error(
+            throw session_exists_error(
                 "import_session: session already exists here: " + id);
         }
     }
 
+    // Room in a unified cache first: those evictions go to the store and
+    // stay, as for a request.
+    if (!make_room_for(snapshot.tokens.size(), -1, mem, "import")) {
+        throw std::runtime_error(
+            "import_session: the unified KV cache has no room for the " +
+            std::to_string(snapshot.tokens.size()) + " tokens of " + id);
+    }
     std::optional<evicted_resident> victim =
         evict_for_import(mem, "import_session", id);
     const int32_t s = free_idle_.front();
@@ -2764,7 +2801,7 @@ void engine::begin_import_resident(const std::string &         session_id,
         throw std::runtime_error("begin_import: " + mismatch);
     }
     if (session_exists_here(session_id)) {
-        throw std::runtime_error(
+        throw session_exists_error(
             "begin_import: session already exists here: " + session_id);
     }
     pending_imports_[session_id] = pending_import{header, 0};
@@ -2811,7 +2848,7 @@ void engine::import_parts_resident(const std::string &       session_id,
                 session_id);
         }
     } else if (session_exists_here(session_id)) {
-        throw std::runtime_error(
+        throw session_exists_error(
             "import_part: session already exists here: " + session_id);
     }
     uint64_t hash = pi.end > 0
@@ -2862,6 +2899,14 @@ void engine::import_parts_resident(const std::string &       session_id,
     // Load. A new session takes an idle slot, or evicts the least
     // recently used resident session, as admission does.
     const bool first = pi.end == 0;
+    // Room in a unified cache first, for all of the session's tokens
+    // (those it holds already included): those evictions go to the store
+    // and stay, as for a request.
+    if (!make_room_for(end, slot, mem, "import")) {
+        throw std::runtime_error(
+            "import_part: the unified KV cache has no room for the " +
+            std::to_string(end) + " tokens of " + session_id);
+    }
     std::optional<evicted_resident> victim;
     if (first) {
         victim = evict_for_import(mem, "import_part", session_id);

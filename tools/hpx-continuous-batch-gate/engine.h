@@ -50,6 +50,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -102,6 +103,12 @@
 // Value fields (`preload.budgets`, `gate_test.cancel_plan`,
 // `gate_test.release_iter_set`) are copied into engine-owned storage
 // during construction.
+// The error of an import of a session that is already resident or active
+// in the engine: the engine keeps its own cache of the session.
+struct session_exists_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct engine_options {
     // M4e: library bucket. Stable runtime API surface a submit_request
     // consumer needs. Required pointers (ctx, vocab) are validated in
@@ -204,14 +211,17 @@ struct engine_options {
         std::function<hpx::future<void>(session_part)> part_sink;
 
         // Called with the session id of a resident session the engine has
-        // evicted to make room for a request: no sequence was free, or the
-        // cells of a unified KV cache were taken. With a part_sink, the
-        // engine first sends the part of the session that part_sink hasn't
-        // accepted yet, and calls evict_sink once that part's future is
-        // ready, so whoever keeps the parts holds the whole session then.
-        // Called on another HPX task, never on the engine task. Empty
-        // (default): evictions aren't reported.
-        std::function<void(std::string)> evict_sink;
+        // evicted to make room for a request or an import: no sequence was
+        // free, or the cells of a unified KV cache were taken. With a
+        // part_sink, the engine first sends the part of the session that
+        // part_sink hasn't accepted yet, and calls evict_sink once that
+        // part's future is ready. `stored` says whether part_sink accepted
+        // the whole session then, so that whoever keeps the parts holds
+        // it; false without a part_sink, or if a part or its export failed.
+        // Called on another HPX task, never on the engine task; run()
+        // returns after every call has returned. Empty (default):
+        // evictions aren't reported.
+        std::function<void(std::string session_id, bool stored)> evict_sink;
     } lib;
 
     // M4e: preload bucket. Ctor-time seeding for the gate / preload
@@ -464,8 +474,11 @@ public:
     // session; its model id or KV layout differs; it does not start
     // where the session ends (a gap or an overlap) or does not continue
     // the session's tokens; its size or a checksum is wrong; its format
-    // version is unknown; or the session changed here since the last
-    // part (a request used it, or it was evicted). One exception: if
+    // version is unknown; the session changed here since the last part
+    // (a request used it, or it was evicted); or a unified KV cache has
+    // no room for it even after evicting inactive sessions. A session
+    // that is already resident or active here gives a
+    // session_exists_error. One exception: if
     // llama.cpp itself rejects a part that passed these checks and then
     // also the session's previous state, the session is evicted and the
     // error says so. Requires slots created through initial_idle_slots.
@@ -575,12 +588,21 @@ private:
     // slots finish. Always true with a stream for each sequence.
     bool make_room(size_t waiter_idx, int32_t seq_id, llama_memory_t mem);
 
+    // As make_room, for `need` cells of slot `seq_id` (-1: a free slot)
+    // in all, those it holds already included. `why` names the cause in
+    // the trace. False at once, without evicting, if `need` exceeds the
+    // whole cache.
+    bool make_room_for(uint64_t need, int32_t seq_id, llama_memory_t mem,
+                       const char * why);
+
     // Evicts an inactive resident slot (evict_resident_slot) after it has
     // sent the part of its session that part_sink_ hasn't accepted yet;
     // reports the eviction to evict_sink_ once that part is sent. Engine
     // task only.
     void evict_to_store(int32_t seq_id, llama_memory_t mem);
-    std::function<void(std::string)> evict_sink_;
+    std::function<void(std::string, bool)> evict_sink_;
+    // the eviction reports still running, waited for in wait_for_parts
+    std::vector<hpx::shared_future<void>> eviction_reports_;
 
     // Whether another sequence may become active: always without
     // lib.max_active, otherwise while fewer than max_active_ sequences

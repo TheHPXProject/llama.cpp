@@ -12,9 +12,14 @@
 //   3. sD and sE, L2 + 8 cells each, at once: sD evicts sB and sC, sE
 //      waits until sD has finished, then evicts sD. Without the cell
 //      accounting both would be admitted and llama_decode would fail.
-// Asserts the counters (4 cell evictions, 1 part sent for an eviction,
-// 1 refused request), the order of the evictions, the evicted part of sA
-// (from 0, the session's tokens), and no KV left after teardown.
+//   4. sA imported again from its parts in the store: sE holds L2 + 8
+//      cells, so the import has to evict sE (to the store) before it can
+//      write sA's cells.
+// Asserts the counters (5 cell evictions, 1 part sent for an eviction,
+// 1 refused request), the evicted sessions (each report runs on its own
+// task, so their order isn't fixed), that the store held each evicted
+// session up to its last token when it was reported, the part of sA (from
+// 0, the session's tokens), and no KV left after teardown.
 
 #include "common.h"
 #include "llama.h"
@@ -29,9 +34,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -85,8 +93,24 @@ int main(int argc, char ** argv) {
         hpx_runtime::stop();
         return rc;
     };
+    // The engine and its run task, stopped and joined on every exit,
+    // before the context goes.
+    std::optional<engine> e;
+    hpx::future<void>     run;
+    auto stop_engine = [&]() {
+        if (run.valid()) {
+            e->request_shutdown();
+            try {
+                run.get();
+            } catch (...) {
+                // the failure is reported already
+            }
+        }
+        e.reset();
+    };
     auto fail = [&](const std::string & reason) {
         emit_fail(reason);
+        stop_engine();
         return cleanup(1);
     };
 
@@ -121,8 +145,9 @@ int main(int argc, char ** argv) {
 
     std::mutex                lock;
     std::vector<session_part> parts;       // the parts the sink kept
-    std::vector<std::string>  evicted;     // the sessions evict_sink got
-    std::vector<bool>         evicted_ok;  // whether the store had them then
+    std::vector<std::string>  evicted;      // the sessions evict_sink got
+    std::map<std::string, uint32_t> evicted_end;  // the store's end then
+    bool                      all_stored = true;  // evict_sink's `stored`
     bool                      refused_a = false;
 
     std::vector<waiting_request> empty;
@@ -147,30 +172,35 @@ int main(int argc, char ** argv) {
         parts.push_back(std::move(part));
         return hpx::make_ready_future();
     };
-    // the store has the whole session: a part from 0, and the parts after
-    // it continue without a gap up to the session's last token
-    auto store_has_from_0 = [&](const std::string & session) {
+    // where the store's parts of a session from 0 end, without a gap
+    auto store_end = [&](const std::string & session) {
         uint32_t end = 0;
         for (const session_part & p : parts) {
             if (p.header.session_id == session && p.header.from <= end)
                 end = std::max(end, p.header.to);
         }
-        return end > 0;
+        return end;
     };
-    opts.lib.evict_sink = [&](std::string session) {
+    opts.lib.evict_sink = [&](std::string session, bool stored) {
         std::lock_guard<std::mutex> l(lock);
-        evicted_ok.push_back(store_has_from_0(session));
+        all_stored = all_stored && stored;
+        evicted_end[session] = store_end(session);
         evicted.push_back(std::move(session));
     };
 
     try {
-        engine e(std::move(opts));
-        hpx::future<void> run = hpx::async([&] { e.run(); });
-        auto ask = [&](int32_t rid, const std::vector<llama_token> & p, const std::string & s) {
-            request_result r = e.submit_request(build(rid, p, s)).result.get();
+        e.emplace(std::move(opts));
+        run = hpx::async([&] { e->run(); });
+        // the end of each session's cache after its request
+        std::map<std::string, uint32_t> session_end;
+        auto ended = [&](const std::string & s, const request_result & r) {
             if (r.status != request_status::completed)
-                throw std::runtime_error("request " + std::to_string(rid) + " did not complete");
+                throw std::runtime_error("the request of " + s + " did not complete");
+            session_end[s] = static_cast<uint32_t>(r.pos_max_at_clear + 1);
             return r;
+        };
+        auto ask = [&](int32_t rid, const std::vector<llama_token> & p, const std::string & s) {
+            return ended(s, e->submit_request(build(rid, p, s)).result.get());
         };
 
         // 1. sA and sB resident, sC evicts sA
@@ -182,46 +212,63 @@ int main(int argc, char ** argv) {
         // 2. more cells than the cache has
         bool refused = false;
         try {
-            e.submit_request(build(4, prompt("wire", pool), "sR")).result.get();
+            e->submit_request(build(4, prompt("wire", pool), "sR")).result.get();
         } catch (const std::exception &) {
             refused = true;
         }
         if (!refused) return fail("a request larger than the cache was not refused");
 
         // 3. sD and sE don't fit together
-        auto fd = e.submit_request(build(5, prompt("shell", L2), "sD")).result;
-        auto fe = e.submit_request(build(6, prompt("tube", L2), "sE")).result;
-        const request_status sd = fd.get().status;
-        const request_status se = fe.get().status;
-        if (sd != request_status::completed || se != request_status::completed)
-            return fail("sD or sE did not complete");
+        auto fd = e->submit_request(build(5, prompt("shell", L2), "sD")).result;
+        auto fe = e->submit_request(build(6, prompt("tube", L2), "sE")).result;
+        ended("sD", fd.get());
+        ended("sE", fe.get());
 
-        e.request_shutdown();
+        // 4. an import into a full cache evicts first
+        std::vector<session_part> sa_parts;
+        {
+            std::lock_guard<std::mutex> l(lock);
+            std::copy_if(parts.begin(), parts.end(), std::back_inserter(sa_parts),
+                         [](const session_part & p) { return p.header.session_id == "sA"; });
+        }
+        e->import_parts("sA", std::move(sa_parts)).get();
+
+        e->request_shutdown();
         run.get();
 
-        const engine_result & er = e.result();
+        const engine_result & er = e->result();
         std::lock_guard<std::mutex> l(lock);
-        std::string order;
-        for (const std::string & s : evicted) order += s + " ";
-        if (er.cell_evictions_count != 4 || evicted.size() != 4 ||
-            order != "sA sB sC sD ")
+        std::vector<std::string> sorted = evicted;
+        std::sort(sorted.begin(), sorted.end());
+        std::string names;
+        for (const std::string & s : sorted) names += s + " ";
+        if (er.cell_evictions_count != 5 || names != "sA sB sC sD sE ")
             return fail("evictions: " + std::to_string(er.cell_evictions_count) + " counted, [" +
-                        order + "] reported, expected 4 [sA sB sC sD]");
-        if (std::find(evicted_ok.begin(), evicted_ok.end(), false) != evicted_ok.end())
-            return fail("a session was reported evicted before the store had it");
+                        names + "] reported, expected 5 [sA sB sC sD sE]");
+        if (!all_stored) return fail("an eviction was reported as not stored");
+        for (const auto & [s, end] : evicted_end) {
+            if (end != session_end[s])
+                return fail(s + " was reported evicted when the store held it up to " +
+                            std::to_string(end) + ", not up to its end " +
+                            std::to_string(session_end[s]));
+        }
         if (er.eviction_parts_count != 1)
             return fail(std::to_string(er.eviction_parts_count) +
                         " parts sent for evictions, expected 1 (sA)");
+        if (er.session_parts_imported_count < 1) return fail("sA's import was not counted");
         if (er.requests_refused_cells_count != 1) return fail("the refusal was not counted");
 
         // sA's part: sent at its eviction, from 0, with the session's tokens
         const auto it = std::find_if(parts.begin(), parts.end(), [](const session_part & p) {
             return p.header.session_id == "sA";
         });
-        if (it == parts.end() || it->header.from != 0 || it->header.to < L)
-            return fail("the store has no part of sA from 0");
+        if (it == parts.end() || it->header.from != 0 ||
+            it->header.to != static_cast<uint32_t>(ra.pos_max_at_clear + 1))
+            return fail("the store has no part of sA from 0 to its end");
         std::vector<llama_token> expected = pa;
         expected.insert(expected.end(), ra.generated_tokens.begin(), ra.generated_tokens.end());
+        if (expected.size() < it->header.to)
+            return fail("sA's part is longer than its tokens");
         expected.resize(it->header.to);
         if (session_part_tokens(*it) != expected) return fail("sA's part has other tokens");
         if (!er.residual_kv_ok) return fail("residual KV after teardown");
@@ -229,10 +276,11 @@ int main(int argc, char ** argv) {
         std::fprintf(stdout,
                      "pool=%zu L=%zu L2=%zu cell_evictions=%d [%s] eviction_parts=%d refused=%d "
                      "sA part [%u,%u)\n",
-                     pool, L, L2, er.cell_evictions_count, order.c_str(), er.eviction_parts_count,
+                     pool, L, L2, er.cell_evictions_count, names.c_str(), er.eviction_parts_count,
                      er.requests_refused_cells_count, it->header.from, it->header.to);
         std::fprintf(stdout, "HPX_CELL_EVICTION_SMOKE: ALL_COMPLETED\n");
         std::fflush(stdout);
+        e.reset();
         return cleanup(0);
     } catch (const std::exception & ex) {
         return fail(std::string("exception: ") + ex.what());
