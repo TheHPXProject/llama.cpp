@@ -493,6 +493,17 @@ public:
     hpx::future<void> import_parts(std::string session_id,
                                    std::vector<session_part> parts);
 
+    // end_session: the session is finished, and the engine forgets it. A
+    // resident session's cells are freed at once, without sending its
+    // tail to part_sink or evict_sink; no more parts of it are sent, and
+    // an import begun for it is dropped. A request of the session that is
+    // still running isn't kept resident when it ends. The future becomes
+    // ready once the parts of the session already on their way have been
+    // sent, so that whoever keeps them can drop them after it. A session
+    // that isn't here is not an error. A later request with the same
+    // session_id starts a new session.
+    hpx::future<void> end_session(std::string session_id);
+
     // M4a: LIBRARY — stable engine entry point.
     // Sole entry point that touches llama_context / llama_batch /
     // llama_decode / llama_memory_seq_* / llama_get_logits_ith.
@@ -787,6 +798,7 @@ private:
         export_range   = 2,
         begin_import   = 3,
         import_parts   = 4,
+        end_session    = 5,
     };
     struct session_op_msg {
         // Declared here, defaulted in engine.cpp: clang does not see the
@@ -880,6 +892,10 @@ private:
                                       llama_memory_t mem);
     void begin_import_resident(const std::string &         session_id,
                                const session_part_header & header);
+    // the part of end_session on the engine task: what has to be sent of
+    // the session before the call is done
+    hpx::shared_future<void> end_resident(const std::string & session_id,
+                                          llama_memory_t      mem);
     void import_parts_resident(const std::string &       session_id,
                                std::vector<session_part> parts,
                                bool                      begin,

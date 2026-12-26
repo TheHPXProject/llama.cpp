@@ -391,6 +391,9 @@ struct seq_state {
     // The KV a session_id request reused, [0, session_kept_prefix): the
     // prefill_start of its admission, 0 for a full prefill.
     int32_t                  session_kept_prefix          = 0;
+    // end_session was called for this request's session while it ran: it
+    // is not kept resident when it ends. Reset on every admission.
+    bool                     end_session_on_finish        = false;
     std::string              resident_session_id;
     std::vector<llama_token> resident_tokens;
     llama_pos                resident_pos_max             = -1;
@@ -858,6 +861,9 @@ struct engine_result {
     // that never call them.
     int32_t        sessions_exported_count               = 0;
     int32_t        sessions_imported_count               = 0;
+    // end_session calls that dropped a session: resident, or with a request
+    // still running that then wasn't kept. 0 for runs that never call it.
+    int32_t        sessions_ended_count                  = 0;
     // Successful export_range calls and parts accepted by import_part /
     // import_parts. Both 0 for runs that never call them.
     int32_t        session_parts_exported_count          = 0;

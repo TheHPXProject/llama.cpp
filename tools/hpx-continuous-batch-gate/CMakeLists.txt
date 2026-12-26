@@ -302,6 +302,10 @@ add_executable(llama-hpx-engine-session-parts-after-step-smoke engine_session_pa
 target_compile_features(llama-hpx-engine-session-parts-after-step-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-session-parts-after-step-smoke PRIVATE llama-hpx-engine)
 
+add_executable(llama-hpx-engine-session-end-smoke engine_session_end_smoke.cpp)
+target_compile_features(llama-hpx-engine-session-end-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-session-end-smoke PRIVATE llama-hpx-engine)
+
 add_executable(llama-hpx-engine-cell-eviction-smoke engine_cell_eviction_smoke.cpp)
 target_compile_features(llama-hpx-engine-cell-eviction-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-cell-eviction-smoke PRIVATE llama-hpx-engine)
