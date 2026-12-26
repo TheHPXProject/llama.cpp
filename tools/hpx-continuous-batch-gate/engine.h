@@ -33,6 +33,7 @@
 
 #pragma once
 
+#include "session_parts.h"
 #include "types.h"
 
 #include "llama.h"
@@ -43,8 +44,14 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <atomic>
+#include <exception>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -96,6 +103,12 @@
 // Value fields (`preload.budgets`, `gate_test.cancel_plan`,
 // `gate_test.release_iter_set`) are copied into engine-owned storage
 // during construction.
+// The error of an import of a session that is already resident or active
+// in the engine: the engine keeps its own cache of the session.
+struct session_exists_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct engine_options {
     // M4e: library bucket. Stable runtime API surface a submit_request
     // consumer needs. Required pointers (ctx, vocab) are validated in
@@ -119,6 +132,15 @@ struct engine_options {
         // `lib.n_seq_max >=
         //    preload.budgets.size() + lib.initial_idle_slots`.
         int32_t             initial_idle_slots = 0;
+        // The most sequences that decode at the same time; 0 (default):
+        // all of them. With session_id requests the other sequences hold
+        // the KV of finished requests of their sessions, so that more
+        // sessions keep their KV than requests decode together: set
+        // n_seq_max to the requests that decode together plus the sessions
+        // to keep, and max_active to the former. Admission (session reuse,
+        // freed and idle slots, eviction) stops while max_active sequences
+        // are active.
+        int32_t             max_active         = 0;
         // M3a: long-running keep-alive mode. With keep_alive=false
         // (default) the decode loop exits as soon as no active seq,
         // waiting queue empty, and inbox empty — byte-identical to M2.
@@ -170,6 +192,36 @@ struct engine_options {
         // treated as unbounded. See
         // docs/hpx/prefill_budget_policy_design.md §4.
         int32_t             prefill_budget_rows = 0;
+        // Where the parts of the sessions go. If set, the engine exports
+        // what each request with a session_id added to its session's KV,
+        // when the request completes: a part of the session's positions
+        // [from, to), as export_range gives it, where `to` is the end of
+        // the session's KV and `from` is where the previous part of the
+        // session ended, or where the KV that the request reused ends, if
+        // that is earlier (a trimmed prefix; 0 for a request that
+        // prefilled its whole prompt). After an import, the imported
+        // parts count as sent. Only the copy out of the KV cache runs on
+        // the engine task; the part is built on another HPX task and
+        // handed to part_sink there. The parts of one session go to
+        // part_sink in order: the next one only after the future returned
+        // for the previous one is ready. If that future holds an
+        // exception, the session's next part starts at 0. run() returns
+        // after every part has gone to part_sink and its future is ready.
+        // Empty (default): nothing is exported.
+        std::function<hpx::future<void>(session_part)> part_sink;
+
+        // Called with the session id of a resident session the engine has
+        // evicted to make room for a request or an import: no sequence was
+        // free, or the cells of a unified KV cache were taken. With a
+        // part_sink, the engine first sends the part of the session that
+        // part_sink hasn't accepted yet, and calls evict_sink once that
+        // part's future is ready. `stored` says whether part_sink accepted
+        // the whole session then, so that whoever keeps the parts holds
+        // it; false without a part_sink, or if a part or its export failed.
+        // Called on another HPX task, never on the engine task; run()
+        // returns after every call has returned. Empty (default):
+        // evictions aren't reported.
+        std::function<void(std::string session_id, bool stored)> evict_sink;
     } lib;
 
     // M4e: preload bucket. Ctor-time seeding for the gate / preload
@@ -211,6 +263,9 @@ struct engine_options {
         int32_t              cancel_after     = -1;
         std::set<int32_t>    release_iter_set;
         int32_t              max_decode_iters = 0;
+        // The save_resident call (counted from 0) that throws, to test
+        // the rollback of an import; -1: none.
+        int32_t              fail_resident_save = -1;
     } gate_test;
 };
 
@@ -369,6 +424,89 @@ public:
     // out of the engine here.
     external_release_handle register_external_release_iter(int32_t K);
 
+    // Copy a resident session's tokens and KV state out of the engine.
+    // The session stays resident. The future holds an exception if the
+    // session is not resident (unknown, evicted, or currently
+    // decoding). Safe to call from any HPX or foreign thread; the
+    // engine task does the copy between iterations.
+    // This and the other session calls below fail at once once run() has
+    // returned; those still queued then fail as run() returns.
+    hpx::future<session_snapshot> export_session(std::string session_id);
+
+    // Make a session resident from a snapshot taken by export_session.
+    // The next request with the same session_id whose prompt extends
+    // the snapshot's tokens prefills only the rest. Uses an idle slot,
+    // or evicts the least recently used resident session, as admission
+    // does. The future holds an exception, and the engine keeps
+    // running, if the session already exists here, no slot is
+    // available, or llama.cpp rejects the state. Requires slots created
+    // through initial_idle_slots.
+    hpx::future<void> import_session(session_snapshot snapshot);
+
+    // Session ranges (session_parts.h has the part format). Like the
+    // calls above, these are safe from any thread and run on the engine
+    // task between iterations.
+    //
+    // export_range: one part holding the session's tokens and KV state
+    // for positions [from, to), every layer, K and V. The session stays
+    // resident. The future holds an exception for an empty range, `to`
+    // past the session's tokens, a session that is not resident here,
+    // or a model the format does not support. export_range(id, 0, n)
+    // holds the whole session. The engine task only copies the cells of
+    // [from, to) out of the KV cache, so decoding waits for the size of
+    // the range, not of the session; the part is built and checksummed
+    // on another HPX task, in the caller's pool.
+    hpx::future<session_part> export_range(std::string session_id,
+                                           uint32_t from, uint32_t to);
+
+    // begin_import: start rebuilding `session_id` from parts. `header`
+    // is the header of its first part (or any of its parts); its model
+    // id and KV layout must match this engine's. The session must not
+    // exist here. Calling it again for a session that is no longer here
+    // starts over.
+    hpx::future<void> begin_import(std::string session_id,
+                                   session_part_header header);
+
+    // import_part: add the next part. The first part starts at 0 and
+    // each one starts where the previous one ended. After every
+    // accepted part the session is resident with all tokens imported so
+    // far, so a request that extends them prefills only the rest.
+    //
+    // A part is refused, and the session here stays exactly as it was,
+    // if: no import was begun for session_id; the part is for another
+    // session; its model id or KV layout differs; it does not start
+    // where the session ends (a gap or an overlap) or does not continue
+    // the session's tokens; its size or a checksum is wrong; its format
+    // version is unknown; the session changed here since the last part
+    // (a request used it, or it was evicted); or a unified KV cache has
+    // no room for it even after evicting inactive sessions. A session
+    // that is already resident or active here gives a
+    // session_exists_error. One exception: if
+    // llama.cpp itself rejects a part that passed these checks and then
+    // also the session's previous state, the session is evicted and the
+    // error says so. Requires slots created through initial_idle_slots.
+    hpx::future<void> import_part(std::string session_id, session_part part);
+
+    // import_parts: begin_import with parts[0]'s header, then every part
+    // in order, as one call. All parts are checked before any is loaded,
+    // and they are loaded in one step.
+    hpx::future<void> import_parts(std::string session_id,
+                                   std::vector<session_part> parts);
+
+    // end_session: the session is finished, and the engine forgets it. A
+    // resident session's cells are freed at once, without sending its
+    // tail to part_sink or evict_sink; no more parts of it are sent, and
+    // an import begun for it is dropped. A request of the session that is
+    // still running, or that was submitted before this call and hasn't
+    // started yet, isn't kept resident when it ends. The future becomes
+    // ready once the parts of the session already on their way have been
+    // sent, so that whoever keeps them can drop them after it. A session
+    // that isn't here is not an error. A request with the same session_id
+    // submitted after this call starts a new session. The engine can't
+    // tell two sessions with the same id apart: the caller doesn't end a
+    // session again once it may have started a new one with that id.
+    hpx::future<void> end_session(std::string session_id);
+
     // M4a: LIBRARY — stable engine entry point.
     // Sole entry point that touches llama_context / llama_batch /
     // llama_decode / llama_memory_seq_* / llama_get_logits_ith.
@@ -446,6 +584,65 @@ private:
     // metadata, and push it onto free_idle_ for normal admission. Engine
     // task only; caller guarantees the slot is resident && inactive.
     void evict_resident_slot(int32_t seq_id, llama_memory_t mem);
+
+    // A unified KV cache (one stream that all sequences share) has
+    // cell_pool_ cells; 0 with a stream for each sequence, where a
+    // sequence's cells don't depend on the others. Set at construction.
+    uint32_t cell_pool_ = 0;
+
+    // The cells a slot holds or has reserved in a unified cache: an active
+    // slot its prompt and its whole decode budget, so that it never runs
+    // out of cells while it decodes; an inactive resident slot the cells
+    // of its KV; a free slot none.
+    uint32_t cells_held(const seq_state & seq) const;
+
+    // Makes room in a unified cache for the waiter at waiter_idx in the
+    // queue, which is to be bound to slot `seq_id` (-1: a free slot): its
+    // prompt and its decode budget have to fit beside what the other
+    // slots hold. Evicts inactive resident slots, least recently used
+    // first and never seq_id, until they fit (evict_to_store). False if
+    // they don't fit even then: the waiter has to wait until active
+    // slots finish. Always true with a stream for each sequence.
+    bool make_room(size_t waiter_idx, int32_t seq_id, llama_memory_t mem);
+
+    // The report of an eviction to evict_sink_, once `sent` is ready.
+    struct eviction_report {
+        std::string                        session_id;
+        hpx::shared_future<void>           sent;
+        std::shared_ptr<std::atomic<bool>> stored;
+    };
+    // What an import evicted: the evicted sessions, to put back if the
+    // import fails, and their reports, made only once it succeeded.
+    struct evicted_resident;
+    struct import_evictions;
+
+    // As make_room, for `need` cells of slot `seq_id` (-1: a free slot)
+    // in all, those it holds already included. `why` names the cause in
+    // the trace. False at once, without evicting, if `need` doesn't fit
+    // beside the active slots even with every inactive resident session
+    // gone. With `held` (an import), each victim is kept there instead
+    // of being reported.
+    bool make_room_for(uint64_t need, int32_t seq_id, llama_memory_t mem,
+                       const char * why, import_evictions * held = nullptr);
+
+    // Evicts an inactive resident slot (evict_resident_slot) after it has
+    // sent the part of its session that part_sink_ hasn't accepted yet;
+    // reports the eviction to evict_sink_ once that part is sent. Engine
+    // task only.
+    void evict_to_store(int32_t seq_id, llama_memory_t mem,
+                        std::vector<eviction_report> * held = nullptr);
+    void report_eviction(eviction_report r);
+    std::function<void(std::string, bool)> evict_sink_;
+    // gate_test.fail_resident_save, and the save_resident calls so far
+    int32_t fail_resident_save_ = -1;
+    int32_t resident_saves_     = 0;
+    // the eviction reports still running, waited for in wait_for_parts
+    std::vector<hpx::shared_future<void>> eviction_reports_;
+
+    // Whether another sequence may become active: always without
+    // lib.max_active, otherwise while fewer than max_active_ sequences
+    // are active (not done).
+    bool may_admit() const;
 
     // M3b + M5a: staged-cancel → cancelled_request_ids_ /
     // cancelled_tokens_ transfer. Engine task only. N1: swaps
@@ -582,12 +779,93 @@ private:
         cancel_rid   = 1,
         cancel_token = 2,
         shutdown     = 3,
+        session_op   = 4,
     };
+    // One session export or import call.
+    // What the engine task hands over for export_range: the state of the
+    // cells [from, to) and what the part's header needs.
+    struct range_state {
+        std::string              session_id;
+        std::vector<llama_token> tokens;  // the whole session's
+        std::vector<uint8_t>     bytes;   // llama_state_seq_get_data_range
+        uint32_t                 from      = 0;
+        uint32_t                 to        = 0;
+        uint32_t                 n_head_kv = 0;
+        uint64_t                 model_id  = 0;
+        int64_t                  engine_us = 0;
+    };
+    static session_part build_part(range_state r);
+    enum class session_op_kind : uint8_t {
+        export_session = 0,
+        import_session = 1,
+        export_range   = 2,
+        begin_import   = 3,
+        import_parts   = 4,
+        end_session    = 5,
+    };
+    struct session_op_msg {
+        // Declared here, defaulted in engine.cpp: clang does not see the
+        // member initializers of a nested class before the enclosing
+        // class is complete, so the implicit constructor would make
+        // std::optional<session_op_msg>::emplace() unusable.
+        session_op_msg();
+
+        // export_session: session_id only; import_session: full state.
+        session_snapshot               snapshot;
+        std::string                    session_id;  // range calls
+        session_part_header            header;      // begin_import
+        std::vector<session_part>      parts;       // import_parts
+        hpx::promise<session_snapshot> exported;        // export_session
+        hpx::promise<range_state>      range_exported;  // export_range
+        hpx::promise<void>             done;            // all other kinds
+        // end_session: how many arrivals were staged before it
+        size_t                         arrivals_before = 0;
+        uint32_t                       from = 0;    // export_range
+        uint32_t                       to   = 0;    // export_range
+        session_op_kind                kind = session_op_kind::export_session;
+        bool                           begin = false;  // import_parts: begin first
+    };
+    // An import from parts in progress: what begin_import accepted and
+    // how many tokens are in place.
+    struct pending_import {
+        session_part_header header;
+        uint32_t            end = 0;
+    };
+    // A resident session an import evicted, kept until the import is in
+    // place.
+    struct evicted_resident {
+        std::vector<uint8_t>          kv;
+        std::string                   session_id;
+        std::vector<llama_token>      tokens;
+        uint64_t                      lru     = 0;
+        std::optional<pending_import> import;
+        int32_t                       seq_id  = -1;
+        llama_pos                     pos_max = -1;
+        // where the session's parts to part_sink_ had got to, and whether
+        // it was evicted for cells
+        uint32_t                      export_end = 0;
+        bool                          for_cells  = false;
+    };
+    struct import_evictions {
+        std::vector<evicted_resident> saved;
+        std::vector<eviction_report>  reports;
+    };
+    evicted_resident save_resident(int32_t seq_id);
+    std::optional<evicted_resident> evict_for_import(
+        llama_memory_t mem, const char * what, const std::string & session_id,
+        import_evictions & held);
+    void restore_evicted(std::optional<evicted_resident> & victim,
+                         llama_memory_t mem);
+    // After a failed import: the sessions it evicted back in place, their
+    // reports dropped. After a successful one: the reports made.
+    void restore_import_evictions(import_evictions & held, llama_memory_t mem);
+    void report_import_evictions(import_evictions & held);
     struct inbox_msg {
-        inbox_msg_kind             k       = inbox_msg_kind::shutdown;
         std::optional<arrival_msg> arrival;        // valid iff k == submission
-        int32_t                    rid     = -1;   // valid iff k == cancel_rid
         ::cancel_token             token   = {};   // valid iff k == cancel_token
+        std::optional<session_op_msg> session;     // valid iff k == session_op
+        int32_t                    rid     = -1;   // valid iff k == cancel_rid
+        inbox_msg_kind             k       = inbox_msg_kind::shutdown;
     };
 
     // pump_inbox_nonblocking: pull every channel message that is
@@ -606,6 +884,37 @@ private:
     // staged_* deque (or set the staged_shutdown_ latch). Engine-
     // task-only.
     void stage_one(inbox_msg m);
+
+    // Run every staged export/import, in arrival order. Called between
+    // iterations, before admission, so an import is visible to a request
+    // submitted after it. Engine-task-only.
+    void apply_session_ops(llama_memory_t mem);
+    void fail_session_op(session_op_msg & op, std::exception_ptr err);
+    session_snapshot export_resident(const std::string & session_id);
+    void import_resident(session_snapshot snapshot, llama_memory_t mem);
+    range_state export_range_resident(const std::string & session_id,
+                                      uint32_t from, uint32_t to,
+                                      llama_memory_t mem);
+    void begin_import_resident(const std::string &         session_id,
+                               const session_part_header & header);
+    // the part of end_session on the engine task: what has to be sent of
+    // the session before the call is done
+    hpx::shared_future<void> end_resident(const std::string & session_id,
+                                          size_t              arrivals_before,
+                                          llama_memory_t      mem);
+    void import_parts_resident(const std::string &       session_id,
+                               std::vector<session_part> parts,
+                               bool                      begin,
+                               llama_memory_t            mem);
+    // Helpers for the range calls; engine-task-only.
+    bool session_exists_here(const std::string & session_id) const;
+    void refuse_while_decoding(const std::string & session_id,
+                               const char * what) const;
+    std::vector<uint8_t> seq_state_bytes(int32_t seq_id);
+    session_seq_state    parse_own_state(const std::vector<uint8_t> & bytes);
+    void                 learn_kv_layout();
+    std::string          layout_mismatch(const session_kv_layout & layout) const;
+    uint64_t             model_id();
 
 private:
     llama_context *                  ctx_;
@@ -629,6 +938,8 @@ private:
     // (== args.n_seqs). Used by the residual-KV-empty sweep so it
     // covers the not-yet-bound slots [n_active, n_seq_max).
     int32_t                          n_seq_max_      = 0;
+    // lib.max_active; 0: no limit
+    int32_t                          max_active_     = 0;
     // B1 Slice 2: engine-monotonic recency counter stamped onto
     // seq_state::resident_lru when a successful session_id completion is
     // kept resident. Starts at 1 (0 is the inert "never resident"
@@ -709,6 +1020,39 @@ private:
     std::deque<int32_t>                             staged_cancel_rids_;
     std::deque<cancel_token>                        staged_cancel_tokens_;
     bool                                            staged_shutdown_ = false;
+    std::deque<session_op_msg>                      staged_session_ops_;
+    // Session ranges, engine-task-only. kv_layout_ is learned from this
+    // engine's own KV state the first time it is read; model_id_ is
+    // computed on first use.
+    std::unordered_map<std::string, pending_import> pending_imports_;
+
+    // Set when run() ends; session operations sent later fail at once.
+    // session_ops_mtx_ makes sending one and setting stopped_ exclusive,
+    // so that one sent before is in the inbox for the final drain.
+    std::atomic<bool> stopped_{false};
+    hpx::spinlock     session_ops_mtx_;
+    // Send a session operation to the engine task, or fail it if the
+    // engine has stopped.
+    void post_session_op(inbox_msg im);
+    // Parts after each step (lib.part_sink), engine-task-only except for
+    // the counters and the `failed` flags, which the sending tasks set.
+    struct session_export {
+        uint32_t                           end = 0;  // sent up to here
+        hpx::shared_future<void>           last;     // the previous send
+        std::shared_ptr<std::atomic<bool>> failed =
+            std::make_shared<std::atomic<bool>>(false);
+    };
+    std::function<hpx::future<void>(session_part)>  part_sink_;
+    std::unordered_map<std::string, session_export> session_exports_;
+    std::atomic<int32_t>                            parts_sent_{0};
+    std::atomic<int32_t>                            parts_failed_{0};
+    // Export what the completed request of `seq` added to its resident
+    // session, and send it to part_sink_. Engine-task-only.
+    void export_after_step(const seq_state & seq, llama_memory_t mem);
+    // Wait until every part has been sent; at the end of run().
+    void wait_for_parts();
+    std::optional<session_kv_layout>                kv_layout_;
+    std::optional<uint64_t>                         model_id_;
     hpx::spinlock                                   submit_publish_mtx_;
     // M3a: keep-alive latch, copied once from engine_options::
     // lib.keep_alive at construction. With keep_alive_=false the decode

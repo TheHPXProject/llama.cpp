@@ -11,11 +11,16 @@ find_package(HPX REQUIRED)
 add_library(llama-hpx-engine STATIC
     engine.cpp
     hpx_runtime.cpp
+    session_parts.cpp
     trace.cpp)
 target_compile_features(llama-hpx-engine PUBLIC cxx_std_17)
 target_include_directories(llama-hpx-engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(llama-hpx-engine
     PUBLIC llama-common llama HPX::hpx ${CMAKE_THREAD_LIBS_INIT})
+# The engine is a static library, also with BUILD_SHARED_LIBS, so it has to be
+# position independent to be linked into a shared library of the program that
+# uses it (AccretiX links it into its library of the agents).
+set_target_properties(llama-hpx-engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Gate executable: CLI parsing, scripted external submitter, validation
 # driver, and the gate's main(). Gate-only sources stay out of the
@@ -33,6 +38,12 @@ target_link_libraries(${TARGET}
 if(LLAMA_TOOLS_INSTALL)
     install(TARGETS ${TARGET} RUNTIME)
 endif()
+
+# Unit test for the session range parts (session_parts.cpp): no model,
+# no HPX. Built by default; not installed.
+add_executable(llama-hpx-session-parts-test session_parts_test.cpp session_parts.cpp)
+target_compile_features(llama-hpx-session-parts-test PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-session-parts-test PRIVATE llama)
 
 # Installs the engine library, its headers, and a CMake package for it, so
 # that other projects can use the engine of an installed llama.cpp with
@@ -63,6 +74,7 @@ if(LLAMA_TOOLS_INSTALL AND LLAMA_BUILD_COMMON)
     install(FILES
             engine.h
             hpx_runtime.h
+            session_parts.h
             token_hash.h
             trace.h
             types.h
@@ -255,6 +267,21 @@ add_executable(llama-hpx-engine-session-evict-inactive-smoke engine_session_evic
 target_compile_features(llama-hpx-engine-session-evict-inactive-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-session-evict-inactive-smoke PRIVATE llama-hpx-engine)
 
+# Refused and late session operations: a refused import gives the evicted
+# resident session its slot back, a part for an evicted residency does not
+# continue a later one, an operation after the engine stopped fails at once.
+# Built by default; not installed.
+add_executable(llama-hpx-engine-session-import-refusal-smoke engine_session_import_refusal_smoke.cpp)
+target_compile_features(llama-hpx-engine-session-import-refusal-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-session-import-refusal-smoke PRIVATE llama-hpx-engine)
+
+# lib.max_active: three sessions submitted at once run one after the other
+# on their own sequences and stay resident; the first one's next request
+# continues its KV exactly. Built by default; not installed.
+add_executable(llama-hpx-engine-max-active-smoke engine_max_active_smoke.cpp)
+target_compile_features(llama-hpx-engine-max-active-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-max-active-smoke PRIVATE llama-hpx-engine)
+
 # B1 Slice 4: session-mismatch fallback guard. A same-session request whose
 # prompt diverges from the resident prefix must not reuse; with no free slot
 # it evicts the resident slot and full-prefills, matching a baseline. Built
@@ -270,6 +297,18 @@ target_link_libraries(llama-hpx-engine-session-mismatch-fallback-smoke PRIVATE l
 add_executable(llama-hpx-engine-session-lcp-divergent-suffix-smoke engine_session_lcp_divergent_suffix_smoke.cpp)
 target_compile_features(llama-hpx-engine-session-lcp-divergent-suffix-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-session-lcp-divergent-suffix-smoke PRIVATE llama-hpx-engine)
+
+add_executable(llama-hpx-engine-session-parts-after-step-smoke engine_session_parts_after_step_smoke.cpp)
+target_compile_features(llama-hpx-engine-session-parts-after-step-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-session-parts-after-step-smoke PRIVATE llama-hpx-engine)
+
+add_executable(llama-hpx-engine-session-end-smoke engine_session_end_smoke.cpp)
+target_compile_features(llama-hpx-engine-session-end-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-session-end-smoke PRIVATE llama-hpx-engine)
+
+add_executable(llama-hpx-engine-cell-eviction-smoke engine_cell_eviction_smoke.cpp)
+target_compile_features(llama-hpx-engine-cell-eviction-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-cell-eviction-smoke PRIVATE llama-hpx-engine)
 
 add_executable(llama-hpx-engine-session-lcp-threshold-no-reuse-smoke engine_session_lcp_threshold_no_reuse_smoke.cpp)
 target_compile_features(llama-hpx-engine-session-lcp-threshold-no-reuse-smoke PRIVATE cxx_std_17)

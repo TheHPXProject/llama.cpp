@@ -74,6 +74,8 @@ FROM hpx AS engine
 # are shared, as the package of the engine expects. GGML_NATIVE=OFF: the image
 # runs on other machines than the one it was built on. The unified binary
 # (app/) needs the server, which isn't built.
+# GGML_HPX: the compute threads of the CPU backend are HPX threads, so that
+# they share the cores with the rest of the program instead of competing.
 RUN --mount=type=bind,source=.,target=/src/llama.cpp \
     cmake -S /src/llama.cpp -B /tmp/llama-build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
@@ -91,6 +93,8 @@ RUN --mount=type=bind,source=.,target=/src/llama.cpp \
         -DLLAMA_BUILD_EXAMPLES=OFF \
         -DLLAMA_BUILD_TESTS=OFF \
         -DLLAMA_OPENSSL=OFF \
+        -DGGML_OPENMP=OFF \
+        -DGGML_HPX=ON \
     && cmake --build /tmp/llama-build -j "${BUILD_JOBS}" \
     && cmake --install /tmp/llama-build \
     && rm -rf /tmp/llama-build

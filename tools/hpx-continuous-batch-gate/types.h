@@ -237,8 +237,8 @@ enum class stream_event_kind : uint8_t {
 };
 
 struct token_stream_event {
-    stream_event_kind    kind         = stream_event_kind::token;
     int32_t              token_id     = 0;     // valid iff kind == token
+    stream_event_kind    kind         = stream_event_kind::token;
     stream_close_reason  close_reason = stream_close_reason::completed;
                                                 // valid iff kind == closed
 };
@@ -266,36 +266,9 @@ struct admitted_stream_handoff {
 
 // ---- Per-request snapshot (the only thing crossing the engine boundary) -
 struct request_result {
-    int32_t                  request_id           = 0;
-    int32_t                  seq_id               = 0;
-    int32_t                  decode_budget        = 0;
-    int32_t                  n_decoded            = 0;
     uint64_t                 hash                 = 0;
-    int32_t                  done_iter            = -1;
-    llama_pos                pos_max_at_clear     = -1;
-    bool                     kv_cleared           = false;
     int64_t                  ttc_us               = 0;
     std::vector<llama_token> generated_tokens;
-
-    // ---- cancellation snapshot (Cancel Slice 1: defaults always) -------
-    request_status           status               = request_status::completed;
-    int32_t                  cancel_observed_iter = -1;
-    int32_t                  n_decoded_at_cancel  = -1;
-
-    // ---- live admission snapshot (Live Admission Slice 1: defaults
-    //      always). All four fields are populated on every completion
-    //      and cancellation path; in Slice 1 the values are the
-    //      defaults below for every result.
-    int32_t                  admitted_at_iter     = -1;
-    int32_t                  reused_seq_id        = -1;
-    int32_t                  previous_request_id  = -1;
-    admission_source         admission_src        = admission_source::none;
-
-    // ---- arrival snapshot (Live Admission Slice 6) ----------------------
-    // preloaded for every initially-bound active seq AND for preloaded
-    // waiters admitted via the Slice 2..5 path. external only for
-    // arrivals that entered through engine::submit(). ---------------------
-    arrival_source           arrival_src          = arrival_source::preloaded;
 
     // ---- N3.1: control-plane responsiveness timestamps (Exp 13) ---------
     // Absolute steady_clock::time_since_epoch() microseconds, written
@@ -321,6 +294,35 @@ struct request_result {
     int64_t                  t_first_publish_us   = -1;
     int64_t                  t_complete_us        = -1;
     int64_t                  t_cancel_observed_us = -1;
+
+    int32_t                  request_id           = 0;
+    int32_t                  seq_id               = 0;
+    int32_t                  decode_budget        = 0;
+    int32_t                  n_decoded            = 0;
+    int32_t                  done_iter            = -1;
+    llama_pos                pos_max_at_clear     = -1;
+
+    // ---- cancellation snapshot (Cancel Slice 1: defaults always) -------
+    int32_t                  cancel_observed_iter = -1;
+    int32_t                  n_decoded_at_cancel  = -1;
+    request_status           status               = request_status::completed;
+
+    bool                     kv_cleared           = false;
+
+    // ---- arrival snapshot (Live Admission Slice 6) ----------------------
+    // preloaded for every initially-bound active seq AND for preloaded
+    // waiters admitted via the Slice 2..5 path. external only for
+    // arrivals that entered through engine::submit(). ---------------------
+    arrival_source           arrival_src          = arrival_source::preloaded;
+
+    // ---- live admission snapshot (Live Admission Slice 1: defaults
+    //      always). All four fields are populated on every completion
+    //      and cancellation path; in Slice 1 the values are the
+    //      defaults below for every result.
+    admission_source         admission_src        = admission_source::none;
+    int32_t                  admitted_at_iter     = -1;
+    int32_t                  reused_seq_id        = -1;
+    int32_t                  previous_request_id  = -1;
 };
 
 // ---- Per-seq state (engine-internal) ------------------------------------
@@ -328,78 +330,14 @@ struct request_result {
 // plan is not propagated into seq_state and the engine does not
 // observe cancellation. Slice 2 will wire those.
 struct seq_state {
-    int32_t                  seq_id                       = 0;
-    int32_t                  decode_budget                = 0;
-    int32_t                  n_decoded                    = 0;
-    int32_t                  pos_next                     = 0;
-    // ---- Slice B (PrefillBudgetPolicy prep — no-behavior) --------------
-    // prefill_cursor is the index of the next prompt row not yet placed in
-    // a batch. Today's whole-prompt prefill jumps it from 0 to
-    // prompt_tokens.size() in one iter; prefill_complete becomes true in
-    // that same iter, before any sampling. Both fields are INERT in Slice
-    // B: no chunking, no policy consult, no control-flow change — they are
-    // set/reset alongside the existing per-occupant state and guarded by
-    // debug assertions only. Slice C wires the per-iter budget that makes
-    // prefill_cursor advance in steps. See
-    // docs/hpx/prefill_budget_policy_design.md §4.
-    int32_t                  prefill_cursor               = 0;
-    bool                     prefill_complete             = false;
-    int32_t                  i_batch                      = -1;
-    llama_token              last_token                   = 0;
-    bool                     done                         = false;
-    int32_t                  done_iter                    = -1;
-    llama_pos                pos_max_at_clear             = -1;
-    bool                     kv_cleared                   = false;
-    bool                     promise_fulfilled            = false;
     uint64_t                 hash_state                   = token_hash::k_token_hash_init;
     std::vector<llama_token> generated_tokens;
-
-    // ---- cancellation data model (Cancel Slice 1: not exercised) -------
-    std::atomic<bool>        cancel_requested{false};
-    int32_t                  cancel_after_decoded_tokens  = -1;  // -1 = never
-    bool                     cancel_observed              = false;
-    int32_t                  cancel_observed_iter         = -1;
-    int32_t                  n_decoded_at_cancel          = -1;
-
-    // ---- live admission data model (Live Admission Slice 1: not
-    //      exercised). `request_id` is initialized to `seq_id` by the
-    //      engine constructor; no admission rebinds it in Slice 1, so
-    //      `request_id == seq_id` is an enforced invariant on every
-    //      result. `reused_seq_id` lives only on `request_result`, not
-    //      here. -----------------------------------------------------
-    int32_t                  request_id                   = -1;
-    int32_t                  admitted_at_iter             = -1;
-    int32_t                  previous_request_id          = -1;
-    admission_source         admission_src                = admission_source::none;
     // B1 Slice 1: exact-session identity of the request currently bound
     // to this slot, copied from `waiting_request::session_id` by
     // `admit_one`. Empty means no session. Reset on every rebind so a
     // prior owner cannot leak its session into the next owner. NOT read
     // by any reuse/residency/admission logic in Slice 1 — pure plumbing.
     std::string              owning_session_id;
-    // ---- B1 Slice 2: finalize-time residency metadata -------------------
-    // When a session_id request completes successfully, the slot is kept
-    // RESIDENT instead of clearing its KV: resident_valid is set,
-    // resident_tokens records exactly the token sequence held in KV
-    // (prompt ++ generated, truncated to resident_pos_max+1), and
-    // resident_lru stamps an engine-monotonic recency counter. A resident
-    // slot is neither active (done==true) nor free (never pushed to a
-    // free queue). Slice 2 only RECORDS this metadata and clears it at
-    // teardown — no admission, reuse, or eviction reads it yet. Reset to
-    // the inert defaults on every admit_one rebind.
-    bool                     resident_valid               = false;
-    std::string              resident_session_id;
-    std::vector<llama_token> resident_tokens;
-    llama_pos                resident_pos_max             = -1;
-    uint64_t                 resident_lru                 = 0;
-
-    // ---- arrival data model (Live Admission Slice 6) --------------------
-    // Records whether this request entered the engine via the preloaded
-    // construction-time waiting queue (--n-waiting) or via an external
-    // submitter through engine::submit() at runtime. Default for all
-    // initially-bound active seqs is preloaded; admission overwrites
-    // this from the waiting_request that was bound. -----------------------
-    arrival_source           arrival_src                  = arrival_source::preloaded;
 
     // ---- M5a epoch ------------------------------------------------------
     // Per-seq engine-issued epoch propagated from `waiting_request::epoch`
@@ -426,18 +364,6 @@ struct seq_state {
     int64_t                  t_first_publish_us           = -1;
     int64_t                  t_complete_us                = -1;
     int64_t                  t_cancel_observed_us         = -1;
-
-    // ---- streaming token channel (Slice 8: HPX-native local channel) ----
-    // stream_enabled is set in engine ctor when --stream-all is on; it is
-    // never toggled mid-run. stream_channel is the engine-owned full
-    // channel handle (intrusive_ptr to the impl); publish_token sends a
-    // token event, close_stream sends a closed event then calls close().
-    // stream_closed flips to true at close time. stream_tokens_emitted
-    // counts every non-terminal publish for this seq.
-    bool                     stream_enabled               = false;
-    bool                     stream_closed                = false;
-    int32_t                  stream_tokens_emitted        = 0;
-    token_stream_channel     stream_channel;
 
     // ---- M1a per-request prompt data model (not exercised) ------------
     // Per-seq owned prompt token vector. Engine code in M1a does NOT
@@ -495,6 +421,93 @@ struct seq_state {
     //     advance the dist RNG and break same-seed reproducibility.
     llama_sampler_ptr        sampler_chain;
 
+    // ---- streaming token channel (Slice 8: HPX-native local channel) ----
+    // stream_enabled is set in engine ctor when --stream-all is on; it is
+    // never toggled mid-run. stream_channel is the engine-owned full
+    // channel handle (intrusive_ptr to the impl); publish_token sends a
+    // token event, close_stream sends a closed event then calls close().
+    // stream_closed flips to true at close time. stream_tokens_emitted
+    // counts every non-terminal publish for this seq.
+    token_stream_channel     stream_channel;
+    int32_t                  stream_tokens_emitted        = 0;
+    bool                     stream_enabled               = false;
+    bool                     stream_closed                = false;
+
+    bool                     done                         = false;
+    bool                     kv_cleared                   = false;
+
+    // ---- B1 Slice 2: finalize-time residency metadata -------------------
+    // When a session_id request completes successfully, the slot is kept
+    // RESIDENT instead of clearing its KV: resident_valid is set,
+    // resident_tokens records exactly the token sequence held in KV
+    // (prompt ++ generated, truncated to resident_pos_max+1), and
+    // resident_lru stamps an engine-monotonic recency counter. A resident
+    // slot is neither active (done==true) nor free (never pushed to a
+    // free queue). Slice 2 only RECORDS this metadata and clears it at
+    // teardown — no admission, reuse, or eviction reads it yet. Reset to
+    // the inert defaults on every admit_one rebind.
+    std::string              resident_session_id;
+    std::vector<llama_token> resident_tokens;
+    uint64_t                 resident_lru                 = 0;
+    llama_pos                resident_pos_max             = -1;
+    bool                     resident_valid               = false;
+    // end_session was called for this request's session while it ran: it
+    // is not kept resident when it ends. Reset on every admission.
+    bool                     end_session_on_finish        = false;
+
+    // ---- cancellation data model (Cancel Slice 1: not exercised) -------
+    std::atomic<bool>        cancel_requested{false};
+    bool                     cancel_observed              = false;
+    int32_t                  cancel_after_decoded_tokens  = -1;  // -1 = never
+    int32_t                  cancel_observed_iter         = -1;
+    int32_t                  n_decoded_at_cancel          = -1;
+
+    int32_t                  seq_id                       = 0;
+    int32_t                  decode_budget                = 0;
+    int32_t                  n_decoded                    = 0;
+    int32_t                  pos_next                     = 0;
+    int32_t                  i_batch                      = -1;
+    llama_token              last_token                   = 0;
+    int32_t                  done_iter                    = -1;
+    llama_pos                pos_max_at_clear             = -1;
+    // The KV a session_id request reused, [0, session_kept_prefix): the
+    // prefill_start of its admission, 0 for a full prefill.
+    int32_t                  session_kept_prefix          = 0;
+
+    // ---- live admission data model (Live Admission Slice 1: not
+    //      exercised). `request_id` is initialized to `seq_id` by the
+    //      engine constructor; no admission rebinds it in Slice 1, so
+    //      `request_id == seq_id` is an enforced invariant on every
+    //      result. `reused_seq_id` lives only on `request_result`, not
+    //      here. -----------------------------------------------------
+    int32_t                  request_id                   = -1;
+    int32_t                  admitted_at_iter             = -1;
+    int32_t                  previous_request_id          = -1;
+    admission_source         admission_src                = admission_source::none;
+
+    bool                     promise_fulfilled            = false;
+
+    // ---- arrival data model (Live Admission Slice 6) --------------------
+    // Records whether this request entered the engine via the preloaded
+    // construction-time waiting queue (--n-waiting) or via an external
+    // submitter through engine::submit() at runtime. Default for all
+    // initially-bound active seqs is preloaded; admission overwrites
+    // this from the waiting_request that was bound. -----------------------
+    arrival_source           arrival_src                  = arrival_source::preloaded;
+
+    // ---- Slice B (PrefillBudgetPolicy prep — no-behavior) --------------
+    // prefill_cursor is the index of the next prompt row not yet placed in
+    // a batch. Today's whole-prompt prefill jumps it from 0 to
+    // prompt_tokens.size() in one iter; prefill_complete becomes true in
+    // that same iter, before any sampling. Both fields are INERT in Slice
+    // B: no chunking, no policy consult, no control-flow change — they are
+    // set/reset alongside the existing per-occupant state and guarded by
+    // debug assertions only. Slice C wires the per-iter budget that makes
+    // prefill_cursor advance in steps. See
+    // docs/hpx/prefill_budget_policy_design.md §4.
+    bool                     prefill_complete             = false;
+    int32_t                  prefill_cursor               = 0;
+
     uint64_t finalize_hash() const noexcept {
         return (n_decoded == 0) ? token_hash::k_token_hash_empty : hash_state;
     }
@@ -544,10 +557,7 @@ struct waiting_request {
 // promise into the slot's promise position and fulfills it via the
 // existing fulfill_promise() path.
 struct arrival_msg {
-    int32_t                      request_id    = -1;
-    int32_t                      decode_budget = 0;
     hpx::promise<request_result> promise;
-    arrival_source               src           = arrival_source::external;
     // M5a: engine-issued epoch for this submission. Set by
     // `engine::submit_request` from the engine's monotonic
     // `next_epoch_` counter under `inbox_mtx_`; left at 0 for
@@ -565,16 +575,6 @@ struct arrival_msg {
     // waiting queue; admit_one then moves it into the bound
     // slot's seq_state::prompt_tokens.
     std::vector<llama_token>     prompt_tokens;
-    // M2g: per-arrival opt-in streaming. `want_stream` is the bool the
-    // caller set on `submit_request`; `stream_channel` carries the
-    // engine-bound half of an HPX local channel constructed inside
-    // `engine::submit_request` when `want_stream` is true. The receiver
-    // half is returned to the caller via `submit_handle.stream` and the
-    // channel is moved through `drain_external_inbox` into the engine's
-    // private `external_stream_channels_` map keyed by request_id, then
-    // moved a final time into the bound slot at `admit_one`.
-    bool                                want_stream    = false;
-    std::optional<token_stream_channel> stream_channel;
     // B1 Slice 1: optional exact-session identity, copied from
     // `submit_request::session_id` in `engine::submit_request` and moved
     // into `waiting_request::session_id` by `drain_external_inbox`.
@@ -588,6 +588,19 @@ struct arrival_msg {
     // submitter) leave this default-constructed (greedy), so existing
     // gate shapes are unaffected.
     sampling_config                     sampling       = {};
+    int32_t                      request_id    = -1;
+    int32_t                      decode_budget = 0;
+    // M2g: per-arrival opt-in streaming. `want_stream` is the bool the
+    // caller set on `submit_request`; `stream_channel` carries the
+    // engine-bound half of an HPX local channel constructed inside
+    // `engine::submit_request` when `want_stream` is true. The receiver
+    // half is returned to the caller via `submit_handle.stream` and the
+    // channel is moved through `drain_external_inbox` into the engine's
+    // private `external_stream_channels_` map keyed by request_id, then
+    // moved a final time into the bound slot at `admit_one`.
+    std::optional<token_stream_channel> stream_channel;
+    bool                                want_stream    = false;
+    arrival_source               src           = arrival_source::external;
 };
 
 // ---- Public submit API (M2b) -------------------------------------------
@@ -615,6 +628,20 @@ struct submit_request {
     // seq_state::owning_session_id) but NOT yet read by any reuse,
     // residency, or admission logic in Slice 1.
     std::string              session_id;
+};
+
+// ---- Session snapshot --------------------------------------------------
+// One resident session, detached from the engine that produced it.
+// `tokens` are exactly the tokens whose KV state is in `kv`, in order;
+// `kv` is the output of llama_state_seq_get_data. A snapshot can be
+// imported into another engine whose context uses the same model, the
+// same n_seq_max and the same KV cache settings.
+struct session_snapshot {
+    std::string              session_id;
+    std::vector<llama_token> tokens;
+    std::vector<uint8_t>     kv;
+    // Time the exporting engine's task spent on this snapshot.
+    int64_t                  engine_us = 0;
 };
 
 // ---- M5a: cancel_token ------------------------------------------------
@@ -794,15 +821,28 @@ struct engine_metrics {
 
 // ---- Engine result (engine-task-level diagnostics) ----------------------
 struct engine_result {
-    bool           ok                 = false;
     std::string    error;
+    std::string    residual_kv_error;
+
+    // c=4 attribution: absolute steady_clock microseconds of this
+    // engine's run_body t_start_ baseline (t_start_.time_since_epoch()).
+    // Lets server-side server_request JSONL rows (which use absolute
+    // server_now_us) and engine per-iter rows (which use the relative
+    // t_us_from_engine_start delta) be overlaid on one timeline:
+    //   engine_iter_abs_us = engine_t_start_us_absolute
+    //                        + t_us_from_engine_start
+    // hpx-server embeds the engine in the same process, so both share
+    // one steady_clock epoch. Written only when LLAMA_HPX_DIAG_METRICS=1;
+    // emitted in the engine_summary JSONL row. Default -1 = not
+    // populated (diag off).
+    int64_t              engine_t_start_us_absolute  = -1;
+
+    engine_metrics       metrics;
     int32_t        decode_calls       = 0;   // mirror of metrics.decode_calls
     int32_t        decode_failures    = 0;
     int32_t        engine_task_count  = 0;
     int32_t        promises_fulfilled = 0;
     int32_t        cancelled_count    = 0;   // seqs fulfilled with status=cancelled
-    bool           residual_kv_ok     = false;
-    std::string    residual_kv_error;
     // B1 Slice 2: structural counters for the resident-finalize path.
     // resident_slots_created is bumped each time a successful session_id
     // completion is kept resident (KV intentionally NOT cleared at
@@ -818,6 +858,13 @@ struct engine_result {
     // lengths (prompt rows NOT re-prefilled). Both 0 for runs without reuse.
     int32_t        session_reuse_admitted_count          = 0;
     int64_t        session_reuse_prefill_skipped_tokens  = 0;
+    // Successful export_session / import_session calls. Both 0 for runs
+    // that never call them.
+    int32_t        sessions_exported_count               = 0;
+    int32_t        sessions_imported_count               = 0;
+    // end_session calls that dropped a session: resident, or with a request
+    // still running that then wasn't kept. 0 for runs that never call it.
+    int32_t        sessions_ended_count                  = 0;
     // B1 Slice 4: number of inactive resident slots reclaimed (KV
     // cleared) to admit a waiter when no ordinary free slot existed.
     // 0 for runs that never hit slot pressure. last_evicted_resident_lru
@@ -826,6 +873,24 @@ struct engine_result {
     // assert oldest-first (LRU) ordering through it.
     int32_t        resident_slots_evicted_count          = 0;
     uint64_t       last_evicted_resident_lru             = 0;
+    // Successful export_range calls and parts accepted by import_part /
+    // import_parts. Both 0 for runs that never call them.
+    int32_t        session_parts_exported_count          = 0;
+    int32_t        session_parts_imported_count          = 0;
+    // Parts exported after a step and handed to lib.part_sink, and those
+    // whose send failed. Both 0 without a part_sink.
+    int32_t        session_parts_sent_count              = 0;
+    int32_t        session_parts_send_failed_count       = 0;
+    // Evictions of inactive resident slots for the cells of a unified KV
+    // cache (also counted in resident_slots_evicted_count; both taken back
+    // for a session an import evicted and put back when it failed), the
+    // parts sent
+    // before an eviction (also counted in session_parts_sent_count once
+    // sent), and requests refused because they need more cells than the
+    // whole unified cache has. All 0 with a stream for each sequence.
+    int32_t        cell_evictions_count                  = 0;
+    int32_t        eviction_parts_count                  = 0;
+    int32_t        requests_refused_cells_count          = 0;
     // B+1: same-session longest-common-prefix reuse counters.
     // lcp_reuse_admitted_count is bumped each time a partial same-session
     // LCP match (matched < resident length, matched >= LCP_MIN_TOKENS) is
@@ -837,6 +902,13 @@ struct engine_result {
     int32_t        lcp_reuse_admitted_count              = 0;
     int64_t        lcp_reuse_matched_tokens              = 0;
     int64_t        lcp_reuse_trimmed_tokens              = 0;
+    // Live Admission Slice 4: structural counter incremented next to
+    // the admitted_prefilled trace site (unconditionally, regardless
+    // of trace gating). Main asserts admitted_prefill_events ==
+    // admitted_count at end of each repeat — catches "exactly one
+    // admitted_prefilled per admitted request" without depending on
+    // trace being enabled.
+    int32_t              admitted_prefill_events          = 0;
     // Live Admission Slice 3: queue visibility + admission counters.
     // queued_count is sampled at engine start; waiting_queue_size_at_engine_end
     // is sampled at engine end. consumed = queued_count - end_size must
@@ -847,13 +919,6 @@ struct engine_result {
     int32_t              waiting_queue_size_at_engine_end = 0;
     int32_t              admitted_count                   = 0;
     std::vector<int32_t> reused_seq_id_set;
-    // Live Admission Slice 4: structural counter incremented next to
-    // the admitted_prefilled trace site (unconditionally, regardless
-    // of trace gating). Main asserts admitted_prefill_events ==
-    // admitted_count at end of each repeat — catches "exactly one
-    // admitted_prefilled per admitted request" without depending on
-    // trace being enabled.
-    int32_t              admitted_prefill_events          = 0;
     // Live Admission Slice 5: residual size of free_due_to_completion_
     // at engine end. Demand-gated push semantics mean unused freed
     // slots from the first wave remain pooled and KV-empty. For the
@@ -959,19 +1024,6 @@ struct engine_result {
     // rid). Not printed by the gate driver; consumed only by the M5a
     // stale-token smoke via `eng.result().cancel_stale_epoch`.
     int32_t              cancel_stale_epoch          = 0;
-
-    // c=4 attribution: absolute steady_clock microseconds of this
-    // engine's run_body t_start_ baseline (t_start_.time_since_epoch()).
-    // Lets server-side server_request JSONL rows (which use absolute
-    // server_now_us) and engine per-iter rows (which use the relative
-    // t_us_from_engine_start delta) be overlaid on one timeline:
-    //   engine_iter_abs_us = engine_t_start_us_absolute
-    //                        + t_us_from_engine_start
-    // hpx-server embeds the engine in the same process, so both share
-    // one steady_clock epoch. Written only when LLAMA_HPX_DIAG_METRICS=1;
-    // emitted in the engine_summary JSONL row. Default -1 = not
-    // populated (diag off).
-    int64_t              engine_t_start_us_absolute  = -1;
-
-    engine_metrics       metrics;
+    bool           ok                 = false;
+    bool           residual_kv_ok     = false;
 };
