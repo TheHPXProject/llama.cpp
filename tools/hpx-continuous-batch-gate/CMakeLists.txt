@@ -302,6 +302,10 @@ add_executable(llama-hpx-engine-session-parts-after-step-smoke engine_session_pa
 target_compile_features(llama-hpx-engine-session-parts-after-step-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-session-parts-after-step-smoke PRIVATE llama-hpx-engine)
 
+add_executable(llama-hpx-engine-cell-eviction-smoke engine_cell_eviction_smoke.cpp)
+target_compile_features(llama-hpx-engine-cell-eviction-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-cell-eviction-smoke PRIVATE llama-hpx-engine)
+
 add_executable(llama-hpx-engine-session-lcp-threshold-no-reuse-smoke engine_session_lcp_threshold_no_reuse_smoke.cpp)
 target_compile_features(llama-hpx-engine-session-lcp-threshold-no-reuse-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-session-lcp-threshold-no-reuse-smoke PRIVATE llama-hpx-engine)

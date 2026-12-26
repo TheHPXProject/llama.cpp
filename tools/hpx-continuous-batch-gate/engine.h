@@ -50,6 +50,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -102,6 +103,12 @@
 // Value fields (`preload.budgets`, `gate_test.cancel_plan`,
 // `gate_test.release_iter_set`) are copied into engine-owned storage
 // during construction.
+// The error of an import of a session that is already resident or active
+// in the engine: the engine keeps its own cache of the session.
+struct session_exists_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct engine_options {
     // M4e: library bucket. Stable runtime API surface a submit_request
     // consumer needs. Required pointers (ctx, vocab) are validated in
@@ -202,6 +209,19 @@ struct engine_options {
         // after every part has gone to part_sink and its future is ready.
         // Empty (default): nothing is exported.
         std::function<hpx::future<void>(session_part)> part_sink;
+
+        // Called with the session id of a resident session the engine has
+        // evicted to make room for a request or an import: no sequence was
+        // free, or the cells of a unified KV cache were taken. With a
+        // part_sink, the engine first sends the part of the session that
+        // part_sink hasn't accepted yet, and calls evict_sink once that
+        // part's future is ready. `stored` says whether part_sink accepted
+        // the whole session then, so that whoever keeps the parts holds
+        // it; false without a part_sink, or if a part or its export failed.
+        // Called on another HPX task, never on the engine task; run()
+        // returns after every call has returned. Empty (default):
+        // evictions aren't reported.
+        std::function<void(std::string session_id, bool stored)> evict_sink;
     } lib;
 
     // M4e: preload bucket. Ctor-time seeding for the gate / preload
@@ -243,6 +263,9 @@ struct engine_options {
         int32_t              cancel_after     = -1;
         std::set<int32_t>    release_iter_set;
         int32_t              max_decode_iters = 0;
+        // The save_resident call (counted from 0) that throws, to test
+        // the rollback of an import; -1: none.
+        int32_t              fail_resident_save = -1;
     } gate_test;
 };
 
@@ -454,8 +477,11 @@ public:
     // session; its model id or KV layout differs; it does not start
     // where the session ends (a gap or an overlap) or does not continue
     // the session's tokens; its size or a checksum is wrong; its format
-    // version is unknown; or the session changed here since the last
-    // part (a request used it, or it was evicted). One exception: if
+    // version is unknown; the session changed here since the last part
+    // (a request used it, or it was evicted); or a unified KV cache has
+    // no room for it even after evicting inactive sessions. A session
+    // that is already resident or active here gives a
+    // session_exists_error. One exception: if
     // llama.cpp itself rejects a part that passed these checks and then
     // also the session's previous state, the session is evicted and the
     // error says so. Requires slots created through initial_idle_slots.
@@ -544,6 +570,60 @@ private:
     // metadata, and push it onto free_idle_ for normal admission. Engine
     // task only; caller guarantees the slot is resident && inactive.
     void evict_resident_slot(int32_t seq_id, llama_memory_t mem);
+
+    // A unified KV cache (one stream that all sequences share) has
+    // cell_pool_ cells; 0 with a stream for each sequence, where a
+    // sequence's cells don't depend on the others. Set at construction.
+    uint32_t cell_pool_ = 0;
+
+    // The cells a slot holds or has reserved in a unified cache: an active
+    // slot its prompt and its whole decode budget, so that it never runs
+    // out of cells while it decodes; an inactive resident slot the cells
+    // of its KV; a free slot none.
+    uint32_t cells_held(const seq_state & seq) const;
+
+    // Makes room in a unified cache for the waiter at waiter_idx in the
+    // queue, which is to be bound to slot `seq_id` (-1: a free slot): its
+    // prompt and its decode budget have to fit beside what the other
+    // slots hold. Evicts inactive resident slots, least recently used
+    // first and never seq_id, until they fit (evict_to_store). False if
+    // they don't fit even then: the waiter has to wait until active
+    // slots finish. Always true with a stream for each sequence.
+    bool make_room(size_t waiter_idx, int32_t seq_id, llama_memory_t mem);
+
+    // The report of an eviction to evict_sink_, once `sent` is ready.
+    struct eviction_report {
+        std::string                        session_id;
+        hpx::shared_future<void>           sent;
+        std::shared_ptr<std::atomic<bool>> stored;
+    };
+    // What an import evicted: the evicted sessions, to put back if the
+    // import fails, and their reports, made only once it succeeded.
+    struct evicted_resident;
+    struct import_evictions;
+
+    // As make_room, for `need` cells of slot `seq_id` (-1: a free slot)
+    // in all, those it holds already included. `why` names the cause in
+    // the trace. False at once, without evicting, if `need` doesn't fit
+    // beside the active slots even with every inactive resident session
+    // gone. With `held` (an import), each victim is kept there instead
+    // of being reported.
+    bool make_room_for(uint64_t need, int32_t seq_id, llama_memory_t mem,
+                       const char * why, import_evictions * held = nullptr);
+
+    // Evicts an inactive resident slot (evict_resident_slot) after it has
+    // sent the part of its session that part_sink_ hasn't accepted yet;
+    // reports the eviction to evict_sink_ once that part is sent. Engine
+    // task only.
+    void evict_to_store(int32_t seq_id, llama_memory_t mem,
+                        std::vector<eviction_report> * held = nullptr);
+    void report_eviction(eviction_report r);
+    std::function<void(std::string, bool)> evict_sink_;
+    // gate_test.fail_resident_save, and the save_resident calls so far
+    int32_t fail_resident_save_ = -1;
+    int32_t resident_saves_     = 0;
+    // the eviction reports still running, waited for in wait_for_parts
+    std::vector<hpx::shared_future<void>> eviction_reports_;
 
     // Whether another sequence may become active: always without
     // lib.max_active, otherwise while fewer than max_active_ sequences
@@ -744,11 +824,25 @@ private:
         llama_pos                     pos_max = -1;
         uint64_t                      lru     = 0;
         std::optional<pending_import> import;
+        // where the session's parts to part_sink_ had got to, and whether
+        // it was evicted for cells
+        uint32_t                      export_end = 0;
+        bool                          for_cells  = false;
     };
+    struct import_evictions {
+        std::vector<evicted_resident> saved;
+        std::vector<eviction_report>  reports;
+    };
+    evicted_resident save_resident(int32_t seq_id);
     std::optional<evicted_resident> evict_for_import(
-        llama_memory_t mem, const char * what, const std::string & session_id);
+        llama_memory_t mem, const char * what, const std::string & session_id,
+        import_evictions & held);
     void restore_evicted(std::optional<evicted_resident> & victim,
                          llama_memory_t mem);
+    // After a failed import: the sessions it evicted back in place, their
+    // reports dropped. After a successful one: the reports made.
+    void restore_import_evictions(import_evictions & held, llama_memory_t mem);
+    void report_import_evictions(import_evictions & held);
     struct inbox_msg {
         inbox_msg_kind             k       = inbox_msg_kind::shutdown;
         std::optional<arrival_msg> arrival;        // valid iff k == submission

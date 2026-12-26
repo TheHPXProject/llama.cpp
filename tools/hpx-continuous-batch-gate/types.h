@@ -866,6 +866,16 @@ struct engine_result {
     // whose send failed. Both 0 without a part_sink.
     int32_t        session_parts_sent_count              = 0;
     int32_t        session_parts_send_failed_count       = 0;
+    // Evictions of inactive resident slots for the cells of a unified KV
+    // cache (also counted in resident_slots_evicted_count; both taken back
+    // for a session an import evicted and put back when it failed), the
+    // parts sent
+    // before an eviction (also counted in session_parts_sent_count once
+    // sent), and requests refused because they need more cells than the
+    // whole unified cache has. All 0 with a stream for each sequence.
+    int32_t        cell_evictions_count                  = 0;
+    int32_t        eviction_parts_count                  = 0;
+    int32_t        requests_refused_cells_count          = 0;
     // Live Admission Slice 3: queue visibility + admission counters.
     // queued_count is sampled at engine start; waiting_queue_size_at_engine_end
     // is sampled at engine end. consumed = queued_count - end_size must
