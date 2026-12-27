@@ -585,12 +585,14 @@ namespace ggml_tensix {
                 if (lib == nullptr)
                     throw std::runtime_error(std::string("ggml-tensix: ") + dlerror());
                 auto const open = reinterpret_cast<open_chip_function>(
-                    dlsym(lib, "ggml_tensix_open_chip"));
+                    dlsym(lib, open_chip_name));
                 if (open == nullptr)
                     throw std::runtime_error("ggml-tensix: " + path +
-                        " has no ggml_tensix_open_chip");
+                        " has no " + open_chip_name +
+                        ": not a chip library, or one of another version of ggml-tensix");
                 char error[512] = {};
-                chip_ = open(env("GGML_TENSIX_CHIP_OPTIONS").c_str(), error, sizeof(error));
+                chip_ = open(bundle_.recorded_on, env("GGML_TENSIX_CHIP_OPTIONS").c_str(), error,
+                    sizeof(error));
                 if (chip_ == nullptr)
                     throw std::runtime_error(std::string("ggml-tensix: can't open the chip: ") + error);
             }
