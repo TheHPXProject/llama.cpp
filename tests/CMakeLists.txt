@@ -235,6 +235,12 @@ llama_build(test-llama-archs.cpp)
 if (GGML_TENSIX_REPLAY)
     llama_build(test-tensix-replay.cpp)
     target_include_directories(test-tensix-replay PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-tensix)
+
+    # the files that pass a command queue between the host and a node of the card (needs no chip)
+    find_package(tt_metal_replay REQUIRED)
+    llama_build_and_test(test-tensix-handover.cpp)
+    target_include_directories(test-tensix-handover PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-tensix)
+    target_link_libraries(test-tensix-handover PRIVATE TT::Metalium::Replay)
 endif()
 
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))

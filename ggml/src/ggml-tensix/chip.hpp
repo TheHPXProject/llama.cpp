@@ -17,7 +17,8 @@
 //             from GGML_TENSIX_CHIP, so that the backend itself never links
 //             tt-metal.
 //   node      on a card's node, HPX's async_tensix: the windows into the chip
-//             as memory, the handover from the host's file (step 12b.3).
+//             as memory, the handover from the host's file (node_chip.cpp,
+//             the library ggml-tensix-node, built with GGML_TENSIX_NODE).
 //
 // A provider library exports ggml_tensix_open_chip (open_chip_function).
 
@@ -26,6 +27,8 @@
 #include "command_queue.hpp"    // tt_metal_replay
 #include "device_memory.hpp"
 #include "handover.hpp"
+
+#include <cstddef>
 
 namespace ggml_tensix {
 
@@ -40,6 +43,15 @@ namespace ggml_tensix {
         // The command queue handed over: the device's settings, the queue's
         // and where the runtime left it
         virtual tt::tt_metal::replay::Handover const& handover() const = 0;
+
+        // The engine is about to put commands into the queue, called before
+        // each time: the state noted
+        // last isn't the queue's any more, until the next note_state(). If the
+        // process ends in between, or a replay failed (then there is no next
+        // note_state()), the provider must not give the queue back. Throws if
+        // the queue isn't this process's to write to (any more); the engine
+        // must not touch it then.
+        virtual void note_replaying() = 0;
 
         // Where the replayer has left the queue and the workers, after its
         // last wait. The provider gives the queue back with it when it closes
@@ -57,3 +69,7 @@ namespace ggml_tensix {
     // provider may have to close it in an exit handler of its own.
     using open_chip_function = chip* (*) (char const* options, char* error, std::size_t error_size);
 }    // namespace ggml_tensix
+
+// What a provider defines; the engine doesn't link it, it looks for the name
+extern "C" __attribute__((visibility("default"))) ggml_tensix::chip* ggml_tensix_open_chip(
+    char const* options, char* error, std::size_t error_size);

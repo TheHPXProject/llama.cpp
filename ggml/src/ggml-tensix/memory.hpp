@@ -10,9 +10,9 @@
 //             test-backend-ops anywhere, and is the reference for the other
 //   replay    the card's DRAM; the operations replayed as command lists that
 //             tt-metal recorded on a host (replay.cpp, built with
-//             GGML_TENSIX_REPLAY). So far in ttsim, with tt-metal in the same
-//             process; on the card from an L2CPU through HPX's async_tensix
-//             later (chip.hpp)
+//             GGML_TENSIX_REPLAY). In ttsim with tt-metal in the same process,
+//             on the card from an L2CPU through HPX's async_tensix
+//             (chip.hpp)
 //
 // Device addresses are plain 64-bit numbers in the card's memory. ggml keeps
 // a tensor's place as a pointer (tensor->data), so the backend hands out

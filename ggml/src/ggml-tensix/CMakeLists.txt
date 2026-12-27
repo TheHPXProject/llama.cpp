@@ -10,6 +10,10 @@
 # built on its own and installed: find_package(tt_metal_replay)). Nothing else
 # of tt-metal: the chip is reached through a library loaded at run time
 # (chip.hpp).
+#
+# With GGML_TENSIX_NODE also that library for programs on the card's own CPUs,
+# ggml-tensix-node. It needs HPX built with TheHPXProject/hpx-blackhole-modules
+# and HPX_TENSIX_WITH_REPLAY=ON, and the same tt_metal_replay.
 
 ggml_add_backend_library(ggml-tensix
                          ggml-tensix.cpp
@@ -33,6 +37,26 @@ if (GGML_TENSIX_REPLAY)
     target_compile_features(ggml-tensix PRIVATE cxx_std_20)
     target_compile_definitions(ggml-tensix PRIVATE GGML_TENSIX_REPLAY)
     target_link_libraries(ggml-tensix PRIVATE TT::Metalium::Replay ${CMAKE_DL_LIBS})
+
+    if (GGML_TENSIX_NODE)
+        message(STATUS "Tensix backend: the chip for programs on the card's CPUs")
+
+        if (NOT TARGET HPX::hpx)
+            find_package(HPX REQUIRED)
+        endif()
+
+        # loaded with dlopen(), never linked
+        add_library(ggml-tensix-node MODULE
+                    node_chip.cpp
+                    chip.hpp
+                    handover_file.hpp
+                   )
+        target_compile_features(ggml-tensix-node PRIVATE cxx_std_20)
+        target_link_libraries(ggml-tensix-node PRIVATE HPX::hpx TT::Metalium::Replay)
+        install(TARGETS ggml-tensix-node LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    endif()
+elseif (GGML_TENSIX_NODE)
+    message(FATAL_ERROR "GGML_TENSIX_NODE needs GGML_TENSIX_REPLAY=ON")
 else()
     message(STATUS "Tensix backend: the emulated engine")
 endif()

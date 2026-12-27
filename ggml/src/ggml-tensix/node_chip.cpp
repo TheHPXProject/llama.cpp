@@ -1,0 +1,118 @@
+// Copyright (c) 2026 TheHPXProject
+//
+// SPDX-License-Identifier: MIT
+
+// The chip of the replay engine on a node of the card (chip.hpp): a program
+// on the card's X280 cores reaches the chip's memory through their windows
+// into its network (chip_memory of HPX's module async_tensix), and replays
+// through a command queue that tt-metal on the host handed over as a file.
+// There is no tt-metal on the node.
+//
+// A library of its own, loaded by the engine from GGML_TENSIX_CHIP, so that
+// the backend itself doesn't need HPX.
+//
+// GGML_TENSIX_CHIP_OPTIONS=handover=FILE,handover-out=FILE
+//   handover      the file the host wrote (tt_metal_replay's save_handover()).
+//                 It is renamed to FILE.used: each can be used only once
+//   handover-out  the file for the host, written when this program exits: it
+//                 takes the queue back with it (tt-metal's take_back(); see
+//                 handover_file.hpp for what it has to do). There is none
+//                 if the handover was refused (it is used up then as well),
+//                 if a replay failed, or if the program ended without its
+//                 exit handlers (a crash, a signal, _exit())
+//
+// The host has to open the device with its command queues in DRAM
+// (TT_METAL_DRAM_BACKED_CQ=1), and with TheHPXProject's tt-metal kept off the
+// memory of the nodes' Linux (TT_METAL_RESERVED_DRAM_CHANNELS=4,5,6,7).
+
+#include <hpx/config.hpp>
+#include <hpx/async_tensix/chip_memory.hpp>
+
+#include "chip.hpp"
+#include "handover_file.hpp"
+
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+    namespace replay = tt::tt_metal::replay;
+
+    class node_chip final : public ggml_tensix::chip
+    {
+    public:
+        explicit node_chip(std::string const& options)
+          : file_(ggml_tensix::option(options, "handover"),
+                ggml_tensix::option(options, "handover-out"))
+        {
+            // before anything is written, and the first before the queue is
+            // read
+            ggml_tensix::check_banks(file_.handover());
+            ggml_tensix::check_queue(memory_, file_.handover());
+        }
+
+        replay::DeviceMemory& memory() override
+        {
+            return memory_;
+        }
+        replay::Handover const& handover() const override
+        {
+            return file_.handover();
+        }
+        void note_replaying() override
+        {
+            file_.note_replaying();
+        }
+        void note_state(replay::CommandQueueState const& queue, replay::WorkerState const& workers) override
+        {
+            file_.note_state(queue, workers);
+        }
+
+        void close() noexcept
+        {
+            file_.save_at_exit();
+        }
+
+    private:
+        // first: throws if this isn't a node of a card, before the handover
+        // is touched
+        hpx::tensix::experimental::chip_memory memory_;
+        ggml_tensix::handover_file file_;
+    };
+
+    // never deleted, see open_chip_function
+    node_chip* the_chip = nullptr;
+}    // namespace
+
+extern "C" ggml_tensix::chip* ggml_tensix_open_chip(
+    char const* options, char* error, std::size_t error_size)
+{
+    try
+    {
+        if (the_chip == nullptr)
+        {
+            // the handler first: without it the queue would never go back
+            if (std::atexit([] {
+                    if (the_chip != nullptr)
+                        the_chip->close();
+                }) != 0)
+                throw std::runtime_error("can't register an exit handler");
+            the_chip = new node_chip(options != nullptr ? options : "");
+        }
+        return the_chip;
+    }
+    catch (std::exception const& e)
+    {
+        std::snprintf(error, error_size, "%s", e.what());
+        return nullptr;
+    }
+    catch (...)
+    {
+        std::snprintf(error, error_size, "unknown error");
+        return nullptr;
+    }
+}
