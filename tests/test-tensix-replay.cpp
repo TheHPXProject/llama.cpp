@@ -848,8 +848,9 @@ namespace {
 
     // What tells a model from others: its name, the type of its weights and
     // their size. All of that is known without loading the weights. Two
-    // models that differ in nothing else look the same here, their logits
-    // don't: the comparison fails then.
+    // models that differ in nothing else, such as two trainings of the same
+    // network under one name, look the same here. The test then compares
+    // with the wrong logits, and passes if the tokens happen to be the same.
     std::string model_name(llama_model const* model)
     {
         std::string name;
