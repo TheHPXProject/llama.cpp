@@ -12,9 +12,10 @@
 //
 // What it needs, from the environment:
 //   GGML_TENSIX_BUNDLE        the bundle of recordings (bundle.hpp)
-//   GGML_TENSIX_CHIP          the library that opens the chip (chip.hpp), so
-//                             far the ttsim one, which opens a simulated
-//                             device with tt-metal in this process
+//   GGML_TENSIX_CHIP          the library that opens the chip (chip.hpp), the
+//                             ttsim one, which opens a simulated device with
+//                             tt-metal in this process, or on a node of the
+//                             card the library ggml-tensix-node
 //   GGML_TENSIX_CHIP_OPTIONS  its options, if any
 //
 // The memory. tt-metal's buffers in DRAM are interleaved: a buffer has the
@@ -200,6 +201,7 @@ namespace ggml_tensix {
                     }
                 }
                 range_ = {lo, hi - lo};
+                check_clear_of_queue(handover);
                 for (auto const& r : bundle_.recordings)
                 {
                     auto& l = recordings_.emplace_back(loaded_recording{&r,
@@ -486,14 +488,41 @@ namespace ggml_tensix {
                 // the per-step data is checked again in the next split
                 positions_checked_ = nullptr;
                 mask_checked_ = nullptr;
+                if (broken_)
+                    throw std::runtime_error(broken_message);
                 if (!pending_)
                     return;
-                cq_->wait_for_marker(cq_->record_marker(device_, workers_));
+                use_queue([&] { cq_->wait_for_marker(cq_->record_marker(device_, workers_)); });
                 chip_->note_state(cq_->state(), workers_);
                 pending_ = false;
             }
 
         private:
+            static constexpr char const* broken_message =
+                "ggml-tensix: writing to the command queue failed before, it can't be used any more";
+
+            // Everything that writes to the queue goes through here. After a
+            // failure, what the queue holds may be incomplete: anything put
+            // behind it could make the chip read garbage and hang. So the queue
+            // is left alone for good, and the chip's provider, which isn't told
+            // of a new state, doesn't give it back to the host. That goes for
+            // failures before anything was written as well, such as an argument
+            // the list doesn't have: they can't be told apart here.
+            template <typename F>
+            void use_queue(F&& f)
+            {
+                try
+                {
+                    chip_->note_replaying();
+                    f();
+                }
+                catch (...)
+                {
+                    broken_ = true;
+                    throw;
+                }
+            }
+
             static std::size_t round_up(std::size_t n, std::size_t to) noexcept
             {
                 return (n + to - 1) / to * to;
@@ -502,6 +531,35 @@ namespace ggml_tensix {
             static float op_float(ggml_tensor const* t, int i) noexcept
             {
                 return ggml_get_op_params_f32(t, i);
+            }
+
+            // The bundle says where the recordings and the tensors go. One made
+            // with other settings of tt-metal than the device was opened with
+            // (without TT_METAL_DRAM_BACKED_CQ, say) could put them over the
+            // command queue. All queues up to ours are checked, and before the
+            // first write.
+            void check_clear_of_queue(replay::Handover const& handover) const
+            {
+                auto const& cq = handover.cq;
+                std::int64_t const begin = cq.dram_base;
+                std::int64_t const end = begin + (std::int64_t(cq.cq_id) + 1) * cq.cq_size;
+                for (auto const& bank : device_.dram_banks)
+                {
+                    if (bank.noc_x != cq.dram_noc_x || bank.noc_y != cq.dram_noc_y)
+                        continue;
+                    auto const check = [&](bundle::region const& region) {
+                        std::int64_t const first = std::int64_t(region.address) + bank.offset;
+                        if (first < end && first + std::int64_t(region.size_per_bank) > begin)
+                            throw std::runtime_error("ggml-tensix: the bundle uses the memory of the device's "
+                                                     "command queue: it was recorded with other settings");
+                    };
+                    check(bundle_.dram);
+                    for (auto const& r : bundle_.recordings)
+                    {
+                        for (auto const& region : r.reserved)
+                            check(region);
+                    }
+                }
             }
 
             void load_bundle()
@@ -1002,23 +1060,25 @@ namespace ggml_tensix {
                         continue;
                     patch.runtime_args[name] = value;
                 }
+                if (broken_)
+                    throw std::runtime_error(broken_message);
                 if (written_)
                 {    // what was written directly arrives before the commands
                     chip_->memory().fence();
                     written_ = false;
                 }
+                pending_ = true;    // from here on, so that a failure halfway counts
                 if (!patch.tensor_args.empty() || !patch.runtime_args.empty())
                 {
                     // what the device holds is remembered once the patch is
                     // queued, so a failure can't leave a value it doesn't have
-                    r.list.update_args(*cq_, patch);
+                    use_queue([&] { r.list.update_args(*cq_, patch); });
                     for (auto const& [name, address] : changed)
                         r.patched[name] = address;
                     for (auto const& [name, value] : patch.runtime_args)
                         r.patched_runtime[name] = value;
                 }
-                r.list.replay(*cq_, workers_);
-                pending_ = true;
+                use_queue([&] { r.list.replay(*cq_, workers_); });
             }
 
             // Data a replay reads (rope's rows, attention's position) is
@@ -1497,7 +1557,8 @@ namespace ggml_tensix {
             std::size_t page_ = 64;
             bundle::region range_;
             bool written_ = false;    // direct writes since the last fence
-            bool pending_ = false;    // replays since the last wait
+            bool pending_ = false;    // commands queued since the last wait
+            bool broken_ = false;    // see use_queue()
 
             // the layer the recordings are for: head size, and the KV cache's
             // heads and capacity (0 if the bundle has no such recordings)
