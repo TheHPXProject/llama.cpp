@@ -42,7 +42,8 @@
 //       it doesn't, as on a node of the card, --reference takes the results
 //       of the CPU from a file that --write-reference has written on another
 //       machine, for the same model, prompt and number of tokens. Writing
-//       needs neither the backend nor its environment. On a node leave
+//       needs neither the backend nor its environment, and doesn't replace
+//       a file that is there already. On a node leave
 //       --layers-on-device alone: each layer kept on the CPU takes about
 //       0.1 GB of its memory.
 
@@ -57,6 +58,7 @@
 #include "layout.hpp"    // ggml-tensix: the device's values of the conversions
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -64,6 +66,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -788,13 +791,18 @@ namespace {
         return {l, l + n};
     }
 
+    // The k largest, always in the same order: of equal ones the first token
+    // comes first, whatever k is. NaN counts as -infinity.
     std::vector<int> top(std::vector<float> const& logits, int k)
     {
+        auto const value = [&](int i) {
+            return std::isnan(logits[i]) ? -std::numeric_limits<float>::infinity() : logits[i];
+        };
         std::vector<int> ids(logits.size());
         for (std::size_t i = 0; i != ids.size(); ++i)
             ids[i] = int(i);
         std::partial_sort(ids.begin(), ids.begin() + k, ids.end(),
-            [&](int a, int b) { return logits[a] > logits[b]; });
+            [&](int a, int b) { return value(a) != value(b) ? value(a) > value(b) : a < b; });
         ids.resize(k);
         return ids;
     }
@@ -839,7 +847,9 @@ namespace {
     }
 
     // What tells a model from others: its name, the type of its weights and
-    // their size. All of that is known without loading the weights.
+    // their size. All of that is known without loading the weights. Two
+    // models that differ in nothing else look the same here, their logits
+    // don't: the comparison fails then.
     std::string model_name(llama_model const* model)
     {
         std::string name;
@@ -877,6 +887,12 @@ namespace {
         std::vector<step> steps;            // the prompt, then each token
     };
 
+    void refuse_nan(std::vector<float> const& logits, char const* where)
+    {
+        if (std::any_of(logits.begin(), logits.end(), [](float x) { return std::isnan(x); }))
+            throw std::runtime_error(std::string("a logit is NaN in ") + where);
+    }
+
     reference make_reference(std::string const& file, std::string const& prompt, int n_tokens)
     {
         model_run cpu;
@@ -887,6 +903,7 @@ namespace {
         {
             reference::step s;
             s.logits = decode(cpu, in, &s.seconds);
+            refuse_nan(s.logits, "the CPU's results");
             in = {top(s.logits, 1)[0]};
             ref.steps.push_back(std::move(s));
         }
@@ -939,7 +956,8 @@ namespace {
             throw std::runtime_error("can't write " + path);
     }
 
-    reference read_reference(std::string const& path)
+    // max_steps: a file with more is refused before it fills the memory
+    reference read_reference(std::string const& path, std::size_t max_steps)
     {
         std::ifstream in(path, std::ios::binary);
         if (!in)
@@ -953,10 +971,14 @@ namespace {
         ref.prompt = read<std::vector<llama_token>>(in, 32);
         while (in.peek() != std::ifstream::traits_type::eof())
         {
+            if (ref.steps.size() == max_steps)
+                throw std::runtime_error("the reference has more than the " + std::to_string(max_steps) +
+                    " steps that the prompt and --tokens make");
             reference::step s;
             auto const seconds = read<std::vector<double>>(in, 1);
             s.seconds = seconds.empty() ? 0 : seconds[0];
-            s.logits = read<std::vector<float>>(in, 1u << 24);
+            s.logits = read<std::vector<float>>(in, 1u << 20);
+            refuse_nan(s.logits, "the reference");
             ref.steps.push_back(std::move(s));
         }
         return ref;
@@ -1071,16 +1093,32 @@ namespace {
         // first, a mistake in the file's name shows before anything is set up
         reference ref;
         if (!given.empty())
-            ref = read_reference(given);
+            ref = read_reference(given, std::size_t(n_tokens) + 1);
         llama_backend_init();
         bool ok = true;
         if (!written.empty())
         {
-            // before the CPU's part, which takes long
-            std::ofstream out(written, std::ios::binary | std::ios::trunc);
+            // Never over a file that is there: it may be an earlier
+            // reference, or by mistake the model. "x" makes a new one or
+            // fails, also if the name is a link. Before the CPU's part,
+            // which takes long.
+            std::FILE* const created = std::fopen(written.c_str(), "wx");
+            if (created == nullptr)
+                throw std::runtime_error("can't make " + written + ": " + std::strerror(errno));
+            std::fclose(created);
+            std::ofstream out(written, std::ios::binary);
             if (!out)
                 throw std::runtime_error("can't write " + written);
-            write_reference(make_reference(file, prompt, n_tokens), out, written);
+            try
+            {
+                write_reference(make_reference(file, prompt, n_tokens), out, written);
+            }
+            catch (...)
+            {
+                out.close();
+                std::remove(written.c_str());
+                throw;
+            }
             std::printf("wrote the CPU's results for the prompt and %d tokens to %s\n", n_tokens, written.c_str());
         }
         else if (!given.empty())
@@ -1106,34 +1144,46 @@ int main(int argc, char** argv)
     // an option without a value or an unknown one is an error: without its
     // --reference the test would load the whole model on the CPU
     bool usage = argc % 2 == 0;
-    for (int i = 1; i + 1 < argc; i += 2)
+    try
     {
-        std::string const a = argv[i], v = argv[i + 1];
-        if (a == "--gguf")
-            gguf = v;
-        else if (a == "--model")
-            model = v;
-        else if (a == "--layer")
-            layer = v;
-        else if (a == "--lengths")
-            lengths = int_list(v);
-        else if (a == "--layers")
-            layers = int_list(v);
-        else if (a == "--rows")
-            rows = int_list(v);
-        else if (a == "--tokens")
-            tokens = std::stoi(v);
-        else if (a == "--prompt")
-            prompt = v;
-        else if (a == "--layers-on-device")
-            layers_on_device = std::stoi(v);
-        else if (a == "--write-reference")
-            written = v;
-        else if (a == "--reference")
-            given = v;
-        else
-            usage = true;
-        usage = usage || v.empty();
+        for (int i = 1; i + 1 < argc; i += 2)
+        {
+            std::string const a = argv[i], v = argv[i + 1];
+            // the next option in place of a value: the value is missing
+            if (v.empty() || v.compare(0, 2, "--") == 0)
+            {
+                usage = true;
+                break;
+            }
+            if (a == "--gguf")
+                gguf = v;
+            else if (a == "--model")
+                model = v;
+            else if (a == "--layer")
+                layer = v;
+            else if (a == "--lengths")
+                lengths = int_list(v);
+            else if (a == "--layers")
+                layers = int_list(v);
+            else if (a == "--rows")
+                rows = int_list(v);
+            else if (a == "--tokens")
+                tokens = std::stoi(v);
+            else if (a == "--prompt")
+                prompt = v;
+            else if (a == "--layers-on-device")
+                layers_on_device = std::stoi(v);
+            else if (a == "--write-reference")
+                written = v;
+            else if (a == "--reference")
+                given = v;
+            else
+                usage = true;
+        }
+    }
+    catch (std::exception const&)    // not a number
+    {
+        usage = true;
     }
     if (usage || int(!gguf.empty()) + int(!layer.empty()) + int(!model.empty()) != 1 || tokens < 0 ||
         (model.empty() && !(written.empty() && given.empty())) || (!written.empty() && !given.empty()))
