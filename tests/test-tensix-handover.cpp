@@ -6,6 +6,8 @@
 // pass a command queue (ggml-tensix's handover_file.hpp). Needs no chip.
 
 #include "command_queue.hpp"    // tt_metal_replay
+#include "bundle.hpp"
+#include "chip.hpp"
 #include "handover_file.hpp"
 
 #include <cstdint>
@@ -15,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -140,6 +143,27 @@ int main() {
     check(throws([&] { handover_file f(in, out); }), "a missing handover is refused");
     hand_over();
     check(throws([&] { handover_file f(in, in); }) && fs::exists(in), "the same file twice is refused, and kept");
+
+    // what a bundle was recorded on: read back as written, and refused by the other kind of chip
+    using ggml_tensix::bundle::target;
+    for (target const t : {target::simulator, target::card}) {
+        ggml_tensix::bundle::contents bundle;
+        bundle.description = "test";
+        bundle.recorded_on = t;
+        std::stringstream file;
+        ggml_tensix::bundle::save(bundle, file);
+        check(ggml_tensix::bundle::load(file).recorded_on == t, "a bundle says what it was recorded on");
+        target const other = t == target::card ? target::simulator : target::card;
+        check(!throws([&] { ggml_tensix::check_target(t, t); }) && throws([&] { ggml_tensix::check_target(t, other); }),
+              "its recordings are only for that");
+    }
+    {
+        ggml_tensix::bundle::contents bundle;
+        bundle.recorded_on = target(0);
+        std::stringstream file;
+        ggml_tensix::bundle::save(bundle, file);
+        check(throws([&] { ggml_tensix::bundle::load(file); }), "a bundle that doesn't say it is refused");
+    }
 
     // nothing replayed: the host gets back what it handed over
     std::ofstream(out) << "old";

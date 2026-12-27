@@ -10,25 +10,27 @@
 //
 // Two ways to get there, each its own provider of this interface:
 //
-//   ttsim     tt-metal opens the device (a simulated one, in ttsim) in this
-//             process, hands its command queue over, and its cluster is the
-//             memory. A shared library built in tt-metal's tree (the study's
-//             results/step-12b1/tools/ttsim_chip.cpp), loaded with dlopen()
-//             from GGML_TENSIX_CHIP, so that the backend itself never links
-//             tt-metal.
+//   host      tt-metal opens the device (a card, or a simulated one in
+//             ttsim) in this process, hands its command queue over, and its
+//             cluster is the memory. A shared library built in tt-metal's
+//             tree, loaded with dlopen() from GGML_TENSIX_CHIP, so that the
+//             backend itself never links tt-metal.
 //   node      on a card's node, HPX's async_tensix: the windows into the chip
 //             as memory, the handover from the host's file (node_chip.cpp,
 //             the library ggml-tensix-node, built with GGML_TENSIX_NODE).
 //
-// A provider library exports ggml_tensix_open_chip (open_chip_function).
+// A provider library exports ggml_tensix_open_chip_2 (open_chip_function).
 
 #pragma once
 
+#include "bundle.hpp"
 #include "command_queue.hpp"    // tt_metal_replay
 #include "device_memory.hpp"
 #include "handover.hpp"
 
 #include <cstddef>
+#include <stdexcept>
+#include <string>
 
 namespace ggml_tensix {
 
@@ -61,15 +63,32 @@ namespace ggml_tensix {
             tt::tt_metal::replay::WorkerState const& workers) = 0;
     };
 
+    // For providers: throws if recordings made on recorded_on can't be
+    // replayed on their chip. The kernels in them are built for one of the
+    // two.
+    inline void check_target(bundle::target recorded_on, bundle::target chip)
+    {
+        if (recorded_on != chip)
+            throw std::runtime_error(std::string("the bundle was recorded ") +
+                bundle::name_of(recorded_on) + ", and can't be replayed " + bundle::name_of(chip));
+    }
+
     // The function a provider library exports under the name
-    // "ggml_tensix_open_chip". options are the provider's own (from
-    // GGML_TENSIX_CHIP_OPTIONS, may be empty). Returns nullptr and a message
-    // in error (error_size bytes) if the chip can't be opened. The object
-    // lives until the process ends; the caller never deletes it, since the
-    // provider may have to close it in an exit handler of its own.
-    using open_chip_function = chip* (*) (char const* options, char* error, std::size_t error_size);
+    // open_chip_name. The library is built and copied separately from the
+    // engine: the number in the name goes up with every change of this
+    // function or of class chip, so that the two never disagree about them.
+    // recorded_on is what the recordings to be replayed were made on: the
+    // provider calls check_target() before it opens anything. options are the
+    // provider's own (from GGML_TENSIX_CHIP_OPTIONS, may be empty). Returns
+    // nullptr and a message in error (error_size bytes) if the chip can't be
+    // opened. The object lives until the process ends; the caller never
+    // deletes it, since the provider may have to close it in an exit handler
+    // of its own.
+    using open_chip_function = chip* (*) (bundle::target recorded_on, char const* options, char* error,
+        std::size_t error_size);
+    inline constexpr char open_chip_name[] = "ggml_tensix_open_chip_2";
 }    // namespace ggml_tensix
 
 // What a provider defines; the engine doesn't link it, it looks for the name
-extern "C" __attribute__((visibility("default"))) ggml_tensix::chip* ggml_tensix_open_chip(
-    char const* options, char* error, std::size_t error_size);
+extern "C" __attribute__((visibility("default"))) ggml_tensix::chip* ggml_tensix_open_chip_2(
+    ggml_tensix::bundle::target recorded_on, char const* options, char* error, std::size_t error_size);

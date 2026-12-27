@@ -23,7 +23,10 @@
 //     measured on the program factory, so that the engine needs none of the
 //     factory's arithmetic;
 //   - named attributes the engine checks ggml's operation against (the
-//     norm's epsilon, attention's scale).
+//     norm's epsilon, attention's scale);
+//   - whether they were recorded in the simulator or on a card: tt-metal
+//     builds other kernels for the simulator, and nothing in the images says
+//     which ones they are.
 //
 // The format: little-endian, a magic and a version, then plain fields;
 // strings and vectors with their 64-bit length first.
@@ -42,7 +45,7 @@
 namespace ggml_tensix::bundle {
 
     inline constexpr char magic[8] = {'G', 'T', 'X', 'B', 'U', 'N', 'D', 'L'};
-    inline constexpr std::uint32_t version = 2;
+    inline constexpr std::uint32_t version = 3;
 
     // Element types of the recordings' tensors
     enum class dtype : std::uint32_t
@@ -51,6 +54,19 @@ namespace ggml_tensix::bundle {
         bfp8_b = 2,
         fp32 = 3,
     };
+
+    // What the recordings were made on, and so what they can be replayed on
+    enum class target : std::uint32_t
+    {
+        simulator = 1,
+        card = 2,
+    };
+
+    // As in "recorded on a card"
+    inline char const* name_of(target t) noexcept
+    {
+        return t == target::card ? "on a card" : "in the simulator";
+    }
 
     // A DRAM region, the same addresses in every bank
     struct region
@@ -137,6 +153,7 @@ namespace ggml_tensix::bundle {
     struct contents
     {
         std::string description;    // what made it: tt-metal, settings
+        target recorded_on = target::simulator;
         std::uint32_t num_banks = 0;
         region dram;                // the banks' range the allocator may use
         std::vector<recording> recordings;
@@ -276,6 +293,7 @@ namespace ggml_tensix::bundle {
         out.write(magic, sizeof(magic));
         detail::put(out, version);
         detail::put(out, c.description);
+        detail::put(out, c.recorded_on);
         detail::put(out, c.num_banks);
         detail::put(out, c.dram);
         detail::put(out, c.recordings);
@@ -294,6 +312,9 @@ namespace ggml_tensix::bundle {
                 ", this build reads version " + std::to_string(version));
         contents c;
         detail::get(in, c.description);
+        detail::get(in, c.recorded_on);
+        if (c.recorded_on != target::simulator && c.recorded_on != target::card)
+            throw std::runtime_error("ggml-tensix: the bundle doesn't say what it was recorded on");
         detail::get(in, c.num_banks);
         detail::get(in, c.dram);
         detail::get(in, c.recordings);

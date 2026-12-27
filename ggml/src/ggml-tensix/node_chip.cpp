@@ -88,11 +88,14 @@ namespace {
     node_chip* the_chip = nullptr;
 }    // namespace
 
-extern "C" ggml_tensix::chip* ggml_tensix_open_chip(
-    char const* options, char* error, std::size_t error_size)
+extern "C" ggml_tensix::chip* ggml_tensix_open_chip_2(
+    ggml_tensix::bundle::target recorded_on, char const* options, char* error, std::size_t error_size)
 {
     try
     {
+        // the windows of a node lead to a real chip only. Before the handover
+        // is touched
+        ggml_tensix::check_target(recorded_on, ggml_tensix::bundle::target::card);
         if (the_chip == nullptr)
         {
             // the handler first: without it the queue would never go back
