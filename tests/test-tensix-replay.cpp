@@ -32,11 +32,19 @@
 //       with tolerances compounded from steps 10a, 10c and 10d, the caches
 //       cell by cell. Then views on whole tiles: an ADD of a view of columns.
 //   --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]
-//       a whole model: the same prompt through llama.cpp with all layers and
-//       the KV cache on the backend (the output layer's weights on the CPU)
-//       and on the CPU alone, flash attention on in both; the last position's
-//       logits compared, then N tokens decoded greedily by both. The
-//       scheduler's splits of each step are counted (GGML_SCHED_DEBUG=1).
+//           [--write-reference FILE | --reference FILE]
+//       a whole model: the same prompt through llama.cpp on the CPU alone,
+//       and then with all layers and the KV cache on the backend (the output
+//       layer's weights on the CPU), flash attention on in both; the last
+//       position's logits compared, then N tokens decoded greedily by both.
+//       The scheduler's splits of each step are counted (GGML_SCHED_DEBUG=1).
+//       The model has to fit into the CPU's memory for the first half. Where
+//       it doesn't, as on a node of the card, --reference takes the results
+//       of the CPU from a file that --write-reference has written on another
+//       machine, for the same model, prompt and number of tokens. Writing
+//       needs neither the backend nor its environment. On a node leave
+//       --layers-on-device alone: each layer kept on the CPU takes about
+//       0.1 GB of its memory.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -51,6 +59,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,7 +68,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -707,9 +718,11 @@ namespace {
         llama_model* model = nullptr;
         llama_context* ctx = nullptr;
         llama_batch_ext* batch = nullptr;
-        llama_pos pos = 0;                  // the next token's position
-        std::vector<llama_token> tokens;    // generated
+        llama_pos pos = 0;    // the next token's position
 
+        model_run() = default;
+        model_run(model_run const&) = delete;
+        model_run& operator=(model_run const&) = delete;
         ~model_run()
         {
             llama_batch_ext_free(batch);
@@ -745,7 +758,9 @@ namespace {
         // the CPU for the reference
         cp.offload_kqv = true;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        cp.n_threads = cp.n_threads_batch = 8;
+        // not more than there are cores: ggml's threads wait for each other
+        // in busy loops, which is slow if they have to share cores
+        cp.n_threads = cp.n_threads_batch = std::int32_t(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
         m.ctx = llama_init_from_model(m.model, cp);
         if (m.ctx == nullptr)
             throw std::runtime_error("can't make a context");
@@ -823,53 +838,210 @@ namespace {
             std::fputs(text, stderr);
     }
 
-    bool test_model(std::string const& file, std::string const& prompt, int n_tokens, int layers_on_device)
+    // What tells a model from others: its name, the type of its weights and
+    // their size. All of that is known without loading the weights.
+    std::string model_name(llama_model const* model)
     {
-        setenv("GGML_SCHED_DEBUG", "1", 1);
-        setenv("LLAMA_GRAPH_REUSE_DISABLE", "1", 1);
-        llama_log_set(count_splits, nullptr);
-        llama_backend_init();
-        model_run cpu, tensix;
+        std::string name;
+        for (char const* key : {"general.name", "general.file_type"})
+        {
+            char value[128] = "";
+            llama_model_meta_val_str(model, key, value, sizeof(value));
+            name += value + std::string(", ");
+        }
+        return name + std::to_string(llama_model_size(model)) + " bytes";
+    }
+
+    std::vector<llama_token> tokenized(llama_model const* model, std::string const& prompt)
+    {
+        std::vector<llama_token> tokens(prompt.size() + 8);
+        int const n = llama_tokenize(llama_model_get_vocab(model), prompt.c_str(), std::int32_t(prompt.size()),
+            tokens.data(), std::int32_t(tokens.size()), true, false);
+        if (n <= 0 || n > 32)
+            throw std::runtime_error("the prompt must have 1 to 32 tokens");
+        tokens.resize(n);
+        return tokens;
+    }
+
+    // What the CPU alone makes of a prompt: the logits of its last position
+    // and of the tokens decoded greedily after it
+    struct reference
+    {
+        struct step
+        {
+            double seconds = 0;
+            std::vector<float> logits;
+        };
+        std::string model;                  // see model_name()
+        std::vector<llama_token> prompt;
+        std::vector<step> steps;            // the prompt, then each token
+    };
+
+    reference make_reference(std::string const& file, std::string const& prompt, int n_tokens)
+    {
+        model_run cpu;
         open(cpu, file, false, 0);
+        reference ref{model_name(cpu.model), tokenized(cpu.model, prompt), {}};
+        std::vector<llama_token> in = ref.prompt;
+        for (int i = 0; i <= n_tokens; ++i)
+        {
+            reference::step s;
+            s.logits = decode(cpu, in, &s.seconds);
+            in = {top(s.logits, 1)[0]};
+            ref.steps.push_back(std::move(s));
+        }
+        return ref;
+    }
+
+    // The file: this line, then the reference's members in their order, each
+    // string and vector after its length. For machines with the same byte
+    // order.
+    constexpr char reference_magic[] = "test-tensix-replay reference 1\n";
+
+    template <typename T>
+    void write(std::ostream& out, T const* data, std::size_t n)
+    {
+        std::uint64_t const size = n;
+        out.write(reinterpret_cast<char const*>(&size), sizeof(size));
+        out.write(reinterpret_cast<char const*>(data), std::streamsize(n * sizeof(T)));
+    }
+
+    // Container: std::string or std::vector. limit: more elements than that
+    // are an error in the file
+    template <typename Container>
+    Container read(std::istream& in, std::uint64_t limit)
+    {
+        std::uint64_t size = 0;
+        in.read(reinterpret_cast<char*>(&size), sizeof(size));
+        if (!in || size > limit)
+            throw std::runtime_error("the reference is damaged");
+        Container c;
+        c.resize(std::size_t(size));
+        in.read(reinterpret_cast<char*>(c.data()), std::streamsize(size * sizeof(typename Container::value_type)));
+        if (!in)
+            throw std::runtime_error("the reference is too short");
+        return c;
+    }
+
+    // out: open already, path is its name
+    void write_reference(reference const& ref, std::ofstream& out, std::string const& path)
+    {
+        out << reference_magic;
+        write(out, ref.model.data(), ref.model.size());
+        write(out, ref.prompt.data(), ref.prompt.size());
+        for (auto const& s : ref.steps)
+        {
+            write(out, &s.seconds, 1);
+            write(out, s.logits.data(), s.logits.size());
+        }
+        out.close();
+        if (!out)
+            throw std::runtime_error("can't write " + path);
+    }
+
+    reference read_reference(std::string const& path)
+    {
+        std::ifstream in(path, std::ios::binary);
+        if (!in)
+            throw std::runtime_error("can't open " + path);
+        std::string magic(sizeof(reference_magic) - 1, '\0');
+        in.read(magic.data(), std::streamsize(magic.size()));
+        if (!in || magic != reference_magic)
+            throw std::runtime_error(path + " isn't a reference that --write-reference has written");
+        reference ref;
+        ref.model = read<std::string>(in, 1024);
+        ref.prompt = read<std::vector<llama_token>>(in, 32);
+        while (in.peek() != std::ifstream::traits_type::eof())
+        {
+            reference::step s;
+            auto const seconds = read<std::vector<double>>(in, 1);
+            s.seconds = seconds.empty() ? 0 : seconds[0];
+            s.logits = read<std::vector<float>>(in, 1u << 24);
+            ref.steps.push_back(std::move(s));
+        }
+        return ref;
+    }
+
+    // Throws if ref isn't of this model, prompt and number of tokens. Loads
+    // only the vocabulary and doesn't use the backend, so that a mistake
+    // shows before gigabytes are written to the card.
+    void check_reference(reference const& ref, std::string const& file, std::string const& prompt, int n_tokens)
+    {
+        if (ref.steps.size() != std::size_t(n_tokens) + 1)
+            throw std::runtime_error("the reference has " + std::to_string(ref.steps.size()) +
+                " steps, the prompt and --tokens make " + std::to_string(n_tokens + 1));
+        ggml_backend_dev_t no_devices[1] = {nullptr};
+        llama_model_params mp = llama_model_default_params();
+        mp.vocab_only = true;
+        mp.devices = no_devices;
+        mp.n_gpu_layers = 0;
+        model_run vocabulary;    // without a context
+        vocabulary.model = llama_model_load_from_file(file.c_str(), mp);
+        if (vocabulary.model == nullptr)
+            throw std::runtime_error("can't load the vocabulary of " + file);
+        if (ref.model != model_name(vocabulary.model))
+            throw std::runtime_error("the reference is of another model: " + ref.model);
+        if (ref.prompt != tokenized(vocabulary.model, prompt))
+            throw std::runtime_error("the reference is of another prompt");
+        std::size_t const n_vocab = std::size_t(llama_vocab_n_tokens(llama_model_get_vocab(vocabulary.model)));
+        for (auto const& s : ref.steps)
+        {
+            if (s.logits.size() != n_vocab)
+                throw std::runtime_error("the reference has another number of logits");
+        }
+    }
+
+    // ref: from make_reference() or a file. cpu: whose times it has
+    bool compare_model(reference const& ref, std::string const& file, std::string const& prompt, int n_tokens,
+        int layers_on_device, char const* cpu)
+    {
+        // Without the engine llama.cpp would put all weights into the CPU's
+        // memory, which may be too small for them. Asking for the memory
+        // makes the engine, the description says why there is none.
+        ggml_backend_dev_t const dev = ggml_backend_dev_by_name("Tensix");
+        if (dev == nullptr)
+            throw std::runtime_error("there is no Tensix device");
+        std::size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        if (total == 0)
+            throw std::runtime_error(ggml_backend_dev_description(dev));
+        std::printf("device: %s\n", ggml_backend_dev_description(dev));
+
+        model_run tensix;
         auto const t_load = std::chrono::steady_clock::now();
         open(tensix, file, true, layers_on_device);
         std::printf("loaded the model onto the Tensix backend in %.1f s\n", seconds_since(t_load));
         // the weights must really be in the card's memory, not on the CPU
-        std::size_t free = 0, total = 0;
-        ggml_backend_dev_memory(ggml_backend_dev_by_name("Tensix"), &free, &total);
+        ggml_backend_dev_memory(dev, &free, &total);
         std::printf("Tensix memory in use: %.2f GiB of %.2f GiB\n", double(total - free) / double(1ull << 30),
             double(total) / double(1ull << 30));
         if (total - free < (std::size_t(1) << 30))
             throw std::runtime_error("the model's weights aren't on the Tensix backend");
 
-        llama_vocab const* const vocab = llama_model_get_vocab(cpu.model);
-        std::vector<llama_token> tokens(prompt.size() + 8);
-        int const n = llama_tokenize(vocab, prompt.c_str(), std::int32_t(prompt.size()), tokens.data(),
-            std::int32_t(tokens.size()), true, false);
-        if (n <= 0 || n > 32)
-            throw std::runtime_error("the prompt must have 1 to 32 tokens");
-        tokens.resize(n);
-        std::printf("prompt \"%s\": %d tokens\n", prompt.c_str(), n);
+        std::vector<llama_token> in = ref.prompt;
+        std::printf("prompt \"%s\": %d tokens\n", prompt.c_str(), int(in.size()));
 
         bool same_tokens = true, one_split = true;
-        std::vector<llama_token> in_cpu = tokens, in_tensix = tokens;
+        std::string text_cpu, text_tensix;
         for (int step = 0; step <= n_tokens; ++step)
         {
-            double t_cpu = 0, t_tensix = 0;
-            auto const l_cpu = decode(cpu, in_cpu, &t_cpu);
+            auto const& [t_cpu, l_cpu] = ref.steps[step];
+            double t_tensix = 0;
             splits = {};
-            auto const l_tensix = decode(tensix, in_tensix, &t_tensix);
+            auto const l_tensix = decode(tensix, in, &t_tensix);
             split_counter const step_splits = splits;
             auto const top_cpu = top(l_cpu, 5);
             auto const top_tensix = top(l_tensix, 5);
+            std::string const piece_cpu = piece(tensix.model, top_cpu[0]);
+            std::string const piece_tensix = piece(tensix.model, top_tensix[0]);
             int overlap = 0;
             for (int t : top_tensix)
                 overlap += std::count(top_cpu.begin(), top_cpu.end(), t) != 0;
-            std::printf("\n== %s: %.1f s on the Tensix backend, %.2f s on the CPU\n",
-                step == 0 ? "prompt" : ("token " + std::to_string(step)).c_str(), t_tensix, t_cpu);
+            std::printf("\n== %s: %.3f s on the Tensix backend, %.3f s on %s\n",
+                step == 0 ? "prompt" : ("token " + std::to_string(step)).c_str(), t_tensix, t_cpu, cpu);
             std::printf("logits vs the CPU's: %s; top token %d \"%s\" (CPU: %d \"%s\"), top-5 overlap %d of 5\n",
-                str(error_of(l_tensix, l_cpu)).c_str(), top_tensix[0], piece(tensix.model, top_tensix[0]).c_str(),
-                top_cpu[0], piece(cpu.model, top_cpu[0]).c_str(), overlap);
+                str(error_of(l_tensix, l_cpu)).c_str(), top_tensix[0], piece_tensix.c_str(), top_cpu[0],
+                piece_cpu.c_str(), overlap);
             std::printf("splits of the step on the Tensix side: %d (%s)\n", step_splits.splits,
                 step_splits.backends.c_str());
             same_tokens = same_tokens && top_tensix[0] == top_cpu[0];
@@ -880,28 +1052,60 @@ namespace {
                 std::printf("a decoding step must be one split on the Tensix backend: FAIL\n");
                 one_split = false;
             }
-            in_cpu = {top_cpu[0]};
-            in_tensix = {top_tensix[0]};
-            cpu.tokens.push_back(top_cpu[0]);
-            tensix.tokens.push_back(top_tensix[0]);
+            in = {top_tensix[0]};
+            text_cpu += piece_cpu;
+            text_tensix += piece_tensix;
         }
-        std::string text_cpu, text_tensix;
-        for (auto t : cpu.tokens)
-            text_cpu += piece(cpu.model, t);
-        for (auto t : tensix.tokens)
-            text_tensix += piece(tensix.model, t);
         std::printf("\nCPU:    %s%s\nTensix: %s%s\n", prompt.c_str(), text_cpu.c_str(), prompt.c_str(),
             text_tensix.c_str());
-        llama_backend_free();
         return same_tokens && one_split;
+    }
+
+    // written: only write the CPU's results there. given: take them from there
+    bool test_model(std::string const& file, std::string const& prompt, int n_tokens, int layers_on_device,
+        std::string const& written, std::string const& given)
+    {
+        setenv("GGML_SCHED_DEBUG", "1", 1);
+        setenv("LLAMA_GRAPH_REUSE_DISABLE", "1", 1);
+        llama_log_set(count_splits, nullptr);
+        // first, a mistake in the file's name shows before anything is set up
+        reference ref;
+        if (!given.empty())
+            ref = read_reference(given);
+        llama_backend_init();
+        bool ok = true;
+        if (!written.empty())
+        {
+            // before the CPU's part, which takes long
+            std::ofstream out(written, std::ios::binary | std::ios::trunc);
+            if (!out)
+                throw std::runtime_error("can't write " + written);
+            write_reference(make_reference(file, prompt, n_tokens), out, written);
+            std::printf("wrote the CPU's results for the prompt and %d tokens to %s\n", n_tokens, written.c_str());
+        }
+        else if (!given.empty())
+        {
+            check_reference(ref, file, prompt, n_tokens);
+            ok = compare_model(ref, file, prompt, n_tokens, layers_on_device, "the CPU that made the reference");
+        }
+        else
+        {
+            ok = compare_model(
+                make_reference(file, prompt, n_tokens), file, prompt, n_tokens, layers_on_device, "the CPU");
+        }
+        llama_backend_free();
+        return ok;
     }
 }    // namespace
 
 int main(int argc, char** argv)
 {
-    std::string gguf, model, layer, prompt = "The capital of France is";
+    std::string gguf, model, layer, written, given, prompt = "The capital of France is";
     std::vector<int> layers = {0, 35}, rows = {32, 7, 1}, lengths = {1, 33, 50, 300};
     int tokens = 1, layers_on_device = -1;    // all
+    // an option without a value or an unknown one is an error: without its
+    // --reference the test would load the whole model on the CPU
+    bool usage = argc % 2 == 0;
     for (int i = 1; i + 1 < argc; i += 2)
     {
         std::string const a = argv[i], v = argv[i + 1];
@@ -923,20 +1127,29 @@ int main(int argc, char** argv)
             prompt = v;
         else if (a == "--layers-on-device")
             layers_on_device = std::stoi(v);
+        else if (a == "--write-reference")
+            written = v;
+        else if (a == "--reference")
+            given = v;
+        else
+            usage = true;
+        usage = usage || v.empty();
     }
-    if (int(!gguf.empty()) + int(!layer.empty()) + int(!model.empty()) != 1)
+    if (usage || int(!gguf.empty()) + int(!layer.empty()) + int(!model.empty()) != 1 || tokens < 0 ||
+        (model.empty() && !(written.empty() && given.empty())) || (!written.empty() && !given.empty()))
     {
         std::fprintf(stderr,
             "usage: test-tensix-replay --gguf FILE [--layers 0,35] [--rows 32,7,1]\n"
             "       test-tensix-replay --layer FILE [--layers 0,35] [--lengths 1,33,50,300]\n"
-            "       test-tensix-replay --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]\n");
+            "       test-tensix-replay --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]\n"
+            "                          [--write-reference FILE | --reference FILE]\n");
         return 2;
     }
     try
     {
         bool const ok = !gguf.empty() ? test_products(gguf, layers, rows) :
             !layer.empty()            ? test_layer(layer, layers, lengths) :
-                                        test_model(model, prompt, tokens, layers_on_device);
+                                        test_model(model, prompt, tokens, layers_on_device, written, given);
         std::printf("\nVERDICT %s\n", ok ? "passed" : "FAILED");
         return ok ? 0 : 1;
     }
