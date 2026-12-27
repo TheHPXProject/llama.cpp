@@ -20,6 +20,11 @@
 //   pages      a tile is one page of an interleaved DRAM buffer: page i lies
 //              in bank i % banks at the buffer's address + (i / banks) *
 //              page size.
+//   KV cache   the layout sdpa_decode reads (step 10d of the study): a
+//              [1, kv heads, capacity, head size] tensor of bfloat16 tiles,
+//              head after head, each head's rows (the cache's cells) as tile
+//              rows. llama.cpp's [kv heads * head size, cells] tensor maps
+//              onto it value by value (cache_index()).
 //
 // The conversion to bfloat8_b is tt-llama.cpp's (ggml/src/ggml-metalium/
 // policy-storage.hpp, ggml_metalium_block_float_code() and its neighbours,
@@ -167,6 +172,22 @@ namespace ggml_tensix::layout {
             for (std::size_t c = 0; c != cols; ++c)
                 out[c / tile * tile_values + index_in_tile(r, c % tile)] = to_bf16(in[r * cols + c]);
         }
+    }
+
+    // Where value (row, col) of a matrix of bfloat16 tiles `cols` wide is, in
+    // values from the first tile
+    inline constexpr std::size_t tiled_index(std::size_t row, std::size_t col, std::size_t cols) noexcept
+    {
+        return (row / tile * (cols / tile) + col / tile) * tile_values + index_in_tile(row % tile, col % tile);
+    }
+
+    // Where value (h * head_size + d, cell) of llama.cpp's KV cache tensor is
+    // in the cache's tiles: head h's matrix of `capacity` rows, row `cell`,
+    // column d
+    inline constexpr std::size_t cache_index(std::size_t h, std::size_t d, std::size_t cell, std::size_t capacity,
+        std::size_t head_size) noexcept
+    {
+        return h * capacity * head_size + tiled_index(cell, d, head_size);
     }
 
     // And back: the first `rows` rows of a row of bfloat16 tiles as floats

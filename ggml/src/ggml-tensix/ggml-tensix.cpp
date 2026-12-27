@@ -217,20 +217,45 @@ namespace {
 
         // Start every operation of the split, then wait once: on the card,
         // all of them go into the command queue and run while this waits.
-        for (int i = 0; i != graph->n_nodes; ++i)
-        {
-            ggml_tensor* const node = graph->nodes[i];
-            if (is_view(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)
-                continue;
-            if (!engine->supports(node))
+        // The engine may take several nodes as one operation.
+        // A failure still waits for what was queued, which also drops what
+        // the engine remembers of the split (positions, the mask).
+        auto const failed = [&] {
+            try
             {
-                GGML_LOG_ERROR("ggml-tensix: got %s, which it doesn't support\n",
-                    ggml_op_desc(node));
-                return GGML_STATUS_FAILED;
+                engine->finish();
             }
-            engine->start(node);
+            catch (std::exception const& e)
+            {
+                GGML_LOG_ERROR("ggml-tensix: %s\n", e.what());
+            }
+            return GGML_STATUS_FAILED;
+        };
+        try
+        {
+            for (int i = 0; i < graph->n_nodes;)
+            {
+                ggml_tensor* const node = graph->nodes[i];
+                if (is_view(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)
+                {
+                    ++i;
+                    continue;
+                }
+                if (!engine->supports(node))
+                {
+                    GGML_LOG_ERROR("ggml-tensix: got %s, which it doesn't support\n",
+                        ggml_op_desc(node));
+                    return failed();
+                }
+                i += engine->start(graph, i);
+            }
+            engine->finish();
         }
-        engine->finish();
+        catch (std::exception const& e)
+        {
+            GGML_LOG_ERROR("ggml-tensix: %s\n", e.what());
+            return failed();
+        }
         return GGML_STATUS_SUCCESS;
     }
 

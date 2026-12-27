@@ -22,6 +22,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-impl.h"    // ggml_cgraph
 
 #include <cstddef>
 #include <cstdint>
@@ -103,6 +104,16 @@ namespace ggml_tensix {
         virtual bool supports(ggml_tensor const* node) const = 0;
         virtual void start(ggml_tensor const* node) = 0;
         virtual void finish() = 0;
+
+        // Starts graph->nodes[i] and returns how many nodes from i on that
+        // took: more than one when the engine runs several as one operation
+        // (the replay engine: RMS_NORM and the MUL by its weight). By default
+        // the node alone.
+        virtual int start(ggml_cgraph const* graph, int i)
+        {
+            start(graph->nodes[i]);
+            return 1;
+        }
     };
 
     // The engine named by the environment variable GGML_TENSIX_ENGINE

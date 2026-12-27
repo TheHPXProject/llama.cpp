@@ -58,6 +58,8 @@ namespace ggml_tensix {
         class emulated_engine final : public engine
         {
         public:
+            using engine::start;
+
             emulated_engine()
               : cpu_(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr))
             {

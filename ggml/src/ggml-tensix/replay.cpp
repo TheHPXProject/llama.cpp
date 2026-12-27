@@ -4,9 +4,11 @@
 
 // The replay engine of the Tensix backend (GGML_TENSIX_ENGINE=replay): the
 // card's DRAM is the backend's memory, and the operations it takes are
-// replayed from command lists that tt-metal recorded on a host (step 12b.1 of
-// the study: MUL_MAT for the matrix products of a Qwen3-4B layer, from the
-// recordings of step 10a).
+// replayed from command lists that tt-metal recorded on a host. Step 12b.1 of
+// the study brought the matrix products (the recordings of step 10a), step
+// 12b.2 every other operation of a Qwen3 decoding layer (10c's norms, rope,
+// SwiGLU, add and KV write, 10d's decode attention), so that a decoding step
+// is one split on the backend.
 //
 // What it needs, from the environment:
 //   GGML_TENSIX_BUNDLE        the bundle of recordings (bundle.hpp)
@@ -20,39 +22,75 @@
 // The engine lays out all of its memory that way, over the banks' range the
 // bundle names (the range tt-metal's allocator would use, below the trace
 // region with the recordings' command buffers, and less the recordings'
-// binaries at the top of that range), and gives ggml a
-// linear view of it: device address v, as ggml sees it, is the byte
-// (v - first_address) of one interleaved buffer that spans the whole range,
-// with pages of the DRAM alignment (64 B). Bank address = start of the range
-// + (v - first_address) / banks. Tensors start at multiples of banks x 64 B
-// (alignment()), so a tensor at v is also an interleaved buffer of its own at
-// bank address (v - first_address) / banks, with any page size: that is the
-// address its recording is patched with. Each tensor's extent in ggml's view
-// is at least banks x its pages per bank (alloc_size()), so no tensor's pages
-// reach into the next.
+// binaries at the top of that range), and gives ggml a linear view of it:
+// device address v, as ggml sees it, is the byte (v - first_address) of one
+// interleaved buffer that spans the whole range, with pages of the DRAM
+// alignment (64 B). Bank address = start of the range + (v - first_address) /
+// banks. Tensors start at multiples of banks x 64 B (alignment()), so a
+// tensor at v is also an interleaved buffer of its own at bank address
+// (v - first_address) / banks, with any page size: that is the address its
+// recording is patched with. Each tensor's extent in ggml's view is at least
+// banks x its pages per bank (alloc_size()), so no tensor's pages reach into
+// the next.
 //
-// The layouts (decision 1 of the plan; layout.hpp):
-//   weights      the 2-D weights of the recorded shapes, in buffers other
-//                than ggml-alloc's for computed tensors: bfloat8_b tiles of the K x N
-//                matrix (TT-NN's in1: ggml's src0 transposed), converted
-//                from F32, F16, BF16 or Q8_0 when they are set
-//   activations  2-D F32 tensors of up to 32 rows whose rows are whole tiles,
-//                in buffers not marked as weights: one row of bfloat16 tiles, the rows
-//                beyond ne[1] zero (padded to 32, as recorded)
-//   raw          everything else: ggml's bytes as they are (norm weights,
-//                which the CPU reads back for the operations it runs)
-// A tensor's layout follows from itself (type, shape, its buffer's usage),
-// not from what was written there before, so the memory ggml's allocator
-// reuses for other tensors needs no bookkeeping. A view reads and writes
-// through the tensor it views (view_src), converting all of it; recordings
-// only take tensors that are their own root or a view of all of one with the
-// same shape.
+// The layouts (decision 1 of the plan; layout.hpp), decided from the tensor
+// itself (type, shape, its buffer's usage), not from what was written there
+// before, so that the memory ggml's allocator reuses needs no bookkeeping:
+//   weights      the 2-D weights of the recorded product shapes, in buffers
+//                other than ggml-alloc's for computed tensors: bfloat8_b
+//                tiles of the K x N matrix (TT-NN's in1: ggml's src0
+//                transposed), converted from F32, F16, BF16 or Q8_0
+//   activations  F32 tensors of up to 32 tokens, one row of bfloat16 tiles,
+//                a token per row, the rows beyond the last token zero. A
+//                token's values are a row: ne[0] values of a 2-D tensor
+//                [width, tokens], or all heads of a tensor per head
+//                [head size, heads, tokens] (ne[0] is the head size, so
+//                [128, 32, 1] is one token of 32 heads, not 32 rows: q after
+//                its product and reshape). So the reshapes of a layer, q/k/v
+//                into heads and the attention's output back, are views of
+//                the same tiles. A norm's weight vector is a one-token
+//                activation: the layout the norm recordings read it in.
+//   KV cache     F16 tensors [kv heads * head size, cells] (llama.cpp's K
+//                and V of a layer, cells up to the recorded capacity), in
+//                buffers neither of weights nor of computed tensors: the
+//                tiles sdpa_decode reads, [1, kv heads, capacity, head size]
+//                in bfloat16, written by the KV-write recording (SET_ROWS)
+//   raw          everything else: ggml's bytes as they are (positions, the
+//                mask, the KV indices: read on the host by the engine)
+// A view reads and writes through the tensor it views (view_src), converting
+// all of it. A recording takes a view where it starts at a page of bank 0 of
+// its root: a view of all of an activation or cache, or of whole columns of
+// an activation whose first tile is a multiple of the bank count (a head of
+// q, for example).
 //
-// The operations: start() patches the recording's three tensor addresses
-// where they changed, and queues the replay; finish() queues a marker and
-// waits for it (one wait per split). The patches go through the command
-// queue, in order with the replays, so the same recording serves k and v,
-// gate and up, and all layers within one split.
+// The operations, each one or more replays (start()), patched where their
+// tensors' addresses or runtime parameters changed:
+//   MUL_MAT          a product of the recorded shapes, up to 32 rows
+//   RMS_NORM + MUL   one replay of the norm with its weight fused; the two
+//                    nodes of ggml's graph are taken together (start(graph)).
+//                    A norm or a MUL whose partner the scheduler put
+//                    elsewhere runs on the host
+//   ROPE             NEOX rope, every row at its own position: the cos and
+//                    sin of each row's position are data the engine writes
+//                    when the positions change (once per step). In place
+//                    (ggml-alloc's choice) through a scratch buffer and a copy
+//   ADD, GLU         the residual adds and SwiGLU (silu(gate) * up)
+//   GET_ROWS         of one row with one index (the last layer's output row
+//                    when decoding): a copy
+//   SET_ROWS         K or V rows into the cache: a replay per row, the row
+//                    and the cell in runtime parameters; other forms (more
+//                    than 32 rows, an input in another layout) run on the
+//                    host, since the cache can only be written here
+//   FLASH_ATTN_EXT   decode attention of one token over the cache: q
+//                    transposed to heads as rows, sdpa_decode up to the
+//                    position in a cur_pos tensor (data written once per
+//                    step, the last cell the mask shows), and the output
+//                    transposed back to the token's row
+// The patches go through the command queue, in order with the replays, so the
+// same recording serves k and v, gate and up, and all layers within one
+// split; finish() queues a marker and waits for it: once per split, and once
+// more where a step's positions change (rope's rows and cur_pos are data the
+// queued replays may still read, written directly).
 
 #include "bundle.hpp"
 #include "chip.hpp"
@@ -62,12 +100,15 @@
 #include "command_list.hpp"    // tt_metal_replay
 
 #include "ggml-backend-impl.h"
+#include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml.h"
 
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -77,6 +118,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace ggml_tensix {
@@ -91,13 +133,15 @@ namespace ggml_tensix {
             return v != nullptr ? v : "";
         }
 
-        // A recording, loaded for the device, and the addresses it was last
-        // patched to (none before the first patch, so the first replay patches)
+        // A recording, loaded for the device, and the tensor addresses and
+        // runtime values it was last patched to (none before the first patch,
+        // so the first replay patches all)
         struct loaded_recording
         {
             bundle::recording const* recording;
             replay::CommandList list;
             std::map<std::string, std::uint32_t> patched;
+            std::map<std::string, std::uint32_t> patched_runtime;
         };
 
         enum class kind
@@ -105,11 +149,22 @@ namespace ggml_tensix {
             raw,
             weights,
             activations,
+            cache,
         };
+
+        // An activation's tokens (rows of tiles) and values per token
+        struct rows_and_columns
+        {
+            std::size_t rows = 0, cols = 0;
+        };
+
+        constexpr std::size_t max_rows = layout::tile;
 
         class replay_engine final : public engine
         {
         public:
+            using engine::start;
+
             replay_engine()
             {
                 load_bundle();
@@ -151,18 +206,34 @@ namespace ggml_tensix {
                         replay::CommandList({reinterpret_cast<std::byte const*>(r.image.data()),
                                                 r.image.size()},
                             device_),
-                        {}});
+                        {}, {}});
                     l.list.write_to_device(chip_->memory());
+                    // the geometry of the layer the recordings were made for
+                    if (r.op == "RMS_NORM" && r.shape.size() == 4 && r.shape[1] > 1)
+                        head_size_ = r.shape[3];
+                    if (r.op == "SET_ROWS" && r.shape.size() == 4)
+                    {
+                        kv_heads_ = r.shape[1];
+                        capacity_ = r.shape[2];
+                        head_size_ = r.shape[3];
+                    }
                 }
                 cq_.emplace(chip_->memory(), handover.cq, handover.cq_state);
 
                 total_ = range_.size_per_bank / page_ * page_ * banks_;
                 free_.emplace(first_address, total_);
+                allocate_own_buffers();
                 GGML_LOG_INFO("ggml-tensix: replay engine, %zu recordings (%s), %zu DRAM banks, "
                               "%.1f GiB for tensors at 0x%llx a bank, the command queue at 0x%x\n",
                     recordings_.size(), bundle_.description.c_str(), banks_,
                     double(total_) / double(1ull << 30),
                     static_cast<unsigned long long>(range_.address), handover.cq.dram_base);
+            }
+
+            ~replay_engine() override
+            {
+                if (cpu_ != nullptr)
+                    ggml_backend_free(cpu_);
             }
 
             char const* name() const noexcept override
@@ -255,33 +326,38 @@ namespace ggml_tensix {
                     write(to + done, bytes.data(), std::min(chunk, size - done));
             }
 
+            // A part of a tensor in a layout of its own is read, changed and
+            // written whole: only weights are always set whole (llama.cpp
+            // sets them once); activations and caches are small enough, or
+            // changed so rarely (the host's KV writes), that it doesn't matter
             void write_tensor(ggml_tensor const* t, void const* from, std::size_t offset,
                 std::size_t size) override
             {
                 ggml_tensor const* const root = root_of(t);
                 std::size_t const at = offset_in_root(t) + offset;
-                switch (layout_of(root))
+                kind const k = layout_of(root);
+                if (k == kind::raw)
                 {
-                case kind::raw:
                     write(address_of(t->data) + offset, from, size);
                     return;
-                case kind::weights:
-                    // the conversion needs all of it; llama.cpp sets weights whole
-                    if (at != 0 || size != ggml_nbytes(root))
+                }
+                bool const whole = at == 0 && size == ggml_nbytes(root);
+                if (k == kind::weights)
+                {
+                    if (!whole)
                         throw std::runtime_error(std::string("ggml-tensix: a part of weight ") +
                             root->name + " was set; weights are converted whole");
                     write_weights(root, from);
                     return;
-                case kind::activations:
-                {
-                    std::vector<float> values(ggml_nelements(root));
-                    if (at != 0 || size != ggml_nbytes(root))
-                        read_activations(root, values.data());    // the rest stays
-                    std::memcpy(reinterpret_cast<std::uint8_t*>(values.data()) + at, from, size);
-                    write_activations(root, values.data());
-                    return;
                 }
-                }
+                std::vector<std::uint8_t> bytes(ggml_nbytes(root));
+                if (!whole)
+                    read_converted(root, k, bytes.data());    // the rest stays
+                std::memcpy(bytes.data() + at, from, size);
+                if (k == kind::activations)
+                    write_activations(root, reinterpret_cast<float const*>(bytes.data()));
+                else
+                    write_cache(root, reinterpret_cast<ggml_fp16_t const*>(bytes.data()));
             }
 
             void read_tensor(ggml_tensor const* t, void* to, std::size_t offset,
@@ -289,106 +365,127 @@ namespace ggml_tensix {
             {
                 ggml_tensor const* const root = root_of(t);
                 std::size_t const at = offset_in_root(t) + offset;
-                std::vector<std::uint8_t> bytes;
-                switch (layout_of(root))
+                kind const k = layout_of(root);
+                if (k == kind::raw)
                 {
-                case kind::raw:
                     read(to, address_of(t->data) + offset, size);
                     return;
-                case kind::weights:
-                    // only when the CPU runs a product with these weights
-                    // (more than 32 rows): the device's values, in ggml's type
-                    bytes = read_weights(root);
-                    break;
-                case kind::activations:
-                    bytes.resize(ggml_nbytes(root));
-                    read_activations(root, reinterpret_cast<float*>(bytes.data()));
-                    break;
                 }
+                std::vector<std::uint8_t> bytes(ggml_nbytes(root));
+                read_converted(root, k, bytes.data());
                 std::memcpy(to, bytes.data() + at, size);
             }
 
             std::size_t alloc_size(ggml_tensor const* t) const override
             {
-                // the buffer's usage isn't known yet: room for either layout
+                // the buffer's usage isn't known yet: room for every layout
+                // the shape may have
                 std::size_t size = ggml_nbytes(t);
                 if (is_weight_shape(t))
                     size = std::max(size, extent(tiles_of(t), layout::bfp8_tile_bytes));
-                if (is_activation_shape(t))
-                    size = std::max(size, extent(std::size_t(t->ne[0]) / layout::tile,
-                                              layout::bf16_tile_bytes));
+                if (auto const a = geometry(t))
+                    size = std::max(size, extent(a->cols / layout::tile, layout::bf16_tile_bytes));
+                if (is_cache_shape(t))
+                    size = std::max(size, extent(cache_tiles(), layout::bf16_tile_bytes));
                 return round_up(size, alignment());
             }
 
-            // MUL_MAT with the weights of a recorded shape and up to the
-            // recorded number of rows. The views come from the backend
-            // (ggml-tensix.cpp), everything else runs on the CPU.
+            // The operations of a Qwen3 decoding layer in the recorded
+            // shapes; everything else runs on the CPU. The views come from the
+            // backend (ggml-tensix.cpp).
             bool supports(ggml_tensor const* node) const override
             {
-                if (node->op != GGML_OP_MUL_MAT || node->src[2] != nullptr ||
-                    node->src[3] != nullptr)
-                    return false;
-                ggml_tensor const* const a = node->src[0];
-                ggml_tensor const* const b = node->src[1];
-                loaded_recording const* const r = recording_for(a);
-                if (r == nullptr || !is_weight_shape(a))
-                    return false;
-                ggml_tensor const* const root = root_of(a);
-                if (root->buffer == nullptr || ggml_backend_buffer_get_size(root->buffer) == 0)
+                switch (node->op)
                 {
-                    // llama.cpp asking where to put its weights: a weight
-                    // in no buffer or in an empty one, with a product of 512
-                    // rows (llama-model-loader.cpp, weight_buft_supported()).
-                    // Yes: products of up to 32 rows will run here, the
-                    // others on the CPU.
-                    return b->type == GGML_TYPE_F32 && b->ne[0] == a->ne[0] &&
-                        node->type == GGML_TYPE_F32;
-                }
-                // a product with a computed tensor isn't in bfloat8_b
-                if (layout_of(root) != kind::weights)
+                case GGML_OP_MUL_MAT:
+                    return supports_product(node);
+                case GGML_OP_RMS_NORM:
+                    return norm_recording(node->src[0], op_float(node, 0)) != nullptr &&
+                        address_for(node->src[0], kind::activations).has_value();
+                case GGML_OP_MUL:
+                    return supports_norm_weight(node);
+                case GGML_OP_ROPE:
+                    return supports_rope(node);
+                case GGML_OP_ADD:
+                    return elementwise_recording("ADD", node) != nullptr;
+                case GGML_OP_GLU:
+                    return ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
+                        ggml_get_op_params_i32(node, 1) == 0 && elementwise_recording("GLU", node) != nullptr;
+                case GGML_OP_GET_ROWS:
+                    return supports_copy_row(node);
+                case GGML_OP_SET_ROWS:
+                    // always: the cache it writes is the engine's (recorded
+                    // where it can be, on the host otherwise). src[0] is the
+                    // rows, src[1] the indices, src[2] the destination
+                    // (ggml_set_rows())
+                    return node->src[0]->type == GGML_TYPE_F32 &&
+                        (node->src[1]->type == GGML_TYPE_I64 || node->src[1]->type == GGML_TYPE_I32) &&
+                        (node->type == GGML_TYPE_F16 || node->type == GGML_TYPE_F32 ||
+                            node->type == GGML_TYPE_BF16);
+                case GGML_OP_FLASH_ATTN_EXT:
+                    return supports_attention(node);
+                default:
                     return false;
-                return is_activation_shape(b) && b->ne[0] == a->ne[0] &&
-                    b->ne[1] <= std::int64_t(r->recording->m) && node->type == GGML_TYPE_F32;
+                }
+            }
+
+            // RMS_NORM and the MUL by its weight are one replay
+            int start(ggml_cgraph const* graph, int i) override
+            {
+                ggml_tensor const* const node = graph->nodes[i];
+                if (node->op != GGML_OP_RMS_NORM)
+                {
+                    start(node);
+                    return 1;
+                }
+                ggml_tensor const* const mul = i + 1 < graph->n_nodes ? graph->nodes[i + 1] : nullptr;
+                if (mul == nullptr || !ggml_can_fuse(graph, i, {GGML_OP_RMS_NORM, GGML_OP_MUL}) ||
+                    mul->src[0] != node || !supports_norm_weight(mul))
+                {
+                    // the norm is recorded with its weight only; a norm
+                    // whose MUL the scheduler put elsewhere (a split's
+                    // border, the weight on the CPU) runs on the host
+                    run_on_host(node);
+                    return 1;
+                }
+                run_norm(node, mul);
+                return 2;
             }
 
             void start(ggml_tensor const* node) override
             {
-                ggml_tensor const* const a = node->src[0];
-                ggml_tensor const* const b = node->src[1];
-                loaded_recording& r = *const_cast<loaded_recording*>(recording_for(a));
-                expect(a, kind::weights);
-                expect(b, kind::activations);
-                expect(node, kind::activations);
-
-                // patch what changed: the parameter's recorded words with
-                // the tensor's bank address in front
-                std::uint32_t const addresses[] = {
-                    bank_address(b), bank_address(a), bank_address(node)};
-                char const* const names[] = {"input", "weights", "output"};
-                replay::ArgPatch patch;
-                for (int i = 0; i != 3; ++i)
+                switch (node->op)
                 {
-                    auto const p = r.patched.find(names[i]);
-                    if (p != r.patched.end() && p->second == addresses[i])
-                        continue;
-                    std::vector<std::uint32_t> words = parameter(r, names[i]).words;
-                    words.front() = addresses[i];
-                    patch.tensor_args.emplace(names[i], std::move(words));
-                    r.patched[names[i]] = addresses[i];
+                case GGML_OP_MUL_MAT:
+                    return run_product(node);
+                case GGML_OP_ROPE:
+                    return run_rope(node);
+                case GGML_OP_MUL:
+                    // a norm's MUL without its norm (that one ran elsewhere)
+                    return run_on_host(node);
+                case GGML_OP_ADD:
+                    return run_elementwise("ADD", node, {"in0", "in1", "out"});
+                case GGML_OP_GLU:
+                    return run_elementwise("GLU", node, {"in0", "in1", "out"});
+                case GGML_OP_GET_ROWS:
+                    return run_copy_row(node);
+                case GGML_OP_SET_ROWS:
+                    if (kv_write_recorded(node))
+                        return run_kv_write(node);
+                    return run_on_host(node);
+                case GGML_OP_FLASH_ATTN_EXT:
+                    return run_attention(node);
+                default:
+                    throw std::runtime_error(std::string("ggml-tensix: ") + node->name + " (" +
+                        ggml_op_desc(node) + ") can't run on its own here");
                 }
-                if (written_)
-                {    // what was written directly arrives before the commands
-                    chip_->memory().fence();
-                    written_ = false;
-                }
-                if (!patch.tensor_args.empty())
-                    r.list.update_args(*cq_, patch);
-                r.list.replay(*cq_, workers_);
-                pending_ = true;
             }
 
             void finish() override
             {
+                // the per-step data is checked again in the next split
+                positions_checked_ = nullptr;
+                mask_checked_ = nullptr;
                 if (!pending_)
                     return;
                 cq_->wait_for_marker(cq_->record_marker(device_, workers_));
@@ -400,6 +497,11 @@ namespace ggml_tensix {
             static std::size_t round_up(std::size_t n, std::size_t to) noexcept
             {
                 return (n + to - 1) / to * to;
+            }
+
+            static float op_float(ggml_tensor const* t, int i) noexcept
+            {
+                return ggml_get_op_params_f32(t, i);
             }
 
             void load_bundle()
@@ -433,6 +535,30 @@ namespace ggml_tensix {
                 chip_ = open(env("GGML_TENSIX_CHIP_OPTIONS").c_str(), error, sizeof(error));
                 if (chip_ == nullptr)
                     throw std::runtime_error(std::string("ggml-tensix: can't open the chip: ") + error);
+            }
+
+            // The engine's own tensors: the cos and sin rows of rope, the
+            // position attention reads, and the transposed q and output of
+            // attention (one token's heads as rows of tiles). Zero to begin
+            // with, so that the rows nothing writes stay zero.
+            void allocate_own_buffers()
+            {
+                auto own = [&](std::size_t bytes) {
+                    std::size_t const size = round_up(std::max<std::size_t>(bytes, 1), alignment());
+                    device_address const a = allocate(size);
+                    if (a == 0)
+                        throw std::runtime_error("ggml-tensix: no memory for the engine's own buffers");
+                    fill(a, 0, size);
+                    return a;
+                };
+                std::size_t const rope_tiles = head_size_ / layout::tile;    // 32 rows
+                cos_ = own(extent(rope_tiles, layout::bf16_tile_bytes));
+                sin_ = own(extent(rope_tiles, layout::bf16_tile_bytes));
+                cur_pos_ = own(page_ * banks_);
+                std::size_t const heads_tiles = layout::tile * head_size_ / layout::tile;    // [1, 32, 32, head]
+                attention_q_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
+                attention_out_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
+                rope_scratch_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
             }
 
             // The bytes [first, first + size) of an interleaved buffer whose
@@ -487,14 +613,15 @@ namespace ggml_tensix {
                 written_ = written_ || write;
             }
 
-            // Where tensor t (its root) is, as an interleaved buffer of its own
+            // Where a tensor (its root) or one of the engine's own is, as an
+            // interleaved buffer of its own
+            std::uint64_t bank_address_of(device_address a) const
+            {
+                return range_.address + (a - first_address) / banks_;
+            }
             std::uint64_t bank_address_of_root(ggml_tensor const* root) const
             {
-                return range_.address + (address_of(root->data) - first_address) / banks_;
-            }
-            std::uint32_t bank_address(ggml_tensor const* t) const
-            {
-                return static_cast<std::uint32_t>(bank_address_of_root(root_of(t)));
+                return bank_address_of(address_of(root->data));
             }
 
             static ggml_tensor const* root_of(ggml_tensor const* t) noexcept
@@ -513,7 +640,20 @@ namespace ggml_tensix {
                 return (pages + banks_ - 1) / banks_ * page_size * banks_;
             }
 
-            loaded_recording const* recording_for(ggml_tensor const* weights) const
+            ///////////////////////////////////////////////////////////////////
+            // Shapes and layouts
+
+            static bool is_2d(ggml_tensor const* t) noexcept
+            {
+                return t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
+            }
+
+            static std::size_t tiles_of(ggml_tensor const* t) noexcept
+            {
+                return std::size_t(t->ne[0]) * std::size_t(t->ne[1]) / layout::tile_values;
+            }
+
+            loaded_recording const* product_recording(ggml_tensor const* weights) const
             {
                 for (auto const& r : recordings_)
                 {
@@ -524,45 +664,58 @@ namespace ggml_tensix {
                 return nullptr;
             }
 
-            static bundle::parameter const& parameter(loaded_recording const& r, char const* name)
-            {
-                for (auto const& p : r.recording->parameters)
-                {
-                    if (p.name == name)
-                        return p;
-                }
-                throw std::runtime_error("ggml-tensix: recording " + r.recording->name +
-                    " has no parameter " + name);
-            }
-
-            static bool is_2d(ggml_tensor const* t) noexcept
-            {
-                return t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
-            }
-
             bool is_weight_shape(ggml_tensor const* t) const
             {
-                return is_2d(t) && recording_for(t) != nullptr &&
+                return is_2d(t) && product_recording(t) != nullptr &&
                     (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 ||
                         t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_Q8_0);
             }
 
-            static bool is_activation_shape(ggml_tensor const* t) noexcept
+            // An F32 tensor's tokens and values per token if it can be an
+            // activation, from its shape alone (views included): per head
+            // [head size, heads, tokens] when ne[0] is the head size, else
+            // [width, tokens]
+            std::optional<rows_and_columns> geometry(ggml_tensor const* t) const
             {
-                return is_2d(t) && t->type == GGML_TYPE_F32 && t->ne[1] <= std::int64_t(layout::tile) &&
-                    t->ne[0] % layout::tile == 0;
+                if (t->type != GGML_TYPE_F32 || t->ne[3] != 1)
+                    return std::nullopt;
+                rows_and_columns a;
+                if (head_size_ != 0 && t->ne[0] == std::int64_t(head_size_))
+                    a = {std::size_t(t->ne[2]), std::size_t(t->ne[0] * t->ne[1])};
+                else if (t->ne[2] == 1)
+                    a = {std::size_t(t->ne[1]), std::size_t(t->ne[0])};
+                else
+                    return std::nullopt;
+                if (a.rows == 0 || a.rows > max_rows || a.cols % layout::tile != 0)
+                    return std::nullopt;
+                return a;
             }
 
-            static std::size_t tiles_of(ggml_tensor const* t) noexcept
+            std::optional<rows_and_columns> activation_shape(ggml_tensor const* t) const
             {
-                return std::size_t(t->ne[0]) * std::size_t(t->ne[1]) / layout::tile_values;
+                return ggml_is_contiguous(t) ? geometry(t) : std::nullopt;
+            }
+
+            // llama.cpp's K or V of a layer, one stream, up to the recorded
+            // capacity of cells
+            bool is_cache_shape(ggml_tensor const* t) const
+            {
+                return capacity_ != 0 && t->type == GGML_TYPE_F16 && ggml_is_contiguous(t) &&
+                    t->ne[0] == std::int64_t(kv_heads_ * head_size_) && t->ne[1] % layout::tile == 0 &&
+                    t->ne[1] <= std::int64_t(capacity_) && t->ne[2] == 1 && t->ne[3] == 1;
+            }
+
+            std::size_t cache_tiles() const noexcept
+            {
+                return kv_heads_ * capacity_ / layout::tile * head_size_ / layout::tile;
             }
 
             // Weight shapes (1024 rows or more) and activation shapes (32
-            // rows at most) can't be mistaken for each other; what can is an
-            // activation of one row and a vector of weights (a norm's), so
-            // activations are only in buffers not marked as weights, and
-            // weights only in buffers not marked as computed (ggml-alloc's)
+            // rows at most) can't be mistaken for each other. An activation
+            // of one token and a vector of weights (a norm's) have the same
+            // layout, so a vector may be in a buffer of weights; activations
+            // of more tokens only in other buffers, and weights only in
+            // buffers not marked as computed (ggml-alloc's).
             kind layout_of(ggml_tensor const* root) const
             {
                 auto const usage = root->buffer != nullptr ?
@@ -570,21 +723,82 @@ namespace ggml_tensix {
                     GGML_BACKEND_BUFFER_USAGE_ANY;
                 if (usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE && is_weight_shape(root))
                     return kind::weights;
-                if (usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS && is_activation_shape(root))
+                if (usage == GGML_BACKEND_BUFFER_USAGE_ANY && is_cache_shape(root))
+                    return kind::cache;
+                if (auto const a = activation_shape(root);
+                    a && (usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || ggml_n_dims(root) == 1))
                     return kind::activations;
                 return kind::raw;
             }
 
-            // A recording's tensor must be in the layout it reads, and all of
-            // it: its own root, or a view of the whole root with its shape
-            void expect(ggml_tensor const* t, kind k) const
+            // The bank address a recording reads tensor t at, as an
+            // interleaved buffer of tiles, if t is in layout k and starts at a
+            // page of bank 0: its root's address, or for a view of whole
+            // columns of an activation (with the root's strides) the root's
+            // moved by the tiles before it
+            std::optional<std::uint32_t> address_for(ggml_tensor const* t, kind k) const
             {
                 ggml_tensor const* const root = root_of(t);
-                bool const whole = root == t ||
-                    (t->view_offs == 0 && std::equal(t->ne, t->ne + GGML_MAX_DIMS, root->ne));
-                if (!whole || layout_of(root) != k)
+                if (layout_of(root) != k)
+                    return std::nullopt;
+                std::size_t const offset = offset_in_root(t);
+                std::size_t page = 0;
+                if (offset != 0)
+                {
+                    auto const a = activation_shape(root);
+                    std::size_t const value = offset / sizeof(float);
+                    if (k != kind::activations || offset % (sizeof(float) * layout::tile) != 0 ||
+                        value >= a->cols || !std::equal(t->nb + 1, t->nb + GGML_MAX_DIMS, root->nb + 1))
+                        return std::nullopt;
+                    page = value / layout::tile;
+                    if (page % banks_ != 0)
+                        return std::nullopt;
+                }
+                std::size_t const page_size =
+                    k == kind::weights ? layout::bfp8_tile_bytes : layout::bf16_tile_bytes;
+                return static_cast<std::uint32_t>(bank_address_of_root(root) + page / banks_ * page_size);
+            }
+
+            // The same, where a recording needs it: fails loudly
+            std::uint32_t address_of_tensor(ggml_tensor const* t, kind k) const
+            {
+                auto const a = address_for(t, k);
+                if (!a)
                     throw std::runtime_error(std::string("ggml-tensix: ") + t->name +
                         " isn't in the layout its recording reads");
+                return *a;
+            }
+
+            std::uint32_t address_of_own(device_address a) const
+            {
+                return static_cast<std::uint32_t>(bank_address_of(a));
+            }
+
+            ///////////////////////////////////////////////////////////////////
+            // Conversions on the host
+
+            void read_converted(ggml_tensor const* root, kind k, std::uint8_t* bytes) const
+            {
+                switch (k)
+                {
+                case kind::weights:
+                {
+                    // only when the CPU runs a product with these weights
+                    // (more than 32 rows): the device's values, in ggml's type
+                    auto const w = read_weights(root);
+                    std::memcpy(bytes, w.data(), w.size());
+                    return;
+                }
+                case kind::activations:
+                    read_activations(root, reinterpret_cast<float*>(bytes));
+                    return;
+                case kind::cache:
+                    read_cache(root, reinterpret_cast<ggml_fp16_t*>(bytes));
+                    return;
+                case kind::raw:
+                    read(bytes, address_of(root->data), ggml_nbytes(root));
+                    return;
+                }
             }
 
             // Weights: ggml's N rows of K values, any of the types, into the
@@ -661,24 +875,616 @@ namespace ggml_tensix {
                 return bytes;
             }
 
-            // Activations: ne[1] rows of ne[0] floats as one row of bfloat16
-            // tiles
+            // Activations: a token per row of one row of bfloat16 tiles
             void write_activations(ggml_tensor const* t, float const* values)
             {
-                std::size_t const cols = t->ne[0];
-                std::vector<std::uint16_t> tiles(layout::tile * cols);
-                layout::tilize_bf16(t->ne[1], cols, values, tiles.data());
+                auto const a = *activation_shape(t);
+                std::vector<std::uint16_t> tiles(layout::tile * a.cols);
+                layout::tilize_bf16(a.rows, a.cols, values, tiles.data());
                 transfer(bank_address_of_root(t), layout::bf16_tile_bytes, 0, tiles.size() * 2,
                     reinterpret_cast<std::uint8_t*>(tiles.data()), true);
             }
             void read_activations(ggml_tensor const* t, float* values) const
             {
-                std::size_t const cols = t->ne[0];
-                std::vector<std::uint16_t> tiles(layout::tile * cols);
+                auto const a = *activation_shape(t);
+                std::vector<std::uint16_t> tiles(layout::tile * a.cols);
                 const_cast<replay_engine*>(this)->transfer(bank_address_of_root(t),
                     layout::bf16_tile_bytes, 0, tiles.size() * 2,
                     reinterpret_cast<std::uint8_t*>(tiles.data()), false);
-                layout::untilize_bf16(t->ne[1], cols, tiles.data(), values);
+                layout::untilize_bf16(a.rows, a.cols, tiles.data(), values);
+            }
+
+            // The KV cache: llama.cpp's [heads * head size, cells] in F16 and
+            // the device's tiles of each head; only the tile rows of the cells
+            // the tensor has, a head at a time
+            void transfer_cache(ggml_tensor const* t, std::vector<std::uint16_t>& tiles, bool write)
+            {
+                std::size_t const head_tiles = capacity_ / layout::tile * head_size_ / layout::tile;
+                std::size_t const used_tiles = std::size_t(t->ne[1]) / layout::tile * head_size_ / layout::tile;
+                std::size_t const used_values = used_tiles * layout::tile_values;
+                for (std::size_t h = 0; h != kv_heads_; ++h)
+                {
+                    transfer(bank_address_of_root(t), layout::bf16_tile_bytes,
+                        h * head_tiles * layout::bf16_tile_bytes, used_values * 2,
+                        reinterpret_cast<std::uint8_t*>(tiles.data() + h * used_values), write);
+                }
+            }
+            void write_cache(ggml_tensor const* t, ggml_fp16_t const* values)
+            {
+                std::size_t const cells = t->ne[1], per_head = cells * head_size_;
+                std::vector<std::uint16_t> tiles(kv_heads_ * per_head);
+                for (std::size_t cell = 0; cell != cells; ++cell)
+                {
+                    for (std::size_t c = 0; c != kv_heads_ * head_size_; ++c)
+                    {
+                        std::size_t const h = c / head_size_, d = c % head_size_;
+                        tiles[h * per_head + layout::tiled_index(cell, d, head_size_)] =
+                            layout::to_bf16(ggml_fp16_to_fp32(values[cell * kv_heads_ * head_size_ + c]));
+                    }
+                }
+                transfer_cache(t, tiles, true);
+            }
+            void read_cache(ggml_tensor const* t, ggml_fp16_t* values) const
+            {
+                std::size_t const cells = t->ne[1], per_head = cells * head_size_;
+                std::vector<std::uint16_t> tiles(kv_heads_ * per_head);
+                const_cast<replay_engine*>(this)->transfer_cache(t, tiles, false);
+                for (std::size_t cell = 0; cell != cells; ++cell)
+                {
+                    for (std::size_t c = 0; c != kv_heads_ * head_size_; ++c)
+                    {
+                        std::size_t const h = c / head_size_, d = c % head_size_;
+                        values[cell * kv_heads_ * head_size_ + c] = ggml_fp32_to_fp16(
+                            layout::from_bf16(tiles[h * per_head + layout::tiled_index(cell, d, head_size_)]));
+                    }
+                }
+            }
+
+            // A small raw tensor's values on the host (positions, indices,
+            // the mask): read from the card, where the host wrote them before
+            // the split, so no replay of this split has touched them
+            template <typename T>
+            std::vector<T> read_values(ggml_tensor const* t, std::size_t n) const
+            {
+                std::vector<T> v(n);
+                read(v.data(), address_of(t->data), n * sizeof(T));
+                return v;
+            }
+
+            ///////////////////////////////////////////////////////////////////
+            // Recordings and replays
+
+            loaded_recording* find_recording(char const* op, std::vector<std::uint32_t> const& shape) const
+            {
+                for (auto const& r : recordings_)
+                {
+                    if (r.recording->op == op && r.recording->shape == shape)
+                        return const_cast<loaded_recording*>(&r);
+                }
+                return nullptr;
+            }
+
+            static bundle::parameter const& parameter(loaded_recording const& r, char const* name)
+            {
+                for (auto const& p : r.recording->parameters)
+                {
+                    if (p.name == name)
+                        return p;
+                }
+                throw std::runtime_error("ggml-tensix: recording " + r.recording->name +
+                    " has no parameter " + name);
+            }
+
+            // Replays r with its tensor parameters at the given bank addresses
+            // and its runtime parameters at the given values, patching what
+            // changed since its last replay: a parameter's recorded words with
+            // the tensor's bank address in front
+            void replay_with(loaded_recording& r,
+                std::initializer_list<std::pair<char const*, std::uint32_t>> tensors,
+                std::vector<std::pair<std::string, std::uint32_t>> const& runtime = {})
+            {
+                replay::ArgPatch patch;
+                std::vector<std::pair<char const*, std::uint32_t>> changed;
+                for (auto const& [name, address] : tensors)
+                {
+                    auto const p = r.patched.find(name);
+                    if (p != r.patched.end() && p->second == address)
+                        continue;
+                    std::vector<std::uint32_t> words = parameter(r, name).words;
+                    words.front() = address;
+                    patch.tensor_args.emplace(name, std::move(words));
+                    changed.emplace_back(name, address);
+                }
+                for (auto const& [name, value] : runtime)
+                {
+                    auto const p = r.patched_runtime.find(name);
+                    if (p != r.patched_runtime.end() && p->second == value)
+                        continue;
+                    patch.runtime_args[name] = value;
+                }
+                if (written_)
+                {    // what was written directly arrives before the commands
+                    chip_->memory().fence();
+                    written_ = false;
+                }
+                if (!patch.tensor_args.empty() || !patch.runtime_args.empty())
+                {
+                    // what the device holds is remembered once the patch is
+                    // queued, so a failure can't leave a value it doesn't have
+                    r.list.update_args(*cq_, patch);
+                    for (auto const& [name, address] : changed)
+                        r.patched[name] = address;
+                    for (auto const& [name, value] : patch.runtime_args)
+                        r.patched_runtime[name] = value;
+                }
+                r.list.replay(*cq_, workers_);
+                pending_ = true;
+            }
+
+            // Data a replay reads (rope's rows, attention's position) is
+            // written directly; what is still queued may read the old values
+            void before_rewriting_data()
+            {
+                finish();
+            }
+
+            ///////////////////////////////////////////////////////////////////
+            // MUL_MAT
+
+            // The weights of a recorded shape and up to the recorded number of
+            // rows; and yes to llama.cpp asking where to put its weights
+            bool supports_product(ggml_tensor const* node) const
+            {
+                if (node->src[2] != nullptr || node->src[3] != nullptr)
+                    return false;
+                ggml_tensor const* const a = node->src[0];
+                ggml_tensor const* const b = node->src[1];
+                loaded_recording const* const r = product_recording(a);
+                if (r == nullptr || !is_weight_shape(a))
+                    return false;
+                ggml_tensor const* const root = root_of(a);
+                if (is_probe(root))
+                {
+                    // llama.cpp asking where to put its weights: a weight
+                    // in no buffer or in an empty one, with a product of 512
+                    // rows (llama-model-loader.cpp, weight_buft_supported()).
+                    // Yes: products of up to 32 rows will run here, the
+                    // others on the CPU.
+                    return b->type == GGML_TYPE_F32 && b->ne[0] == a->ne[0] &&
+                        node->type == GGML_TYPE_F32;
+                }
+                // a product with a computed tensor isn't in bfloat8_b
+                if (layout_of(root) != kind::weights || node->type != GGML_TYPE_F32)
+                    return false;
+                auto const x = activation_shape(b);
+                return x && b->ne[0] == a->ne[0] && x->cols == std::size_t(a->ne[0]) &&
+                    b->ne[1] <= std::int64_t(r->recording->m) &&
+                    address_for(b, kind::activations).has_value() && geometry(node).has_value();
+            }
+
+            static bool is_probe(ggml_tensor const* root)
+            {
+                return root->buffer == nullptr || ggml_backend_buffer_get_size(root->buffer) == 0;
+            }
+
+            void run_product(ggml_tensor const* node)
+            {
+                ggml_tensor const* const a = node->src[0];
+                loaded_recording& r = *const_cast<loaded_recording*>(product_recording(a));
+                replay_with(r, {{"input", address_of_tensor(node->src[1], kind::activations)},
+                                   {"weights", address_of_tensor(a, kind::weights)},
+                                   {"output", address_of_tensor(node, kind::activations)}});
+            }
+
+            ///////////////////////////////////////////////////////////////////
+            // RMS_NORM + MUL
+
+            // The norm over ne[0] of x: of a whole token's row, or of each
+            // head; with the recorded epsilon
+            loaded_recording* norm_recording(ggml_tensor const* x, float eps) const
+            {
+                auto const a = activation_shape(x);
+                if (!a)
+                    return nullptr;
+                std::uint32_t const width = std::uint32_t(x->ne[0]);
+                loaded_recording* const r =
+                    find_recording("RMS_NORM", {1, std::uint32_t(a->cols / width), 32, width});
+                if (r == nullptr || float(r->recording->attribute_or("eps", -1)) != eps)
+                    return nullptr;
+                return r;
+            }
+
+            // The MUL by a norm's weight (src1, a vector of ne[0]) after an
+            // RMS norm, which is replayed with it; and yes to llama.cpp asking
+            // where to put the weight
+            bool supports_norm_weight(ggml_tensor const* node) const
+            {
+                ggml_tensor const* const x = node->src[0];
+                ggml_tensor const* const w = node->src[1];
+                if (w->type != GGML_TYPE_F32 || ggml_n_dims(w) != 1 || w->ne[0] != x->ne[0] ||
+                    node->type != GGML_TYPE_F32)
+                    return false;
+                if (is_probe(root_of(w)))
+                {
+                    // the probe multiplies a tensor of the weight's shape
+                    for (auto const& r : recordings_)
+                    {
+                        if (r.recording->op == "RMS_NORM" && r.recording->shape.back() == w->ne[0])
+                            return true;
+                    }
+                    return false;
+                }
+                if (!ggml_are_same_shape(node, x) || !address_for(w, kind::activations) ||
+                    !activation_shape(node))
+                    return false;
+                if (x->op == GGML_OP_RMS_NORM && norm_recording(x->src[0], op_float(x, 0)) != nullptr)
+                    return true;    // replayed with its norm (start(graph, i))
+                // a norm that ran elsewhere (another split: x is then the
+                // scheduler's copy of its output) or can't be fused: the MUL
+                // runs on the host (start(node))
+                return activation_shape(x).has_value();
+            }
+
+            void run_norm(ggml_tensor const* norm, ggml_tensor const* mul)
+            {
+                loaded_recording& r = *norm_recording(norm->src[0], op_float(norm, 0));
+                replay_with(r, {{"input", address_of_tensor(norm->src[0], kind::activations)},
+                                   {"weight", address_of_tensor(mul->src[1], kind::activations)},
+                                   {"output", address_of_tensor(mul, kind::activations)}});
+            }
+
+            ///////////////////////////////////////////////////////////////////
+            // ROPE
+
+            // NEOX rope of all head_size values of each head, positions as
+            // I32, no YaRN, no frequency factors: Qwen3's
+            bool supports_rope(ggml_tensor const* node) const
+            {
+                ggml_tensor const* const x = node->src[0];
+                ggml_tensor const* const pos = node->src[1];
+                auto const a = activation_shape(x);
+                int const n_dims = ggml_get_op_params_i32(node, 1);
+                int const mode = ggml_get_op_params_i32(node, 2);
+                return a && head_size_ != 0 && x->ne[0] == std::int64_t(head_size_) &&
+                    n_dims == int(head_size_) && mode == GGML_ROPE_TYPE_NEOX && node->src[2] == nullptr &&
+                    pos->type == GGML_TYPE_I32 && pos->ne[0] == x->ne[2] && layout_of(root_of(pos)) == kind::raw &&
+                    op_float(node, 6) == 1.0f && op_float(node, 7) == 0.0f && op_float(node, 8) == 1.0f &&
+                    node->type == GGML_TYPE_F32 &&
+                    find_recording("ROPE", {1, std::uint32_t(x->ne[1]), 32, std::uint32_t(head_size_)}) != nullptr &&
+                    find_recording("CPY", {1, 1, 32, std::uint32_t(a->cols)}) != nullptr &&
+                    address_for(x, kind::activations).has_value() && activation_shape(node).has_value();
+            }
+
+            // The cos and sin of each row's position, [32 rows, head_size] in
+            // bfloat16 tiles (10c's "rows" form of rope), written when the
+            // positions change: once per step, for all layers. Rows past the
+            // tokens stay zero, as do those rows of the activations.
+            void write_rope_rows(ggml_tensor const* pos, std::size_t tokens, float freq_base)
+            {
+                if (positions_checked_ == pos)
+                    return;
+                std::vector<std::int32_t> const p = read_values<std::int32_t>(pos, tokens);
+                if (p != rope_positions_ || freq_base != rope_freq_base_)
+                {
+                    before_rewriting_data();
+                    std::size_t const half = head_size_ / 2;
+                    std::vector<float> cos(layout::tile * head_size_, 0.0f), sin(cos.size(), 0.0f);
+                    for (std::size_t r = 0; r != tokens; ++r)
+                    {
+                        for (std::size_t c = 0; c != head_size_; ++c)
+                        {
+                            // NEOX: column c and c + half rotate by the angle of c mod half
+                            double const angle =
+                                double(p[r]) * std::pow(double(freq_base), -2.0 * double(c % half) / double(head_size_));
+                            cos[r * head_size_ + c] = float(std::cos(angle));
+                            sin[r * head_size_ + c] = float(std::sin(angle));
+                        }
+                    }
+                    std::vector<std::uint16_t> tiles(layout::tile * head_size_);
+                    for (auto [values, at] : {std::pair{&cos, cos_}, std::pair{&sin, sin_}})
+                    {
+                        layout::tilize_bf16(layout::tile, head_size_, values->data(), tiles.data());
+                        transfer(bank_address_of(at), layout::bf16_tile_bytes, 0, tiles.size() * 2,
+                            reinterpret_cast<std::uint8_t*>(tiles.data()), true);
+                    }
+                    rope_positions_ = p;
+                    rope_freq_base_ = freq_base;
+                }
+                positions_checked_ = pos;
+            }
+
+            void run_rope(ggml_tensor const* node)
+            {
+                ggml_tensor const* const x = node->src[0];
+                write_rope_rows(node->src[1], std::size_t(x->ne[2]), op_float(node, 5));
+                loaded_recording& r =
+                    *find_recording("ROPE", {1, std::uint32_t(x->ne[1]), 32, std::uint32_t(head_size_)});
+                std::uint32_t const input = address_of_tensor(x, kind::activations);
+                std::uint32_t const output = address_of_tensor(node, kind::activations);
+                if (input != output)
+                {
+                    replay_with(r, {{"input", input}, {"cos", address_of_own(cos_)}, {"sin", address_of_own(sin_)},
+                                       {"output", output}});
+                    return;
+                }
+                // ggml-alloc computes a rope in place when it can, but
+                // TT-NN's rotary_embedding reads the other half of a head's
+                // row after it may have written the first: into a buffer of
+                // the engine's (as large as q), then copied back. Replays run
+                // in order. (Not the attention's buffers: their rows past
+                // token 0 must stay zero.)
+                std::uint32_t const tmp = address_of_own(rope_scratch_);
+                replay_with(r, {{"input", input}, {"cos", address_of_own(cos_)}, {"sin", address_of_own(sin_)},
+                                   {"output", tmp}});
+                replay_with(*find_recording("CPY", {1, 1, 32, std::uint32_t(activation_shape(node)->cols)}),
+                    {{"in0", tmp}, {"out", output}});
+            }
+
+            ///////////////////////////////////////////////////////////////////
+            // ADD, GLU, GET_ROWS
+
+            // Two activations of one shape (no broadcasting) and an output of
+            // it, of a recorded width
+            loaded_recording* elementwise_recording(char const* op, ggml_tensor const* node) const
+            {
+                ggml_tensor const* const a = node->src[0];
+                ggml_tensor const* const b = node->src[1];
+                if (b == nullptr || !ggml_are_same_shape(a, b) || !ggml_are_same_shape(a, node))
+                    return nullptr;
+                auto const s = activation_shape(node);
+                if (!s || !address_for(a, kind::activations) || !address_for(b, kind::activations) ||
+                    !address_for(node, kind::activations))
+                    return nullptr;
+                return find_recording(op, {1, 1, 32, std::uint32_t(s->cols)});
+            }
+
+            void run_elementwise(char const* op, ggml_tensor const* node, std::array<char const*, 3> names)
+            {
+                loaded_recording& r = *elementwise_recording(op, node);
+                replay_with(r, {{names[0], address_of_tensor(node->src[0], kind::activations)},
+                                   {names[1], address_of_tensor(node->src[1], kind::activations)},
+                                   {names[2], address_of_tensor(node, kind::activations)}});
+            }
+
+            // One row of an activation of one row: the row itself (the last
+            // layer's output row when decoding, ids = [0]); more rows go to
+            // the CPU
+            bool supports_copy_row(ggml_tensor const* node) const
+            {
+                ggml_tensor const* const a = node->src[0];
+                ggml_tensor const* const ids = node->src[1];
+                auto const s = activation_shape(a);
+                return s && s->rows == 1 && ggml_nelements(ids) == 1 && ids->type == GGML_TYPE_I32 &&
+                    ggml_are_same_shape(a, node) && address_for(a, kind::activations) &&
+                    address_for(node, kind::activations) &&
+                    find_recording("CPY", {1, 1, 32, std::uint32_t(s->cols)}) != nullptr;
+            }
+
+            void run_copy_row(ggml_tensor const* node)
+            {
+                auto const s = *activation_shape(node);
+                loaded_recording& r = *find_recording("CPY", {1, 1, 32, std::uint32_t(s.cols)});
+                replay_with(r, {{"in0", address_of_tensor(node->src[0], kind::activations)},
+                                   {"out", address_of_tensor(node, kind::activations)}});
+            }
+
+            ///////////////////////////////////////////////////////////////////
+            // SET_ROWS into the KV cache
+
+            loaded_recording* kv_recording() const
+            {
+                return find_recording("SET_ROWS",
+                    {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
+            }
+
+            // Rows of an activation (kv heads * head size wide, up to 32) into
+            // a cache, an index per row
+            bool kv_write_recorded(ggml_tensor const* node) const
+            {
+                ggml_tensor const* const src = node->src[0];
+                auto const s = activation_shape(src);
+                return kv_recording() != nullptr && s && s->cols == kv_heads_ * head_size_ &&
+                    node->src[1]->ne[0] == std::int64_t(s->rows) && layout_of(root_of(node->src[1])) == kind::raw &&
+                    address_for(src, kind::activations) && address_for(node, kind::cache) &&
+                    offset_in_root(node) == 0 && node->type == GGML_TYPE_F16;
+            }
+
+            // A replay per row: the row of the input and the cell of the
+            // cache in runtime parameters (the cache's tile row per core, the
+            // row in the tile, the input's row)
+            void run_kv_write(ggml_tensor const* node)
+            {
+                ggml_tensor const* const src = node->src[0];
+                ggml_tensor const* const idx = node->src[1];
+                std::size_t const rows = activation_shape(src)->rows;
+                std::vector<std::int64_t> cells(rows);
+                if (idx->type == GGML_TYPE_I64)
+                    cells = read_values<std::int64_t>(idx, rows);
+                else
+                {
+                    auto const v = read_values<std::int32_t>(idx, rows);
+                    std::copy(v.begin(), v.end(), cells.begin());
+                }
+                loaded_recording& r = *kv_recording();
+                std::uint32_t const input = address_of_tensor(src, kind::activations);
+                std::uint32_t const cache = address_of_tensor(node, kind::cache);
+                std::vector<std::pair<std::string, std::uint32_t>> runtime;
+                for (std::size_t row = 0; row != rows; ++row)
+                {
+                    if (cells[row] < 0 || cells[row] >= root_of(node)->ne[1])
+                        throw std::runtime_error("ggml-tensix: a KV index past the cache");
+                    runtime.clear();
+                    for (auto const& p : r.recording->runtime)
+                        runtime.emplace_back(p.name, p.value(std::uint64_t(cells[row]), row));
+                    replay_with(r, {{"input", input}, {"cache", cache}}, runtime);
+                }
+            }
+
+            ///////////////////////////////////////////////////////////////////
+            // FLASH_ATTN_EXT
+
+            // Decode attention of one token: q per head ([head size, 1 token,
+            // heads], the permuted view of an activation), K and V the views
+            // of two caches of one stream, an F16 mask, the recorded scale; no
+            // ALiBi, soft-capping, sinks, row lists or biases
+            bool supports_attention(ggml_tensor const* node) const
+            {
+                ggml_tensor const* const q = node->src[0];
+                ggml_tensor const* const k = node->src[1];
+                ggml_tensor const* const v = node->src[2];
+                ggml_tensor const* const mask = node->src[3];
+                for (int i = 4; i != GGML_MAX_SRC; ++i)
+                {
+                    if (node->src[i] != nullptr)
+                        return false;
+                }
+                loaded_recording const* const r = find_recording("FLASH_ATTN_EXT",
+                    {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
+                loaded_recording const* const t =
+                    find_recording("TRANSPOSE", {1, 32, 32, std::uint32_t(head_size_)});
+                if (r == nullptr || t == nullptr || mask == nullptr || mask->type != GGML_TYPE_F16 ||
+                    layout_of(root_of(mask)) != kind::raw)
+                    return false;
+                auto const qa = activation_shape(root_of(q));
+                bool const one_token = q->ne[0] == std::int64_t(head_size_) && q->ne[1] == 1 &&
+                    q->ne[2] == 32 && q->ne[3] == 1 && qa && qa->rows == 1 &&
+                    qa->cols == 32 * head_size_ && offset_in_root(q) == 0 &&
+                    q->nb[2] == q->nb[0] * std::size_t(head_size_);    // heads one after the other
+                auto const cache_view = [&](ggml_tensor const* c) {
+                    // [head, cells, kv heads] over a cache of rows of
+                    // kv heads * head: llama.cpp's get_k/get_v, permuted
+                    std::size_t const value = ggml_type_size(GGML_TYPE_F16);
+                    return c->type == GGML_TYPE_F16 && c->ne[0] == std::int64_t(head_size_) &&
+                        c->ne[2] == std::int64_t(kv_heads_) && c->ne[3] == 1 && offset_in_root(c) == 0 &&
+                        c->nb[0] == value && c->nb[1] == value * kv_heads_ * head_size_ &&
+                        c->nb[2] == value * head_size_ &&
+                        layout_of(root_of(c)) == kind::cache && mask->ne[0] == c->ne[1];
+                };
+                float const scale = op_float(node, 0);
+                // op parameters: scale, ALiBi bias, soft-cap, precision,
+                // a limit of cells (0: the mask's)
+                return one_token && cache_view(k) && cache_view(v) && op_float(node, 1) == 0.0f &&
+                    op_float(node, 2) == 0.0f && ggml_get_op_params_i32(node, 4) == 0 &&
+                    std::abs(scale - float(r->recording->attribute_or("scale", 0))) <= 1e-6f * scale &&
+                    node->type == GGML_TYPE_F32 && address_for(node, kind::activations).has_value();
+            }
+
+            // The last cell the token sees: its row of the mask is 0 for the
+            // cells 0 to L - 1 and -inf for the rest, which is what
+            // sdpa_decode's causal attention up to position L - 1 computes.
+            // Written into the cur_pos tensor when it changes: once per step.
+            void write_cur_pos(ggml_tensor const* mask)
+            {
+                if (mask_checked_ == mask)
+                    return;
+                std::size_t const n_kv = std::size_t(mask->ne[0]);
+                auto const row = read_values<ggml_fp16_t>(mask, n_kv);
+                std::size_t visible = 0;
+                while (visible != n_kv && ggml_fp16_to_fp32(row[visible]) == 0.0f)
+                    ++visible;
+                for (std::size_t c = visible; c != n_kv; ++c)
+                {
+                    if (!std::isinf(ggml_fp16_to_fp32(row[c])))
+                        throw std::runtime_error("ggml-tensix: attention's mask isn't causal over the "
+                                                 "first cells; the recording can't take it");
+                }
+                if (visible == 0 || visible > capacity_)
+                    throw std::runtime_error("ggml-tensix: attention over no cells or past the capacity");
+                std::int32_t const position = std::int32_t(visible - 1);
+                if (position != cur_pos_value_)
+                {
+                    before_rewriting_data();
+                    std::uint8_t bytes[sizeof(position)];
+                    std::memcpy(bytes, &position, sizeof(position));
+                    transfer(bank_address_of(cur_pos_), page_, 0, sizeof(bytes), bytes, true);
+                    cur_pos_value_ = position;
+                }
+                mask_checked_ = mask;
+            }
+
+            // Three replays: q's row of heads transposed to heads as rows
+            // ([1, 32, 32, head] with dimensions 1 and 2 swapped: token 0's
+            // tiles are then q as sdpa_decode reads it), the attention into
+            // the engine's buffer of heads as rows, and the same transpose
+            // back into the output's row (the rows of the other tokens are
+            // the zero tiles sdpa_decode doesn't write)
+            void run_attention(ggml_tensor const* node)
+            {
+                write_cur_pos(node->src[3]);
+                loaded_recording& transpose = *find_recording("TRANSPOSE", {1, 32, 32, std::uint32_t(head_size_)});
+                loaded_recording& attention = *find_recording("FLASH_ATTN_EXT",
+                    {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
+                std::uint32_t const q_heads = address_of_own(attention_q_);
+                std::uint32_t const out_heads = address_of_own(attention_out_);
+                replay_with(transpose, {{"input", address_of_tensor(node->src[0], kind::activations)},
+                                           {"output", q_heads}});
+                replay_with(attention, {{"q", q_heads}, {"k", address_of_tensor(node->src[1], kind::cache)},
+                                           {"v", address_of_tensor(node->src[2], kind::cache)},
+                                           {"cur_pos", address_of_own(cur_pos_)}, {"out", out_heads}});
+                replay_with(transpose, {{"input", out_heads},
+                                           {"output", address_of_tensor(node, kind::activations)}});
+            }
+
+            ///////////////////////////////////////////////////////////////////
+            // On the host
+
+            // An operation the engine has to take but has no recording for
+            // (SET_ROWS into its cache with more than 32 rows, or from an
+            // input in another layout): ggml's CPU backend on host copies of
+            // its tensors, converted from and back to their layouts. Waits for
+            // the queue first.
+            void run_on_host(ggml_tensor const* node)
+            {
+                finish();
+                if (cpu_ == nullptr)
+                {
+                    cpu_ = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+                    if (cpu_ == nullptr)
+                        throw std::runtime_error("ggml-tensix: no CPU backend for " + std::string(node->name));
+                }
+                ggml_init_params const params = {
+                    (GGML_MAX_SRC + 1) * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true};
+                ggml_context* const ctx = ggml_init(params);
+                std::vector<std::vector<std::uint8_t>> bytes;
+                bytes.reserve(GGML_MAX_SRC + 1);
+                // a host tensor like t (type, shape, strides) on a copy of its
+                // bytes, as ggml sees them from its first byte on
+                auto const host = [&](ggml_tensor const* t) {
+                    auto& b = bytes.emplace_back(ggml_nbytes(t));
+                    read_tensor(t, b.data(), 0, b.size());
+                    ggml_tensor* const c = ggml_new_tensor(ctx, t->type, GGML_MAX_DIMS, t->ne);
+                    std::memcpy(c->nb, t->nb, sizeof(c->nb));
+                    c->data = b.data();
+                    return c;
+                };
+                try
+                {
+                    ggml_tensor* const dst = host(node);    // what it doesn't write stays
+                    dst->op = node->op;
+                    std::memcpy(dst->op_params, node->op_params, sizeof(dst->op_params));
+                    for (int i = 0; i != GGML_MAX_SRC; ++i)
+                    {
+                        if (node->src[i] == nullptr)
+                            continue;
+                        // SET_ROWS's src[2] is the tensor it writes, dst
+                        // itself, which the CPU doesn't read: not converted
+                        // twice
+                        if (node->op == GGML_OP_SET_ROWS && i == 2)
+                            continue;
+                        dst->src[i] = host(node->src[i]);
+                    }
+                    ggml_cgraph* const graph = ggml_new_graph(ctx);
+                    ggml_build_forward_expand(graph, dst);
+                    if (ggml_backend_graph_compute(cpu_, graph) != GGML_STATUS_SUCCESS)
+                        throw std::runtime_error("ggml-tensix: the CPU backend failed " + std::string(node->name));
+                    write_tensor(node, dst->data, 0, ggml_nbytes(node));
+                }
+                catch (...)
+                {
+                    ggml_free(ctx);
+                    throw;
+                }
+                ggml_free(ctx);
             }
 
             bundle::contents bundle_;
@@ -692,6 +1498,22 @@ namespace ggml_tensix {
             bundle::region range_;
             bool written_ = false;    // direct writes since the last fence
             bool pending_ = false;    // replays since the last wait
+
+            // the layer the recordings are for: head size, and the KV cache's
+            // heads and capacity (0 if the bundle has no such recordings)
+            std::size_t head_size_ = 0, kv_heads_ = 0, capacity_ = 0;
+
+            // the engine's own tensors (allocate_own_buffers()) and what they
+            // hold
+            device_address cos_ = 0, sin_ = 0, cur_pos_ = 0, attention_q_ = 0, attention_out_ = 0, rope_scratch_ = 0;
+            std::vector<std::int32_t> rope_positions_;
+            float rope_freq_base_ = 0;
+            std::int32_t cur_pos_value_ = -1;
+            // the positions and mask checked in this split
+            ggml_tensor const* positions_checked_ = nullptr;
+            ggml_tensor const* mask_checked_ = nullptr;
+
+            ggml_backend_t cpu_ = nullptr;    // for run_on_host()
 
             mutable std::mutex mutex_;
             std::size_t total_ = 0;

@@ -2,15 +2,18 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The replay engine of the Tensix backend against ggml's CPU backend (step
-// 12b.1 of the study). Needs the engine's environment (GGML_TENSIX_ENGINE=
-// replay, GGML_TENSIX_BUNDLE, GGML_TENSIX_CHIP; in ttsim the simulator's).
+// The replay engine of the Tensix backend against ggml's CPU backend (steps
+// 12b.1 and 12b.2 of the study). Needs the engine's environment
+// (GGML_TENSIX_ENGINE=replay, GGML_TENSIX_BUNDLE, GGML_TENSIX_CHIP; in ttsim
+// the simulator's).
 //
 //   --gguf FILE [--layers 0,35] [--rows 32,7,1]
 //       the seven matrix products of the given layers of a Qwen3-4B GGUF
 //       (q, k, v, o, gate, up, down), one graph per layer and number of rows
 //       with all seven, through the backend with the GGUF's weights and
-//       random activations N(0, 1). Each product against three references:
+//       random activations N(0, 1). More than 32 rows go through a scheduler
+//       with the CPU backend: the engine declines them, and the CPU reads the
+//       weights back from the card. Each product against three references:
 //         - float64 of the values the device holds (the activations in
 //           bfloat16, the weights in bfloat8_b, converted as the engine
 //           converts them): what the recordings compute; step 10a's
@@ -19,12 +22,21 @@
 //         - float64 with the GGUF's weights and the activations as given:
 //           what the conversions cost on top, about 1 % (10a: 0.84-0.87 %)
 //         - ggml's CPU backend on the same weights and activations
+//   --layer FILE [--layers 0,35] [--lengths 1,33,50,300]
+//       one decoding step of a whole Qwen3-4B layer (12b.2): the graph of
+//       llama.cpp's Qwen3 layer for one token, with the GGUF's weights, a KV
+//       cache in the backend's memory holding length - 1 earlier cells, the
+//       token's K and V written into it and attended over (flash attention),
+//       and the last layer's output row; everything on the backend, against
+//       the same graph on the CPU backend. Intermediate results are compared
+//       with tolerances compounded from steps 10a, 10c and 10d, the caches
+//       cell by cell. Then views on whole tiles: an ADD of a view of columns.
 //   --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]
-//       a whole model: the same prompt through llama.cpp with all layers on
-//       the backend (the products on the replay engine, the rest on the CPU;
-//       the output layer's weights on the CPU) and on the CPU alone, the KV
-//       cache on the CPU in both; the last position's logits compared, then
-//       N tokens decoded greedily by both
+//       a whole model: the same prompt through llama.cpp with all layers and
+//       the KV cache on the backend (the output layer's weights on the CPU)
+//       and on the CPU alone, flash attention on in both; the last position's
+//       logits compared, then N tokens decoded greedily by both. The
+//       scheduler's splits of each step are counted (GGML_SCHED_DEBUG=1).
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -40,12 +52,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -149,6 +163,13 @@ namespace {
         return v;
     }
 
+    // One CPU backend for the references and the scheduler
+    ggml_backend_t cpu_backend()
+    {
+        static ggml_backend_t const cpu = ggml_backend_cpu_init();
+        return cpu;
+    }
+
     // What the device holds of the weights (n rows of k, ggml's order): the
     // engine's conversion to bfloat8_b tiles of the k x n matrix, unpacked
     std::vector<float> device_weights(std::vector<float> const& w, std::size_t k, std::size_t n)
@@ -195,25 +216,52 @@ namespace {
             ys.push_back(ggml_mul_mat(gctx, ws[i], xs.back()));
             ggml_build_forward_expand(graph, ys.back());
         }
-        ggml_backend_buffer_t const gbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+        // More rows than the recordings take: through a scheduler, which
+        // runs the products on the CPU with the weights read back
+        bool const scheduled = rows > 32 && backend != cpu_backend();
+        ggml_backend_buffer_t gbuf = nullptr;
+        ggml_backend_sched_t sched = nullptr;
+        if (scheduled)
+        {
+            ggml_backend_t backends[2] = {backend, cpu_backend()};
+            sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
+            for (auto* x : xs)
+                ggml_set_input(x);
+            if (!ggml_backend_sched_alloc_graph(sched, graph))
+                throw std::runtime_error("the scheduler can't allocate the graph");
+        }
+        else
+            gbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
         for (std::size_t i = 0; i != n; ++i)
         {
-            if (!ggml_backend_supports_op(backend, ys[i]))
+            if (!scheduled && !ggml_backend_supports_op(backend, ys[i]))
                 throw std::runtime_error(std::string("the backend declines the product with ") +
                     weights[i].name);
             ggml_backend_tensor_set(xs[i], inputs[i].data(), 0, ggml_nbytes(xs[i]));
         }
         auto const t0 = std::chrono::steady_clock::now();
-        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+        if ((scheduled ? ggml_backend_sched_graph_compute(sched, graph) : ggml_backend_graph_compute(backend, graph)) !=
+            GGML_STATUS_SUCCESS)
             throw std::runtime_error("the graph failed");
         *seconds = seconds_since(t0);
+        if (scheduled)
+        {
+            int on_backend = 0;
+            for (std::size_t i = 0; i != n; ++i)
+                on_backend += ggml_backend_sched_get_tensor_backend(sched, ys[i]) == backend;
+            std::printf("%d rows through the scheduler: %d splits, %d of %zu products on the Tensix backend\n",
+                int(rows), ggml_backend_sched_get_n_splits(sched), on_backend, n);
+        }
         std::vector<std::vector<float>> outputs;
         for (std::size_t i = 0; i != n; ++i)
         {
             outputs.emplace_back(ggml_nelements(ys[i]));
             ggml_backend_tensor_get(ys[i], outputs.back().data(), 0, ggml_nbytes(ys[i]));
         }
-        ggml_backend_buffer_free(gbuf);
+        if (sched != nullptr)
+            ggml_backend_sched_free(sched);
+        if (gbuf != nullptr)
+            ggml_backend_buffer_free(gbuf);
         ggml_free(gctx);
         ggml_backend_buffer_free(wbuf);
         ggml_free(wctx);
@@ -229,7 +277,7 @@ namespace {
             throw std::runtime_error("can't read " + file);
 
         ggml_backend_t const tensix = ggml_backend_tensix_init();
-        ggml_backend_t const cpu = ggml_backend_cpu_init();
+        ggml_backend_t const cpu = cpu_backend();
         if (tensix == nullptr || cpu == nullptr)
             throw std::runtime_error("no Tensix or CPU backend");
         std::printf("Tensix device: %s\n", ggml_backend_dev_description(ggml_backend_get_device(tensix)));
@@ -275,8 +323,12 @@ namespace {
                     auto const ref_gguf = product(inputs[i], gguf_w[i], rows, w.k, w.n);
                     error const e_dev = error_of(out[i], ref_dev);
                     error const e_gguf = error_of(out[i], ref_gguf);
-                    // 10a's tolerances: HiFi2 against the device's values; about 1 % against the GGUF
-                    bool const pass = e_dev.norm <= 0.005 && e_dev.largest <= 0.01 && e_gguf.norm <= 0.0125;
+                    // 10a's tolerances: HiFi2 against the device's values; about 1 % against the GGUF.
+                    // More than 32 rows run on the CPU, which quantizes the activations to Q8_0 and gets the
+                    // weights back from the card requantized: its own error on top (12b.1: 0.51-0.56 %)
+                    bool const pass = rows > 32 ?
+                        e_dev.norm <= 0.0125 && e_gguf.norm <= 0.0175 :
+                        e_dev.norm <= 0.005 && e_dev.largest <= 0.01 && e_gguf.norm <= 0.0125;
                     ok = ok && pass;
                     std::printf("%-12s %-22s %-22s %-22s %-22s %s\n", names[i], str(e_dev).c_str(),
                         str(e_gguf).c_str(), str(error_of(ref_cpu[i], ref_gguf)).c_str(),
@@ -284,7 +336,363 @@ namespace {
                 }
             }
         }
-        ggml_backend_free(cpu);
+        ggml_backend_free(tensix);
+        gguf_free(g);
+        ggml_free(meta);
+        return ok;
+    }
+
+    ///////////////////////////////////////////////////////////////////////////
+    // A whole layer (12b.2)
+
+    // Qwen3's hyperparameters the layer graph needs, from the GGUF
+    struct layer_params
+    {
+        float eps = 0, freq_base = 0;
+        int n_ctx_orig = 0;
+    };
+
+    layer_params read_layer_params(gguf_context* g)
+    {
+        auto const key = [&](char const* name) {
+            std::int64_t const id = gguf_find_key(g, name);
+            if (id < 0)
+                throw std::runtime_error(std::string("no key ") + name);
+            return id;
+        };
+        layer_params p;
+        p.eps = gguf_get_val_f32(g, key("qwen3.attention.layer_norm_rms_epsilon"));
+        p.freq_base = gguf_get_val_f32(g, key("qwen3.rope.freq_base"));
+        p.n_ctx_orig = int(gguf_get_val_u32(g, key("qwen3.context_length")));
+        return p;
+    }
+
+    // What one step of a layer gets: its token's hidden state, the earlier
+    // cells of the KV cache (length - 1 of kv_size, the rest zero), the
+    // token's position
+    constexpr std::int64_t head_size = 128, n_head = 32, n_head_kv = 8, kv_size = 512;
+    constexpr std::int64_t kv_width = head_size * n_head_kv;
+
+    struct layer_inputs
+    {
+        std::vector<float> x;
+        std::vector<ggml_fp16_t> k_cache, v_cache;    // [kv_size][kv_width]
+        int length = 0;                              // cells after the step
+    };
+
+    // The intermediate results compared, with the tolerances (relative
+    // error norms) compounded from 10a (products: 1.25 % against the GGUF's
+    // weights), 10c (norms 0.25 %, rope 0.3 %, SwiGLU 0.6 %, add 0.2 %) and
+    // 10d (decode attention with the approximate exponential, 2.5 %), each
+    // result's error the sum of those on its path, plus 0.2 % for the
+    // layer's input rounded to bfloat16 (10a and 10c measured against the
+    // device's own inputs, this against the CPU's in float32)
+    struct compared
+    {
+        char const* name;
+        double tolerance;
+    };
+    constexpr compared layer_results[] = {{"attn_norm", 0.0045}, {"Qcur", 0.0225}, {"Kcur", 0.0225},
+        {"attn", 0.0475}, {"attn_out", 0.060}, {"ffn_inp", 0.062}, {"ffn_out", 0.0915}, {"l_out", 0.0935}};
+
+    struct layer_outputs
+    {
+        std::vector<std::vector<float>> results;    // as layer_results
+        std::vector<ggml_fp16_t> k_cache, v_cache;
+        int nodes = 0;
+        double seconds = 0;
+    };
+
+    // One step of llama.cpp's Qwen3 layer (src/models/qwen3.cpp,
+    // build_attn_mha() with flash attention, the KV cache's cpy_k/cpy_v)
+    // for one token on a backend: weights in a buffer of weights, the cache
+    // and the inputs in a buffer of any use, the graph's tensors in
+    // ggml-alloc's compute buffer; the graph computed by the backend alone
+    layer_outputs run_layer(ggml_backend_t backend, std::vector<weight> const& w, layer_params const& p,
+        layer_inputs const& in, bool last_layer)
+    {
+        ggml_init_params const wp = {16 * ggml_tensor_overhead(), nullptr, true};
+        ggml_context* const wctx = ggml_init(wp);
+        std::vector<ggml_tensor*> wt;
+        for (auto const& x : w)
+        {
+            wt.push_back(x.n == 1 ? ggml_new_tensor_1d(wctx, x.type, x.k) : ggml_new_tensor_2d(wctx, x.type, x.k, x.n));
+            ggml_set_name(wt.back(), x.name.c_str());
+        }
+        ggml_backend_buffer_t const wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+        // as llama.cpp's model loader marks its buffers: the engine keeps
+        // weights in bfloat8_b tiles, vectors in bfloat16 tiles
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (std::size_t i = 0; i != w.size(); ++i)
+            ggml_backend_tensor_set(wt[i], w[i].bytes.data(), 0, w[i].bytes.size());
+        auto const W = [&](char const* name) {
+            for (auto* t : wt)
+            {
+                if (std::strstr(t->name, name) != nullptr)
+                    return t;
+            }
+            throw std::runtime_error(std::string("no weight ") + name);
+        };
+
+        // the inputs and the cache, in a buffer of any use as llama.cpp's
+        // KV cache is
+        ggml_init_params const ip = {16 * ggml_tensor_overhead(), nullptr, true};
+        ggml_context* const ictx = ggml_init(ip);
+        ggml_tensor* const x = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, w[0].k, 1);
+        ggml_tensor* const pos = ggml_new_tensor_1d(ictx, GGML_TYPE_I32, 1);
+        ggml_tensor* const mask = ggml_new_tensor_2d(ictx, GGML_TYPE_F16, kv_size, 1);
+        ggml_tensor* const idx = ggml_new_tensor_1d(ictx, GGML_TYPE_I64, 1);
+        ggml_tensor* const out_ids = ggml_new_tensor_1d(ictx, GGML_TYPE_I32, 1);
+        ggml_tensor* const k_cache = ggml_new_tensor_2d(ictx, GGML_TYPE_F16, kv_width, kv_size);
+        ggml_tensor* const v_cache = ggml_new_tensor_2d(ictx, GGML_TYPE_F16, kv_width, kv_size);
+        ggml_backend_buffer_t const ibuf = ggml_backend_alloc_ctx_tensors(ictx, backend);
+        std::int32_t const position = in.length - 1, out_id = 0;
+        std::int64_t const cell = in.length - 1;
+        std::vector<ggml_fp16_t> m(kv_size);
+        for (std::int64_t c = 0; c != kv_size; ++c)
+            m[c] = ggml_fp32_to_fp16(c < in.length ? 0.0f : -INFINITY);
+        ggml_backend_tensor_set(x, in.x.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(pos, &position, 0, sizeof(position));
+        ggml_backend_tensor_set(mask, m.data(), 0, ggml_nbytes(mask));
+        ggml_backend_tensor_set(idx, &cell, 0, sizeof(cell));
+        ggml_backend_tensor_set(out_ids, &out_id, 0, sizeof(out_id));
+        ggml_backend_tensor_set(k_cache, in.k_cache.data(), 0, ggml_nbytes(k_cache));
+        ggml_backend_tensor_set(v_cache, in.v_cache.data(), 0, ggml_nbytes(v_cache));
+
+        // the graph, as llama.cpp builds it
+        ggml_init_params const gp = {256 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true};
+        ggml_context* const gctx = ggml_init(gp);
+        auto const norm = [&](ggml_tensor* t, ggml_tensor* weight) {
+            return ggml_mul(gctx, ggml_rms_norm(gctx, t, p.eps), weight);
+        };
+        auto const rope = [&](ggml_tensor* t) {
+            return ggml_rope_ext(gctx, t, pos, nullptr, int(head_size), GGML_ROPE_TYPE_NEOX, p.n_ctx_orig,
+                p.freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        };
+        ggml_tensor* const attn_norm = norm(x, W("attn_norm"));
+        ggml_tensor* q = ggml_mul_mat(gctx, W("attn_q."), attn_norm);
+        ggml_tensor* k = ggml_mul_mat(gctx, W("attn_k."), attn_norm);
+        ggml_tensor* v = ggml_mul_mat(gctx, W("attn_v."), attn_norm);
+        q = rope(norm(ggml_reshape_3d(gctx, q, head_size, n_head, 1), W("attn_q_norm")));
+        k = rope(norm(ggml_reshape_3d(gctx, k, head_size, n_head_kv, 1), W("attn_k_norm")));
+        v = ggml_reshape_3d(gctx, v, head_size, n_head_kv, 1);
+        // the KV cache's cpy_k and cpy_v: the token's row into its cell
+        ggml_tensor* const set_k = ggml_set_rows(gctx, k_cache, ggml_reshape_2d(gctx, k, kv_width, 1), idx);
+        ggml_tensor* const set_v = ggml_set_rows(gctx, v_cache, ggml_reshape_2d(gctx, v, kv_width, 1), idx);
+        // get_k/get_v's views of the cells, permuted as build_attn_mha does
+        auto const cells = [&](ggml_tensor* c) {
+            ggml_tensor* const view = ggml_view_4d(gctx, c, head_size, n_head_kv, kv_size, 1,
+                ggml_row_size(c->type, head_size), c->nb[1], c->nb[2], 0);
+            return ggml_permute(gctx, view, 0, 2, 1, 3);
+        };
+        ggml_tensor* const qv = ggml_permute(gctx,
+            ggml_view_4d(gctx, q, head_size, n_head, 1, 1, q->nb[1], q->nb[2], q->nb[2], 0), 0, 2, 1, 3);
+        ggml_tensor* const fa = ggml_flash_attn_ext(gctx, qv, cells(k_cache), cells(v_cache), mask,
+            1.0f / std::sqrt(float(head_size)), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_n_kv_max(fa, 0);
+        ggml_prec_set_acc(fa, GGML_PREC_F32);
+        ggml_tensor* const attn = ggml_reshape_2d(gctx, fa, head_size * n_head, 1);
+        ggml_tensor* attn_out = ggml_mul_mat(gctx, W("attn_output"), attn);
+        ggml_tensor* inp_sa = x;
+        if (last_layer)
+        {
+            // the last layer keeps the rows of the outputs
+            attn_out = ggml_get_rows(gctx, attn_out, out_ids);
+            inp_sa = ggml_get_rows(gctx, inp_sa, out_ids);
+        }
+        ggml_tensor* const ffn_inp = ggml_add(gctx, attn_out, inp_sa);
+        ggml_tensor* const ffn_norm = norm(ffn_inp, W("ffn_norm"));
+        ggml_tensor* const swiglu = ggml_swiglu_split(gctx, ggml_mul_mat(gctx, W("ffn_gate"), ffn_norm),
+            ggml_mul_mat(gctx, W("ffn_up"), ffn_norm));
+        ggml_tensor* const ffn_out = ggml_mul_mat(gctx, W("ffn_down"), swiglu);
+        ggml_tensor* const l_out = ggml_add(gctx, ffn_out, ffn_inp);
+        ggml_tensor* const results[] = {attn_norm, q, k, attn, attn_out, ffn_inp, ffn_out, l_out};
+
+        ggml_cgraph* const graph = ggml_new_graph(gctx);
+        // the cache is written before attention reads it (llama.cpp
+        // expands the copies first, too)
+        ggml_build_forward_expand(graph, set_k);
+        ggml_build_forward_expand(graph, set_v);
+        for (auto* r : results)
+            ggml_set_output(r);
+        ggml_build_forward_expand(graph, l_out);
+        ggml_gallocr_t const galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        if (!ggml_gallocr_alloc_graph(galloc, graph))
+            throw std::runtime_error("can't allocate the layer's graph");
+
+        // a step is one split: the backend takes every operation
+        layer_outputs out;
+        for (int i = 0; i != ggml_graph_n_nodes(graph); ++i)
+        {
+            ggml_tensor* const node = ggml_graph_node(graph, i);
+            if (node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW ||
+                node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE)
+                continue;
+            ++out.nodes;
+            if (!ggml_backend_supports_op(backend, node))
+                throw std::runtime_error(std::string("the backend declines ") + ggml_op_desc(node) + " " +
+                    node->name);
+        }
+        auto const t0 = std::chrono::steady_clock::now();
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("the layer's graph failed");
+        out.seconds = seconds_since(t0);
+        for (auto* r : results)
+        {
+            out.results.emplace_back(ggml_nelements(r));
+            ggml_backend_tensor_get(r, out.results.back().data(), 0, ggml_nbytes(r));
+        }
+        out.k_cache.resize(kv_width * kv_size);
+        out.v_cache.resize(kv_width * kv_size);
+        ggml_backend_tensor_get(k_cache, out.k_cache.data(), 0, ggml_nbytes(k_cache));
+        ggml_backend_tensor_get(v_cache, out.v_cache.data(), 0, ggml_nbytes(v_cache));
+
+        ggml_gallocr_free(galloc);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(ibuf);
+        ggml_free(ictx);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+        return out;
+    }
+
+    std::vector<float> to_float(std::vector<ggml_fp16_t> const& v, std::size_t from, std::size_t n)
+    {
+        std::vector<float> f(n);
+        for (std::size_t i = 0; i != n; ++i)
+            f[i] = ggml_fp16_to_fp32(v[from + i]);
+        return f;
+    }
+
+    // A view of whole tiles of columns: an ADD of columns 2560 to 5119 of a
+    // [9728, 1] activation (the tile at page 80, of bank 0) runs on the
+    // backend; columns 32 to 2591 (page 1) can't be addressed and are
+    // declined
+    bool test_views(ggml_backend_t tensix)
+    {
+        ggml_init_params const ip = {8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true};
+        ggml_context* const ctx = ggml_init(ip);
+        ggml_tensor* const a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 9728, 1);
+        ggml_tensor* const b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2560, 1);
+        ggml_backend_buffer_t const buf = ggml_backend_alloc_ctx_tensors(ctx, tensix);
+        std::vector<float> av(9728), bv(2560);
+        std::mt19937 gen(3);
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        for (auto& v : av)
+            v = normal(gen);
+        for (auto& v : bv)
+            v = normal(gen);
+        ggml_backend_tensor_set(a, av.data(), 0, ggml_nbytes(a));
+        ggml_backend_tensor_set(b, bv.data(), 0, ggml_nbytes(b));
+
+        ggml_tensor* const aligned = ggml_add(ctx, ggml_view_2d(ctx, a, 2560, 1, a->nb[1], 2560 * sizeof(float)), b);
+        ggml_tensor* const unaligned = ggml_add(ctx, ggml_view_2d(ctx, a, 2560, 1, a->nb[1], 32 * sizeof(float)), b);
+        bool const declined = !ggml_backend_supports_op(tensix, unaligned);
+        bool const supported = ggml_backend_supports_op(tensix, aligned);
+        ggml_cgraph* const graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, aligned);
+        ggml_gallocr_t const galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(tensix));
+        error e{1, 1};
+        if (supported && ggml_gallocr_alloc_graph(galloc, graph) &&
+            ggml_backend_graph_compute(tensix, graph) == GGML_STATUS_SUCCESS)
+        {
+            std::vector<float> out(2560), ref(2560);
+            ggml_backend_tensor_get(aligned, out.data(), 0, ggml_nbytes(aligned));
+            for (std::size_t i = 0; i != ref.size(); ++i)
+                ref[i] = layout::from_bf16(layout::to_bf16(av[2560 + i])) + layout::from_bf16(layout::to_bf16(bv[i]));
+            e = error_of(out, ref);
+        }
+        // the add in bfloat16: half an ulp of bfloat16 on the sum
+        bool const ok = declined && supported && e.norm <= 0.004;
+        std::printf("views: ADD of the columns at page 80 %s (vs the host: %s), at page 1 %s: %s\n",
+            supported ? "supported" : "DECLINED", str(e).c_str(), declined ? "declined" : "SUPPORTED",
+            ok ? "pass" : "FAIL");
+        ggml_gallocr_free(galloc);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return ok;
+    }
+
+    bool test_layer(std::string const& file, std::vector<int> const& layers, std::vector<int> const& lengths)
+    {
+        ggml_context* meta = nullptr;
+        gguf_init_params const gip = {true, &meta};
+        gguf_context* const g = gguf_init_from_file(file.c_str(), gip);
+        if (g == nullptr)
+            throw std::runtime_error("can't read " + file);
+        layer_params const p = read_layer_params(g);
+        int const n_layer = int(gguf_get_val_u32(g, gguf_find_key(g, "qwen3.block_count")));
+
+        ggml_backend_t const tensix = ggml_backend_tensix_init();
+        ggml_backend_t const cpu = cpu_backend();
+        if (tensix == nullptr || cpu == nullptr)
+            throw std::runtime_error("no Tensix or CPU backend");
+        std::printf("Tensix device: %s\n", ggml_backend_dev_description(ggml_backend_get_device(tensix)));
+        std::printf("eps %g, rope base %g, %d layers\n", double(p.eps), double(p.freq_base), n_layer);
+
+        char const* const names[] = {"attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm",
+            "attn_k_norm", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down"};
+        bool ok = true;
+        std::mt19937 gen(2);
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        // the cache holds bfloat16 values on the card: a history that
+        // float16 and bfloat16 both hold exactly is the same on both
+        auto const history = [&] {
+            return ggml_fp32_to_fp16(layout::from_bf16(layout::to_bf16(normal(gen))));
+        };
+        for (int layer : layers)
+        {
+            std::vector<weight> weights;
+            for (char const* name : names)
+                weights.push_back(read_weight(g, meta, file, "blk." + std::to_string(layer) + "." + name + ".weight"));
+            for (int length : lengths)
+            {
+                if (length < 1 || length > kv_size)
+                    throw std::runtime_error("lengths from 1 to 512");
+                layer_inputs in;
+                in.length = length;
+                in.x.resize(weights[0].k);
+                for (auto& v : in.x)
+                    v = normal(gen);
+                in.k_cache.assign(kv_width * kv_size, ggml_fp32_to_fp16(0.0f));
+                in.v_cache = in.k_cache;
+                for (std::int64_t i = 0; i != (length - 1) * kv_width; ++i)
+                {
+                    in.k_cache[i] = history();
+                    in.v_cache[i] = history();
+                }
+                bool const last = layer == n_layer - 1;
+                layer_outputs const ref = run_layer(cpu, weights, p, in, last);
+                layer_outputs const out = run_layer(tensix, weights, p, in, last);
+                std::printf("\n== layer %d, %d cells: %d operations in one graph on the Tensix backend, %.1f s "
+                            "(CPU %.3f s)\n",
+                    layer, length, out.nodes, out.seconds, ref.seconds);
+                for (std::size_t i = 0; i != std::size(layer_results); ++i)
+                {
+                    error const e = error_of(out.results[i], ref.results[i]);
+                    bool const pass = e.norm <= layer_results[i].tolerance;
+                    ok = ok && pass;
+                    std::printf("  %-10s %s (tolerance %.2f %%): %s\n", layer_results[i].name, str(e).c_str(),
+                        100 * layer_results[i].tolerance, pass ? "pass" : "FAIL");
+                }
+                // the token's cell against the CPU's, every other cell as written
+                std::size_t const row = std::size_t(length - 1) * kv_width;
+                for (auto [name, o, r, written] : {std::tuple{"K", &out.k_cache, &ref.k_cache, &in.k_cache},
+                         std::tuple{"V", &out.v_cache, &ref.v_cache, &in.v_cache}})
+                {
+                    error const e = error_of(to_float(*o, row, kv_width), to_float(*r, row, kv_width));
+                    std::size_t changed = 0;
+                    for (std::size_t i = 0; i != o->size(); ++i)
+                        changed += (i < row || i >= row + kv_width) && (*o)[i] != (*written)[i];
+                    // K is Kcur; V is the product alone (10a), both stored in bfloat16
+                    bool const pass = e.norm <= (*name == 'K' ? 0.0225 : 0.0145) && changed == 0;
+                    ok = ok && pass;
+                    std::printf("  cache %s: the token's cell %s, %zu other values changed: %s\n", name,
+                        str(e).c_str(), changed, pass ? "pass" : "FAIL");
+                }
+            }
+        }
+        ok = test_views(tensix) && ok;
         ggml_backend_free(tensix);
         gguf_free(g);
         ggml_free(meta);
@@ -329,11 +737,14 @@ namespace {
         if (m.model == nullptr)
             throw std::runtime_error("can't load " + file);
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = 256;
+        cp.n_ctx = 512;
         cp.n_batch = 32;
         cp.n_ubatch = 32;    // the recordings take up to 32 rows
-        cp.offload_kqv = false;    // the KV cache and attention on the CPU (12b.1)
-        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        // the KV cache on the backend, in sdpa_decode's tiles; decode
+        // attention there too (flash attention, as tt-llama.cpp's), and on
+        // the CPU for the reference
+        cp.offload_kqv = true;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.n_threads = cp.n_threads_batch = 8;
         m.ctx = llama_init_from_model(m.model, cp);
         if (m.ctx == nullptr)
@@ -380,8 +791,43 @@ namespace {
         return n > 0 ? std::string(buf, n) : std::string();
     }
 
+    // The scheduler's splits of the graphs computed, from its debug output
+    // (GGML_SCHED_DEBUG=1, printed when a graph is assigned to backends;
+    // LLAMA_GRAPH_REUSE_DISABLE=1 makes that happen at every step)
+    struct split_counter
+    {
+        int splits = 0, on_tensix = 0;
+        std::string backends;    // the splits' backends in order
+    };
+    split_counter splits;
+
+    void count_splits(ggml_log_level level, char const* text, void*)
+    {
+        // continuations belong to the message before them
+        static ggml_log_level last = GGML_LOG_LEVEL_INFO;
+        if (level != GGML_LOG_LEVEL_CONT)
+            last = level;
+        if (char const* const at = std::strstr(text, "## SPLIT #"))
+        {
+            ++splits.splits;
+            // "## SPLIT #n: BACKEND # k inputs"
+            if (char const* const colon = std::strchr(at, ':'))
+            {
+                std::string name(colon + 2);
+                name = name.substr(0, name.find(' '));
+                splits.on_tensix += name == "Tensix";
+                splits.backends += (splits.backends.empty() ? "" : ", ") + name;
+            }
+        }
+        if (last != GGML_LOG_LEVEL_DEBUG)
+            std::fputs(text, stderr);
+    }
+
     bool test_model(std::string const& file, std::string const& prompt, int n_tokens, int layers_on_device)
     {
+        setenv("GGML_SCHED_DEBUG", "1", 1);
+        setenv("LLAMA_GRAPH_REUSE_DISABLE", "1", 1);
+        llama_log_set(count_splits, nullptr);
         llama_backend_init();
         model_run cpu, tensix;
         open(cpu, file, false, 0);
@@ -405,13 +851,15 @@ namespace {
         tokens.resize(n);
         std::printf("prompt \"%s\": %d tokens\n", prompt.c_str(), n);
 
-        bool same_tokens = true;
+        bool same_tokens = true, one_split = true;
         std::vector<llama_token> in_cpu = tokens, in_tensix = tokens;
         for (int step = 0; step <= n_tokens; ++step)
         {
             double t_cpu = 0, t_tensix = 0;
             auto const l_cpu = decode(cpu, in_cpu, &t_cpu);
+            splits = {};
             auto const l_tensix = decode(tensix, in_tensix, &t_tensix);
+            split_counter const step_splits = splits;
             auto const top_cpu = top(l_cpu, 5);
             auto const top_tensix = top(l_tensix, 5);
             int overlap = 0;
@@ -422,7 +870,16 @@ namespace {
             std::printf("logits vs the CPU's: %s; top token %d \"%s\" (CPU: %d \"%s\"), top-5 overlap %d of 5\n",
                 str(error_of(l_tensix, l_cpu)).c_str(), top_tensix[0], piece(tensix.model, top_tensix[0]).c_str(),
                 top_cpu[0], piece(cpu.model, top_cpu[0]).c_str(), overlap);
+            std::printf("splits of the step on the Tensix side: %d (%s)\n", step_splits.splits,
+                step_splits.backends.c_str());
             same_tokens = same_tokens && top_tensix[0] == top_cpu[0];
+            // a decoding step (one token) is one split on the backend, with
+            // the embedding and the output layer on the CPU around it
+            if (step > 0 && step_splits.on_tensix != 1)
+            {
+                std::printf("a decoding step must be one split on the Tensix backend: FAIL\n");
+                one_split = false;
+            }
             in_cpu = {top_cpu[0]};
             in_tensix = {top_tensix[0]};
             cpu.tokens.push_back(top_cpu[0]);
@@ -436,14 +893,14 @@ namespace {
         std::printf("\nCPU:    %s%s\nTensix: %s%s\n", prompt.c_str(), text_cpu.c_str(), prompt.c_str(),
             text_tensix.c_str());
         llama_backend_free();
-        return same_tokens;
+        return same_tokens && one_split;
     }
 }    // namespace
 
 int main(int argc, char** argv)
 {
-    std::string gguf, model, prompt = "The capital of France is";
-    std::vector<int> layers = {0, 35}, rows = {32, 7, 1};
+    std::string gguf, model, layer, prompt = "The capital of France is";
+    std::vector<int> layers = {0, 35}, rows = {32, 7, 1}, lengths = {1, 33, 50, 300};
     int tokens = 1, layers_on_device = -1;    // all
     for (int i = 1; i + 1 < argc; i += 2)
     {
@@ -452,6 +909,10 @@ int main(int argc, char** argv)
             gguf = v;
         else if (a == "--model")
             model = v;
+        else if (a == "--layer")
+            layer = v;
+        else if (a == "--lengths")
+            lengths = int_list(v);
         else if (a == "--layers")
             layers = int_list(v);
         else if (a == "--rows")
@@ -463,16 +924,18 @@ int main(int argc, char** argv)
         else if (a == "--layers-on-device")
             layers_on_device = std::stoi(v);
     }
-    if (gguf.empty() == model.empty())
+    if (int(!gguf.empty()) + int(!layer.empty()) + int(!model.empty()) != 1)
     {
         std::fprintf(stderr,
             "usage: test-tensix-replay --gguf FILE [--layers 0,35] [--rows 32,7,1]\n"
+            "       test-tensix-replay --layer FILE [--layers 0,35] [--lengths 1,33,50,300]\n"
             "       test-tensix-replay --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]\n");
         return 2;
     }
     try
     {
         bool const ok = !gguf.empty() ? test_products(gguf, layers, rows) :
+            !layer.empty()            ? test_layer(layer, layers, lengths) :
                                         test_model(model, prompt, tokens, layers_on_device);
         std::printf("\nVERDICT %s\n", ok ? "passed" : "FAILED");
         return ok ? 0 : 1;

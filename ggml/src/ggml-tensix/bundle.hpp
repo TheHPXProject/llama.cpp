@@ -4,7 +4,7 @@
 
 // A bundle: the recordings the replay engine replays for one model, in one
 // file. A tool on a host with tt-metal records the operations (the study's
-// results/step-12b1/tools/make_bundle.cpp, with the recorder of step 10a)
+// results/step-12b2/tools/make_bundle.cpp, with the recorder of step 10a)
 // and writes the bundle; the engine reads it and needs nothing of tt-metal
 // but tt_metal_replay. Header only, so that the tool writes what the engine
 // reads.
@@ -17,7 +17,13 @@
 //   - per recording, the operation and the shapes it was recorded for, the
 //     words each tensor parameter was recorded with (its address first, then
 //     its page size or shape: what a patch rewrites), and the DRAM regions of
-//     its command buffer and binaries, which must stay as they are.
+//     its command buffer and binaries, which must stay as they are;
+//   - its runtime parameters (positions: the KV cache's row), each as a
+//     linear function of the position and the input's row, which the tool
+//     measured on the program factory, so that the engine needs none of the
+//     factory's arithmetic;
+//   - named attributes the engine checks ggml's operation against (the
+//     norm's epsilon, attention's scale).
 //
 // The format: little-endian, a magic and a version, then plain fields;
 // strings and vectors with their 64-bit length first.
@@ -36,7 +42,7 @@
 namespace ggml_tensix::bundle {
 
     inline constexpr char magic[8] = {'G', 'T', 'X', 'B', 'U', 'N', 'D', 'L'};
-    inline constexpr std::uint32_t version = 1;
+    inline constexpr std::uint32_t version = 2;
 
     // Element types of the recordings' tensors
     enum class dtype : std::uint32_t
@@ -61,8 +67,48 @@ namespace ggml_tensix::bundle {
         std::vector<std::uint32_t> words;
     };
 
-    // One recording. For MUL_MAT: k x n weights, m rows of activations, the
-    // parameters "input", "weights" and "output".
+    // A runtime parameter of a recording: a named runtime argument of some
+    // kernels, whose value for a position p and an input row r is
+    //   base + per_tile * (p / 32) + per_row * (p % 32) + per_input_row * r
+    struct runtime_parameter
+    {
+        std::string name;
+        std::int64_t base = 0, per_tile = 0, per_row = 0, per_input_row = 0;
+
+        std::uint32_t value(std::uint64_t position, std::uint64_t input_row) const noexcept
+        {
+            return static_cast<std::uint32_t>(base + per_tile * std::int64_t(position / 32) +
+                per_row * std::int64_t(position % 32) + per_input_row * std::int64_t(input_row));
+        }
+    };
+
+    // A value the recording was made with that ggml's operation must have
+    struct attribute
+    {
+        std::string name;
+        double value = 0;
+    };
+
+    // One recording. op is ggml's name of the operation it serves; shape the
+    // 4-D shape (TT-NN's order) of the tensor that picks it:
+    //   MUL_MAT         k x n weights, m rows of activations; "input",
+    //                   "weights", "output"
+    //   RMS_NORM        [1, heads, 32, width], the weight fused; "input",
+    //                   "weight", "output"; attribute eps
+    //   ROPE            [1, heads, 32, 128], cos and sin of each row's
+    //                   position as data; "input", "cos", "sin", "output"
+    //   GLU             [1, 1, 32, width], silu(in0) * in1; "in0", "in1", "out"
+    //   ADD             [1, 1, 32, width]; "in0", "in1", "out"
+    //   CPY             [1, 1, 32, width], a copy; "in0", "out"
+    //   TRANSPOSE       [1, 32, 32, 128], dimensions 1 and 2 swapped;
+    //                   "input", "output"
+    //   SET_ROWS        the cache [1, kv heads, capacity, head size], a row of
+    //                   the input [1, kv heads, 32, head size] into it;
+    //                   "input", "cache"; runtime parameters of the position
+    //   FLASH_ATTN_EXT  the caches [1, kv heads, capacity, head size], decode
+    //                   attention of q [1, 1, heads, head size] up to the
+    //                   position in "cur_pos"; "q", "k", "v", "cur_pos",
+    //                   "out"; attributes scale, exp_approx
     struct recording
     {
         std::string op;      // ggml's name of the operation, "MUL_MAT"
@@ -72,6 +118,20 @@ namespace ggml_tensix::bundle {
         std::vector<parameter> parameters;
         std::vector<region> reserved;    // its command buffer and binaries
         std::string image;               // the file of CommandList::save()
+        std::vector<std::uint32_t> shape;
+        std::vector<runtime_parameter> runtime;
+        std::vector<attribute> attributes;
+
+        // the attribute's value, or fallback if the recording hasn't it
+        double attribute_or(char const* attribute_name, double fallback) const
+        {
+            for (auto const& a : attributes)
+            {
+                if (a.name == attribute_name)
+                    return a.value;
+            }
+            return fallback;
+        }
     };
 
     struct contents
@@ -86,8 +146,12 @@ namespace ggml_tensix::bundle {
         // the overloads for the structs first, so that the templates'
         // calls for vector elements find them
         void put(std::ostream& out, parameter const& p);
+        void put(std::ostream& out, runtime_parameter const& p);
+        void put(std::ostream& out, attribute const& a);
         void put(std::ostream& out, recording const& r);
         void get(std::istream& in, parameter& p);
+        void get(std::istream& in, runtime_parameter& p);
+        void get(std::istream& in, attribute& a);
         void get(std::istream& in, recording& r);
 
         template <typename T>
@@ -114,6 +178,19 @@ namespace ggml_tensix::bundle {
             put(out, p.name);
             put(out, p.words);
         }
+        inline void put(std::ostream& out, runtime_parameter const& p)
+        {
+            put(out, p.name);
+            put(out, p.base);
+            put(out, p.per_tile);
+            put(out, p.per_row);
+            put(out, p.per_input_row);
+        }
+        inline void put(std::ostream& out, attribute const& a)
+        {
+            put(out, a.name);
+            put(out, a.value);
+        }
         inline void put(std::ostream& out, recording const& r)
         {
             put(out, r.op);
@@ -127,6 +204,9 @@ namespace ggml_tensix::bundle {
             put(out, r.parameters);
             put(out, r.reserved);
             put(out, r.image);
+            put(out, r.shape);
+            put(out, r.runtime);
+            put(out, r.attributes);
         }
 
         template <typename T>
@@ -159,6 +239,19 @@ namespace ggml_tensix::bundle {
             get(in, p.name);
             get(in, p.words);
         }
+        inline void get(std::istream& in, runtime_parameter& p)
+        {
+            get(in, p.name);
+            get(in, p.base);
+            get(in, p.per_tile);
+            get(in, p.per_row);
+            get(in, p.per_input_row);
+        }
+        inline void get(std::istream& in, attribute& a)
+        {
+            get(in, a.name);
+            get(in, a.value);
+        }
         inline void get(std::istream& in, recording& r)
         {
             get(in, r.op);
@@ -172,6 +265,9 @@ namespace ggml_tensix::bundle {
             get(in, r.parameters);
             get(in, r.reserved);
             get(in, r.image);
+            get(in, r.shape);
+            get(in, r.runtime);
+            get(in, r.attributes);
         }
     }    // namespace detail
 
