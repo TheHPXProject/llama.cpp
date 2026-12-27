@@ -37,7 +37,8 @@
 //       and then with all layers and the KV cache on the backend (the output
 //       layer's weights on the CPU), flash attention on in both; the last
 //       position's logits compared, then N tokens decoded greedily by both.
-//       The scheduler's splits of each step are counted (GGML_SCHED_DEBUG=1).
+//       The scheduler's splits of each step are counted (GGML_SCHED_DEBUG=1),
+//       and it is printed where its time goes (GGML_TENSIX_TIMES=1).
 //       The model has to fit into the CPU's memory for the first half. Where
 //       it doesn't, as on a node of the card, --reference takes the results
 //       of the CPU from a file that --write-reference has written on another
@@ -824,6 +825,85 @@ namespace {
     };
     split_counter splits;
 
+    // Where the time of a step on the backend goes, from the backend's debug
+    // output (GGML_TENSIX_TIMES=1). Each line comes when what it tells of has
+    // ended, so the time of its arrival is that moment.
+    struct step_times
+    {
+        struct sum
+        {
+            int n = 0;
+            double ms = 0, bytes = 0;    // of the tensors: tiles take more
+
+            void add(double ms_, double bytes_ = 0)
+            {
+                ++n;
+                ms += ms_;
+                bytes += bytes_;
+            }
+        };
+        std::chrono::steady_clock::time_point begin, last_end;    // of the step, of the last graph
+        double before = 0;                                        // ms from begin to the first graph
+        sum graphs, waits, engine_reads;                          // the last two are within the graphs
+        sum reads, writes, after;                                 // copies outside the graphs, after: since the last
+
+        static double ms(std::chrono::steady_clock::duration d)
+        {
+            return std::chrono::duration<double, std::milli>(d).count();
+        }
+
+        void add(char const* line)
+        {
+            auto const now = std::chrono::steady_clock::now();
+            int nodes = 0;
+            double t = 0, bytes = 0;
+            if (std::sscanf(line, "ggml-tensix: graph of %d nodes in %lf", &nodes, &t) == 2)
+            {
+                if (graphs.n == 0)
+                    before = ms(now - begin) - t;
+                graphs.add(t);
+                last_end = now;
+                after = {};
+            }
+            else if (std::sscanf(line, "ggml-tensix: engine waited %lf", &t) == 1)
+                waits.add(t);
+            else if (std::sscanf(line, "ggml-tensix: engine read %lf bytes in %lf", &bytes, &t) == 2)
+                engine_reads.add(t, bytes);
+            else if (std::sscanf(line, "ggml-tensix: read %lf bytes in %lf", &bytes, &t) == 2)
+            {
+                reads.add(t, bytes);
+                after.add(t, bytes);
+            }
+            else if (std::sscanf(line, "ggml-tensix: wrote %lf bytes in %lf", &bytes, &t) == 2)
+            {
+                writes.add(t, bytes);
+                after.add(t, bytes);
+            }
+        }
+
+        // total: of the whole step, which has just ended
+        void print(double total) const
+        {
+            if (graphs.n == 0)
+                return;
+            double const until_end = ms(last_end - begin);
+            // "before" has the building of the graph in it, which this test
+            // does for each step (LLAMA_GRAPH_REUSE_DISABLE). The rest of the
+            // graphs' time: preparing and writing the commands, waiting for
+            // space in the queue, and operations that the engine runs on the
+            // CPU.
+            std::printf("times in ms: %.1f before the backend's first graph, %.1f in its %d graphs, %.1f between them, "
+                        "%.1f after the last\n",
+                before, graphs.ms, graphs.n, std::max(until_end - before - graphs.ms, 0.0), total - until_end);
+            std::printf("  in the graphs: %d waits for the card %.1f, %d values read %.1f, the rest %.1f\n", waits.n,
+                waits.ms, engine_reads.n, engine_reads.ms, graphs.ms - waits.ms - engine_reads.ms);
+            std::printf("  outside of them: %d tensors read %.1f (%.0f bytes), %d written %.1f (%.0f bytes); of that "
+                        "after the last graph %.1f\n",
+                reads.n, reads.ms, reads.bytes, writes.n, writes.ms, writes.bytes, after.ms);
+        }
+    };
+    step_times times;
+
     void count_splits(ggml_log_level level, char const* text, void*)
     {
         // continuations belong to the message before them
@@ -842,6 +922,8 @@ namespace {
                 splits.backends += (splits.backends.empty() ? "" : ", ") + name;
             }
         }
+        if (level == GGML_LOG_LEVEL_DEBUG)
+            times.add(text);
         if (last != GGML_LOG_LEVEL_DEBUG)
             std::fputs(text, stderr);
     }
@@ -1051,8 +1133,11 @@ namespace {
             auto const& [t_cpu, l_cpu] = ref.steps[step];
             double t_tensix = 0;
             splits = {};
+            times = {};
+            times.begin = std::chrono::steady_clock::now();
             auto const l_tensix = decode(tensix, in, &t_tensix);
             split_counter const step_splits = splits;
+            step_times const step_times_ = times;
             auto const top_cpu = top(l_cpu, 5);
             auto const top_tensix = top(l_tensix, 5);
             std::string const piece_cpu = piece(tensix.model, top_cpu[0]);
@@ -1067,6 +1152,7 @@ namespace {
                 piece_cpu.c_str(), overlap);
             std::printf("splits of the step on the Tensix side: %d (%s)\n", step_splits.splits,
                 step_splits.backends.c_str());
+            step_times_.print(t_tensix * 1000);
             same_tokens = same_tokens && top_tensix[0] == top_cpu[0];
             // a decoding step (one token) is one split on the backend, with
             // the embedding and the output layer on the CPU around it
@@ -1089,6 +1175,7 @@ namespace {
         std::string const& written, std::string const& given)
     {
         setenv("GGML_SCHED_DEBUG", "1", 1);
+        setenv("GGML_TENSIX_TIMES", "1", 1);
         setenv("LLAMA_GRAPH_REUSE_DISABLE", "1", 1);
         llama_log_set(count_splits, nullptr);
         // first, a mistake in the file's name shows before anything is set up

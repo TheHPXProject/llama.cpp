@@ -97,6 +97,7 @@
 #include "chip.hpp"
 #include "layout.hpp"
 #include "memory.hpp"
+#include "times.hpp"
 
 #include "command_list.hpp"    // tt_metal_replay
 
@@ -492,9 +493,12 @@ namespace ggml_tensix {
                     throw std::runtime_error(broken_message);
                 if (!pending_)
                     return;
+                stopwatch const watch;
                 use_queue([&] { cq_->wait_for_marker(cq_->record_marker(device_, workers_)); });
                 chip_->note_state(cq_->state(), workers_);
                 pending_ = false;
+                if (log_times())
+                    GGML_LOG_DEBUG("ggml-tensix: engine waited %.3f ms\n", watch.ms());
             }
 
         private:
@@ -1007,7 +1011,11 @@ namespace ggml_tensix {
             std::vector<T> read_values(ggml_tensor const* t, std::size_t n) const
             {
                 std::vector<T> v(n);
+                stopwatch const watch;
                 read(v.data(), address_of(t->data), n * sizeof(T));
+                if (log_times())
+                    GGML_LOG_DEBUG("ggml-tensix: engine read %zu bytes in %.3f ms (%s)\n", n * sizeof(T), watch.ms(),
+                        t->name);
                 return v;
             }
 

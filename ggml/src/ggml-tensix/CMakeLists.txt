@@ -18,6 +18,7 @@
 ggml_add_backend_library(ggml-tensix
                          ggml-tensix.cpp
                          memory.hpp
+                         times.hpp
                          emulated.cpp
                         )
 

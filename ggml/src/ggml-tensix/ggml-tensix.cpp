@@ -18,6 +18,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "memory.hpp"
+#include "times.hpp"
 
 #include <cstdlib>
 #include <exception>
@@ -30,7 +31,9 @@ namespace {
 
     using ggml_tensix::address_of;
     using ggml_tensix::device_address;
+    using ggml_tensix::log_times;
     using ggml_tensix::pointer_to;
+    using ggml_tensix::stopwatch;
 
     ///////////////////////////////////////////////////////////////////////////
     // The device's context: the engine, made on first use and kept for the
@@ -95,13 +98,19 @@ namespace {
     void buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
         void const* data, size_t offset, size_t size)
     {
+        stopwatch const watch;
         engine_of(buffer).write_tensor(tensor, data, offset, size);
+        if (log_times())
+            GGML_LOG_DEBUG("ggml-tensix: wrote %zu bytes in %.3f ms (%s)\n", size, watch.ms(), tensor->name);
     }
 
     void buffer_get_tensor(ggml_backend_buffer_t buffer,
         ggml_tensor const* tensor, void* data, size_t offset, size_t size)
     {
+        stopwatch const watch;
         engine_of(buffer).read_tensor(tensor, data, offset, size);
+        if (log_times())
+            GGML_LOG_DEBUG("ggml-tensix: read %zu bytes in %.3f ms (%s)\n", size, watch.ms(), tensor->name);
     }
 
     void buffer_clear(ggml_backend_buffer_t buffer, uint8_t value)
@@ -231,6 +240,7 @@ namespace {
             }
             return GGML_STATUS_FAILED;
         };
+        stopwatch const watch;
         try
         {
             for (int i = 0; i < graph->n_nodes;)
@@ -250,6 +260,8 @@ namespace {
                 i += engine->start(graph, i);
             }
             engine->finish();
+            if (log_times())
+                GGML_LOG_DEBUG("ggml-tensix: graph of %d nodes in %.3f ms\n", graph->n_nodes, watch.ms());
         }
         catch (std::exception const& e)
         {
