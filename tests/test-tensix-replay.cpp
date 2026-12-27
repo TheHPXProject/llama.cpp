@@ -388,6 +388,13 @@ namespace {
         auto const t_load = std::chrono::steady_clock::now();
         open(tensix, file, true, layers_on_device);
         std::printf("loaded the model onto the Tensix backend in %.1f s\n", seconds_since(t_load));
+        // the weights must really be in the card's memory, not on the CPU
+        std::size_t free = 0, total = 0;
+        ggml_backend_dev_memory(ggml_backend_dev_by_name("Tensix"), &free, &total);
+        std::printf("Tensix memory in use: %.2f GiB of %.2f GiB\n", double(total - free) / double(1ull << 30),
+            double(total) / double(1ull << 30));
+        if (total - free < (std::size_t(1) << 30))
+            throw std::runtime_error("the model's weights aren't on the Tensix backend");
 
         llama_vocab const* const vocab = llama_model_get_vocab(cpu.model);
         std::vector<llama_token> tokens(prompt.size() + 8);

@@ -32,12 +32,12 @@
 // reach into the next.
 //
 // The layouts (decision 1 of the plan; layout.hpp):
-//   weights      the 2-D weights of the recorded shapes, in buffers that
-//                llama.cpp marks as weights: bfloat8_b tiles of the K x N
+//   weights      the 2-D weights of the recorded shapes, in buffers other
+//                than ggml-alloc's for computed tensors: bfloat8_b tiles of the K x N
 //                matrix (TT-NN's in1: ggml's src0 transposed), converted
 //                from F32, F16, BF16 or Q8_0 when they are set
 //   activations  2-D F32 tensors of up to 32 rows whose rows are whole tiles,
-//                in other buffers: one row of bfloat16 tiles, the rows
+//                in buffers not marked as weights: one row of bfloat16 tiles, the rows
 //                beyond ne[1] zero (padded to 32, as recorded)
 //   raw          everything else: ggml's bytes as they are (norm weights,
 //                which the CPU reads back for the operations it runs)
@@ -333,11 +333,19 @@ namespace ggml_tensix {
                 loaded_recording const* const r = recording_for(a);
                 if (r == nullptr || !is_weight_shape(a))
                     return false;
-                // weights not in a weights buffer aren't in bfloat8_b; when
-                // llama.cpp asks before it has buffers, it means its weights
                 ggml_tensor const* const root = root_of(a);
-                if (root->buffer != nullptr &&
-                    ggml_backend_buffer_get_usage(root->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS)
+                if (root->buffer == nullptr || ggml_backend_buffer_get_size(root->buffer) == 0)
+                {
+                    // llama.cpp asking where to put its weights: a weight
+                    // in no buffer or in an empty one, with a product of 512
+                    // rows (llama-model-loader.cpp, weight_buft_supported()).
+                    // Yes: products of up to 32 rows will run here, the
+                    // others on the CPU.
+                    return b->type == GGML_TYPE_F32 && b->ne[0] == a->ne[0] &&
+                        node->type == GGML_TYPE_F32;
+                }
+                // a product with a computed tensor isn't in bfloat8_b
+                if (layout_of(root) != kind::weights)
                     return false;
                 return is_activation_shape(b) && b->ne[0] == a->ne[0] &&
                     b->ne[1] <= std::int64_t(r->recording->m) && node->type == GGML_TYPE_F32;
@@ -550,13 +558,19 @@ namespace ggml_tensix {
                 return std::size_t(t->ne[0]) * std::size_t(t->ne[1]) / layout::tile_values;
             }
 
+            // Weight shapes (1024 rows or more) and activation shapes (32
+            // rows at most) can't be mistaken for each other; what can is an
+            // activation of one row and a vector of weights (a norm's), so
+            // activations are only in buffers not marked as weights, and
+            // weights only in buffers not marked as computed (ggml-alloc's)
             kind layout_of(ggml_tensor const* root) const
             {
-                bool const weights_buffer = root->buffer != nullptr &&
-                    ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
-                if (weights_buffer && is_weight_shape(root))
+                auto const usage = root->buffer != nullptr ?
+                    ggml_backend_buffer_get_usage(root->buffer) :
+                    GGML_BACKEND_BUFFER_USAGE_ANY;
+                if (usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE && is_weight_shape(root))
                     return kind::weights;
-                if (!weights_buffer && is_activation_shape(root))
+                if (usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS && is_activation_shape(root))
                     return kind::activations;
                 return kind::raw;
             }
