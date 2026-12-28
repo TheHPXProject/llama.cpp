@@ -1298,13 +1298,20 @@ namespace {
         return name + std::to_string(llama_model_size(model)) + " bytes";
     }
 
-    std::vector<llama_token> tokenized(llama_model const* model, std::string const& prompt)
+    // n_tokens: how many are decoded after the prompt. All of them need a cell,
+    // which is checked here and not only when the cache is full
+    std::vector<llama_token> tokenized(llama_model const* model, std::string const& prompt, int n_tokens)
     {
         std::vector<llama_token> tokens(prompt.size() + 8);
         int const n = llama_tokenize(llama_model_get_vocab(model), prompt.c_str(), std::int32_t(prompt.size()),
             tokens.data(), std::int32_t(tokens.size()), true, false);
-        if (n <= 0 || std::size_t(n) >= max_context)
-            throw std::runtime_error("the prompt must have 1 to " + std::to_string(max_context - 1) + " tokens");
+        if (n <= 0)
+            throw std::runtime_error("the prompt has no tokens, or can't be tokenized");
+        if (std::size_t(n) + std::size_t(n_tokens) > max_context)
+        {
+            throw std::runtime_error("the prompt's " + std::to_string(n) + " tokens and " + std::to_string(n_tokens) +
+                " more don't fit into the cache's " + std::to_string(max_context) + " cells");
+        }
         tokens.resize(n);
         return tokens;
     }
@@ -1333,7 +1340,7 @@ namespace {
     {
         model_run cpu;
         open(cpu, file, false, 0, context_size(prompt, n_tokens));
-        reference ref{model_name(cpu.model), tokenized(cpu.model, prompt), {}};
+        reference ref{model_name(cpu.model), tokenized(cpu.model, prompt, n_tokens), {}};
         // in the same parts as on the backend, all of them in the first step
         std::vector<std::vector<llama_token>> const parts = parts_of(ref.prompt);
         double before = 0;    // of the parts before the last one
@@ -1449,7 +1456,7 @@ namespace {
             throw std::runtime_error("can't load the vocabulary of " + file);
         if (ref.model != model_name(vocabulary.model))
             throw std::runtime_error("the reference is of another model: " + ref.model);
-        if (ref.prompt != tokenized(vocabulary.model, prompt))
+        if (ref.prompt != tokenized(vocabulary.model, prompt, n_tokens))
             throw std::runtime_error("the reference is of another prompt");
         std::size_t const n_vocab = std::size_t(llama_vocab_n_tokens(llama_model_get_vocab(vocabulary.model)));
         for (auto const& s : ref.steps)
@@ -1504,9 +1511,10 @@ namespace {
             std::printf("part %d, up to cell %d: %d splits, ", int(i + 1), int((i + 1) * max_batch), splits.splits);
             times.print_line(t * 1000);
             // Nothing is asked for, so nothing as large as a layer's weights
-            // may come back from the card. (Activations may, for layers on
-            // the CPU.)
-            if (times.reads.largest >= 4.0 * (1 << 20))
+            // may come back from the card: Qwen3-4B's smallest matrices, K's
+            // and V's, have 2.7 MiB. (Activations may, for layers on the CPU:
+            // 32 rows of the widest ones have 1.2 MiB.)
+            if (times.reads.largest >= 2.0 * (1 << 20))
             {
                 std::printf("a part without results read %.0f bytes at once from the backend: FAIL\n",
                     times.reads.largest);
