@@ -48,6 +48,7 @@
 //       and then with all layers and the KV cache on the backend (the output
 //       layer too, if the bundle has it), flash attention on in both; the last
 //       position's logits compared, then N tokens decoded greedily by both.
+//       A prompt of more than 32 tokens takes a step for each 32 of them.
 //       The scheduler's splits of each step are counted (GGML_SCHED_DEBUG=1),
 //       and it is printed where its time goes (GGML_TENSIX_TIMES=1).
 //       The model has to fit into the CPU's memory for the first half. Where
@@ -1032,8 +1033,24 @@ namespace {
         return llama_sampler_init(&iface, nullptr);
     }
 
+    // The tokens of one step: the recordings take up to 32 rows. Longer
+    // prompts take several steps
+    constexpr std::size_t max_batch = 32;
+
+    // The recorded attention's cells
+    constexpr std::size_t max_context = 4096;
+
+    // The cells for a prompt and the tokens after it, not known exactly
+    // before the model is there: a token has at least one byte
+    std::uint32_t context_size(std::string const& prompt, int n_tokens)
+    {
+        std::size_t const cells = (prompt.size() + 8 + std::size_t(n_tokens) + 255) / 256 * 256;
+        return std::uint32_t(std::clamp(cells, std::size_t(512), max_context));
+    }
+
     // greedy: with llama.cpp's greedy sampler in the graph
-    void open(model_run& m, std::string const& file, bool tensix, int layers_on_device, bool greedy = false)
+    void open(model_run& m, std::string const& file, bool tensix, int layers_on_device, std::uint32_t context,
+        bool greedy = false)
     {
         llama_model_params mp = llama_model_default_params();
         static ggml_backend_dev_t tensix_devices[2] = {ggml_backend_dev_by_name("Tensix"), nullptr};
@@ -1045,9 +1062,9 @@ namespace {
         if (m.model == nullptr)
             throw std::runtime_error("can't load " + file);
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = 512;
-        cp.n_batch = 32;
-        cp.n_ubatch = 32;    // the recordings take up to 32 rows
+        cp.n_ctx = context;
+        cp.n_batch = max_batch;
+        cp.n_ubatch = max_batch;
         // the KV cache on the backend, in sdpa_decode's tiles; decode
         // attention there too (flash attention, as tt-llama.cpp's), and on
         // the CPU for the reference
@@ -1076,8 +1093,10 @@ namespace {
 
     // decodes tokens, returns the last position's logits; the time is that of
     // the whole step, with the batch made. With a sampler in the graph the
-    // logits stay where they are: returns the one token it has taken.
-    std::vector<float> decode(model_run& m, std::vector<llama_token> const& tokens, double* seconds)
+    // logits stay where they are: returns the one token it has taken. Without
+    // output (a part of a prompt before the last one) returns nothing.
+    std::vector<float> decode(model_run& m, std::vector<llama_token> const& tokens, double* seconds,
+        bool output = true)
     {
         auto const t0 = std::chrono::steady_clock::now();
         llama_batch_ext_clear(m.batch);
@@ -1086,12 +1105,14 @@ namespace {
             std::int32_t const idx = llama_batch_ext_add_token(m.batch, 0, tokens[i]);
             llama_pos const pos = m.pos++;
             if (idx < 0 || !llama_batch_ext_set_pos(m.batch, idx, &pos) ||
-                !llama_batch_ext_set_output_logits(m.batch, idx, i + 1 == tokens.size()))
+                !llama_batch_ext_set_output_logits(m.batch, idx, output && i + 1 == tokens.size()))
                 throw std::runtime_error("can't make the batch");
         }
         if (llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, m.batch) != 0)
             throw std::runtime_error("llama_process failed");
         *seconds = seconds_since(t0);
+        if (!output)
+            return {};
         if (m.sampler != nullptr)
         {
             llama_token const token = llama_get_sampled_token_ith(m.ctx, -1);
@@ -1102,6 +1123,15 @@ namespace {
         int const n = llama_vocab_n_tokens(llama_model_get_vocab(m.model));
         float const* const l = llama_get_logits_ith(m.ctx, -1);
         return {l, l + n};
+    }
+
+    // The parts of a prompt, a step each
+    std::vector<std::vector<llama_token>> parts_of(std::vector<llama_token> const& prompt)
+    {
+        std::vector<std::vector<llama_token>> parts;
+        for (std::size_t i = 0; i < prompt.size(); i += max_batch)
+            parts.emplace_back(prompt.begin() + i, prompt.begin() + std::min(i + max_batch, prompt.size()));
+        return parts;
     }
 
     // The k largest, always in the same order: of equal ones the first token
@@ -1195,6 +1225,14 @@ namespace {
             }
         }
 
+        // The same in one line, for the parts of a prompt
+        void print_line(double total) const
+        {
+            std::printf("%.1f ms: %.1f before the first graph, %.1f in %d graphs (waits for the card %.1f), %.1f "
+                        "for the rest\n",
+                total, before, graphs.ms, graphs.n, waits.ms, total - before - graphs.ms);
+        }
+
         // total: of the whole step, which has just ended
         void print(double total) const
         {
@@ -1264,8 +1302,8 @@ namespace {
         std::vector<llama_token> tokens(prompt.size() + 8);
         int const n = llama_tokenize(llama_model_get_vocab(model), prompt.c_str(), std::int32_t(prompt.size()),
             tokens.data(), std::int32_t(tokens.size()), true, false);
-        if (n <= 0 || n > 32)
-            throw std::runtime_error("the prompt must have 1 to 32 tokens");
+        if (n <= 0 || std::size_t(n) >= max_context)
+            throw std::runtime_error("the prompt must have 1 to " + std::to_string(max_context - 1) + " tokens");
         tokens.resize(n);
         return tokens;
     }
@@ -1293,13 +1331,23 @@ namespace {
     reference make_reference(std::string const& file, std::string const& prompt, int n_tokens)
     {
         model_run cpu;
-        open(cpu, file, false, 0);
+        open(cpu, file, false, 0, context_size(prompt, n_tokens));
         reference ref{model_name(cpu.model), tokenized(cpu.model, prompt), {}};
-        std::vector<llama_token> in = ref.prompt;
+        // in the same parts as on the backend, all of them in the first step
+        std::vector<std::vector<llama_token>> const parts = parts_of(ref.prompt);
+        double before = 0;    // of the parts before the last one
+        for (std::size_t i = 0; i + 1 != parts.size(); ++i)
+        {
+            double t = 0;
+            decode(cpu, parts[i], &t, false);
+            before += t;
+        }
+        std::vector<llama_token> in = parts.back();
         for (int i = 0; i <= n_tokens; ++i)
         {
             reference::step s;
             s.logits = decode(cpu, in, &s.seconds);
+            s.seconds += std::exchange(before, 0);
             refuse_nan(s.logits, "the CPU's results");
             in = {top(s.logits, 1)[0]};
             ref.steps.push_back(std::move(s));
@@ -1365,7 +1413,7 @@ namespace {
             throw std::runtime_error(path + " isn't a reference that --write-reference has written");
         reference ref;
         ref.model = read<std::string>(in, 1024);
-        ref.prompt = read<std::vector<llama_token>>(in, 32);
+        ref.prompt = read<std::vector<llama_token>>(in, max_context);
         while (in.peek() != std::ifstream::traits_type::eof())
         {
             if (ref.steps.size() == max_steps)
@@ -1428,7 +1476,7 @@ namespace {
 
         model_run tensix;
         auto const t_load = std::chrono::steady_clock::now();
-        open(tensix, file, true, layers_on_device, greedy);
+        open(tensix, file, true, layers_on_device, context_size(prompt, n_tokens), greedy);
         std::printf("loaded the model onto the Tensix backend in %.1f s\n", seconds_since(t_load));
         // the weights must really be in the card's memory, not on the CPU
         ggml_backend_dev_memory(dev, &free, &total);
@@ -1437,8 +1485,24 @@ namespace {
         if (total - free < (std::size_t(1) << 30))
             throw std::runtime_error("the model's weights aren't on the Tensix backend");
 
-        std::vector<llama_token> in = ref.prompt;
-        std::printf("prompt \"%s\": %d tokens\n", prompt.c_str(), int(in.size()));
+        std::printf("prompt \"%s\": %d tokens\n", prompt.c_str(), int(ref.prompt.size()));
+
+        // the parts of the prompt before the last one, which has no results
+        // to compare: a line with the times for each
+        std::vector<std::vector<llama_token>> const parts = parts_of(ref.prompt);
+        double t_parts = 0;
+        for (std::size_t i = 0; i + 1 != parts.size(); ++i)
+        {
+            double t = 0;
+            splits = {};
+            times = {};
+            times.begin = std::chrono::steady_clock::now();
+            decode(tensix, parts[i], &t, false);
+            t_parts += t;
+            std::printf("part %d, up to cell %d: %d splits, ", int(i + 1), int((i + 1) * max_batch), splits.splits);
+            times.print_line(t * 1000);
+        }
+        std::vector<llama_token> in = parts.back();
 
         bool same_tokens = true, one_split = true;
         bool logits_read = false;
@@ -1453,6 +1517,12 @@ namespace {
             auto const l_tensix = decode(tensix, in, &t_tensix);
             split_counter const step_splits = splits;
             step_times const step_times_ = times;
+            if (step == 0 && parts.size() > 1)
+            {
+                std::printf("part %d: %.3f s, the whole prompt: %.3f s in %d parts, %.0f tokens per second\n",
+                    int(parts.size()), t_tensix, t_parts + t_tensix, int(parts.size()),
+                    double(ref.prompt.size()) / (t_parts + t_tensix));
+            }
             auto const top_cpu = top(l_cpu, 5);
             auto const top_tensix = greedy ? std::vector<int>{int(l_tensix[0])} : top(l_tensix, 5);
             std::string const piece_cpu = piece(tensix.model, top_cpu[0]);
@@ -1461,7 +1531,8 @@ namespace {
             for (int t : top_tensix)
                 overlap += std::count(top_cpu.begin(), top_cpu.end(), t) != 0;
             std::printf("\n== %s: %.3f s on the Tensix backend, %.3f s on %s\n",
-                step == 0 ? "prompt" : ("token " + std::to_string(step)).c_str(), t_tensix, t_cpu, cpu);
+                step == 0 ? "prompt" : ("token " + std::to_string(step)).c_str(),
+                t_tensix + (step == 0 ? t_parts : 0.0), t_cpu, cpu);
             if (greedy)
                 std::printf("token sampled in the graph: %d \"%s\" (CPU: %d \"%s\")\n", top_tensix[0],
                     piece_tensix.c_str(), top_cpu[0], piece_cpu.c_str());
