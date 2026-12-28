@@ -102,12 +102,15 @@
 //                    stream of the cache) it runs on the host
 //   PAD, ARGMAX      llama.cpp's greedy sampler, if the bundle has them: a
 //                    row of zeros after the logits, and the token of the
-//                    first row. Another row's token is found on the host.
+//                    first row. The tokens of several rows are found by one
+//                    replay (start(graph)), or on the host if the bundle has
+//                    no recording for them.
 // The patches go through the command queue, in order with the replays, so the
 // same recording serves k and v, gate and up, and all layers within one
-// split; finish() queues a marker and waits for it: once per split, and once
-// more where a step's positions change (rope's rows and cur_pos are data the
-// queued replays may still read, written directly).
+// split; finish() queues a marker and waits for it: once per split, once more
+// where the tokens of several rows are found, and once more where a step's
+// positions change (rope's rows and cur_pos are data the queued replays may
+// still read, written directly).
 
 #include "bundle.hpp"
 #include "chip.hpp"
@@ -482,10 +485,16 @@ namespace ggml_tensix {
                 }
             }
 
-            // RMS_NORM and the MUL by its weight are one replay
+            // RMS_NORM and the MUL by its weight are one replay. An ARGMAX may
+            // find the tokens of later ones, too, which then only take theirs
             int start(ggml_cgraph const* graph, int i) override
             {
                 ggml_tensor const* const node = graph->nodes[i];
+                if (node->op == GGML_OP_ARGMAX)
+                {
+                    run_argmax(graph, i);
+                    return 1;
+                }
                 if (node->op != GGML_OP_RMS_NORM)
                 {
                     start(node);
@@ -526,8 +535,6 @@ namespace ggml_tensix {
                     return run_on_host(node);
                 case GGML_OP_PAD:
                     return run_pad(node);
-                case GGML_OP_ARGMAX:
-                    return run_argmax(node);
                 case GGML_OP_SET_ROWS:
                     if (kv_write_recorded(node))
                         return run_kv_write(node);
@@ -660,8 +667,9 @@ namespace ggml_tensix {
             // The engine's own tensors: the cos and sin rows of rope, the
             // positions attention reads (a page of bank 0 per token), the
             // transposed q and output of attention (every token's heads as
-            // rows of tiles), and the rows that PAD copies. Zero to begin
-            // with, so that the rows nothing has written are zero.
+            // rows of tiles), the rows that PAD copies, and the tokens that
+            // ARGMAX finds in several rows. Zero to begin with, so that the
+            // rows nothing has written are zero.
             void allocate_own_buffers()
             {
                 auto own = [&](std::size_t bytes) {
@@ -681,6 +689,7 @@ namespace ggml_tensix {
                 attention_out_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
                 rope_scratch_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
                 rows_in_use_ = own(extent(1, layout::bf16_tile_bytes));
+                tokens_ = own(extent(1, layout::tile * sizeof(std::int32_t)));
             }
 
             // The bytes [first, first + size) of an interleaved buffer whose
@@ -1561,6 +1570,99 @@ namespace ggml_tensix {
                     layout_of(root_of(a)) == kind::activations && node->type == GGML_TYPE_I32;
             }
 
+            // The row of the logits whose token an ARGMAX takes. None if it
+            // isn't a whole row of the first 32, which the recordings read.
+            std::optional<std::size_t> row_of_argmax(ggml_tensor const* node) const
+            {
+                ggml_tensor const* const a = node->src[0];
+                ggml_tensor const* const logits = root_of(a);
+                auto const s = activation_shape(logits);
+                std::size_t const bytes = logits->nb[1];
+                if (!s || s->cols != std::size_t(a->ne[0]) || logits->ne[0] != a->ne[0] ||
+                    offset_in_root(a) % bytes != 0 || offset_in_root(a) / bytes >= layout::tile)
+                    return std::nullopt;
+                return offset_in_root(a) / bytes;
+            }
+
+            // The tokens of the first `rows` rows of the logits into picked_,
+            // with the recording for the next power of two. Without one
+            // picked_ is empty. Waits for the queue: a step's tokens are the
+            // last it computes.
+            void pick_tokens(ggml_tensor const* logits, std::size_t rows)
+            {
+                picked_from_ = logits;
+                picked_.clear();
+                std::uint32_t recorded = 1;
+                while (recorded < rows)
+                    recorded *= 2;
+                loaded_recording* const r =
+                    find_recording("ARGMAX", {1, 1, recorded, std::uint32_t(logits->ne[0])});
+                if (r == nullptr)
+                    return;
+                // its output is one page, in bank 0, with an index for each row
+                replay_with(*r, {{"input", address_of_tensor(logits, kind::activations)},
+                                    {"output", address_of_own(tokens_)}});
+                finish();
+                stopwatch const watch;
+                picked_.resize(rows);
+                std::size_t const bytes = rows * sizeof(std::int32_t);
+                transfer(bank_address_of(tokens_), layout::tile * sizeof(std::int32_t), 0, bytes,
+                    reinterpret_cast<std::uint8_t*>(picked_.data()), false);
+                if (log_times())
+                    GGML_LOG_DEBUG("ggml-tensix: engine read %zu bytes in %.3f ms (tokens of %s)\n", bytes,
+                        watch.ms(), logits->name);
+            }
+
+            // llama.cpp's graph has an ARGMAX for each token that a step
+            // returns, all on rows of the same logits. The first one finds the
+            // tokens of all rows that it and the later ones ask for, and these
+            // take theirs from there: as long as nothing in between writes to
+            // the logits (a sampler may), and never from an earlier graph,
+            // whose logits may have been in the same tensor. If only the first
+            // row is asked for, or without a recording, each is done on its
+            // own.
+            void run_argmax(ggml_cgraph const* graph, int i)
+            {
+                ggml_tensor const* const node = graph->nodes[i];
+                ggml_tensor const* const logits = root_of(node->src[0]);
+                auto const row = row_of_argmax(node);
+                if (!row)
+                    return run_argmax(node);
+                // Calls f with the row of each ARGMAX of these logits, from
+                // node i on in steps of `step`, up to a node that writes to
+                // them. llama.cpp leaves out the samplers of sequences without
+                // a token in this step: they aren't computed.
+                auto const for_each_row = [&](int step, auto&& f) {
+                    for (int j = i + step; j >= 0 && j < graph->n_nodes; j += step)
+                    {
+                        ggml_tensor const* const other = graph->nodes[j];
+                        if ((other->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_op_is_empty(other->op))
+                            continue;
+                        if (root_of(other) == logits)
+                            return;
+                        if (other->op != GGML_OP_ARGMAX || root_of(other->src[0]) != logits)
+                            continue;
+                        if (auto const r = row_of_argmax(other))
+                            f(*r);
+                    }
+                };
+                bool first = true;
+                for_each_row(-1, [&](std::size_t) { first = false; });
+                if (first || picked_from_ != logits)
+                {
+                    std::size_t last = *row;
+                    for_each_row(1, [&](std::size_t r) { last = std::max(last, r); });
+                    picked_.clear();
+                    picked_from_ = nullptr;
+                    if (last != 0)
+                        pick_tokens(logits, last + 1);
+                }
+                if (*row >= picked_.size())
+                    return run_argmax(node);
+                finish();    // the result's memory may still be read
+                write_tensor(node, &picked_[*row], 0, sizeof(std::int32_t));
+            }
+
             // The first of equal values, as llama.cpp's greedy sampler takes it
             // on the CPU, and as the recording does. ggml's ARGMAX on the CPU
             // takes the last one, so run_on_host() is not used. With a NaN
@@ -1898,11 +2000,14 @@ namespace ggml_tensix {
             // the engine's own tensors (allocate_own_buffers()) and what they
             // hold
             device_address cos_ = 0, sin_ = 0, cur_pos_ = 0, attention_q_ = 0, attention_out_ = 0, rope_scratch_ = 0;
-            device_address rows_in_use_ = 0;
+            device_address rows_in_use_ = 0, tokens_ = 0;
             std::vector<std::int32_t> rope_positions_;
             float rope_freq_base_ = 0;
             std::vector<std::int32_t> cur_pos_values_;    // of the last step's tokens
             std::size_t rows_in_use_value_ = 0;
+            // pick_tokens(): the tokens of the first rows, and of which logits
+            std::vector<std::int32_t> picked_;
+            ggml_tensor const* picked_from_ = nullptr;
             // the positions and mask checked in this split
             ggml_tensor const* positions_checked_ = nullptr;
             ggml_tensor const* mask_checked_ = nullptr;

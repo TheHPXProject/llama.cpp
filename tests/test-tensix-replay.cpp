@@ -42,7 +42,8 @@
 //       views on whole tiles: an ADD of a view of columns. Sequences in
 //       streams of their own, in one step and alone, and parts of such a
 //       cache read and written. Last, llama.cpp's greedy sampler on random
-//       logits, if the bundle has it; with --greedy 1 it has to.
+//       logits, if the bundle has it; with --greedy 1 it has to, and has to
+//       find the tokens of several rows together.
 //   --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]
 //           [--write-reference FILE | --reference FILE] [--greedy 1]
 //       a whole model: the same prompt through llama.cpp on the CPU alone,
@@ -83,6 +84,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -859,6 +861,24 @@ namespace {
         return all;
     }
 
+    // How many operations the engine has run on the host since this was set to
+    // zero, from its log. The results would be right all the same.
+    int on_the_host = 0;
+    // How many bytes it has read back for its own use, also since then
+    long long engine_read = 0;
+    bool show_times = false;    // the user has asked for the engine's lines
+
+    void count_on_the_host(ggml_log_level level, char const* text, void*)
+    {
+        if (std::strncmp(text, "ggml-tensix: ", 13) == 0 && std::strstr(text, " on the host (") != nullptr)
+            ++on_the_host;
+        long long bytes = 0;
+        if (std::sscanf(text, "ggml-tensix: engine read %lld bytes", &bytes) == 1)
+            engine_read += bytes;
+        if (level != GGML_LOG_LEVEL_DEBUG || show_times)
+            std::fputs(text, stderr);
+    }
+
     // llama.cpp's greedy sampler on logits as it puts it into the graph: PAD
     // by a row, and ARGMAX of one of the rows. The first of equal values, as
     // the sampler takes it on the CPU (ggml's ARGMAX there takes the last)
@@ -928,17 +948,160 @@ namespace {
         return ok;
     }
 
-    // How many operations the engine has run on the host since this was set to
-    // zero, from its log. The results would be right all the same.
-    int on_the_host = 0;
-    bool show_times = false;    // the user has asked for the engine's lines
-
-    void count_on_the_host(ggml_log_level level, char const* text, void*)
+    // The tokens of several rows in one graph, as with several sequences in a
+    // step, or several outputs of one: an ARGMAX for each, on the padded logits.
+    // The engine finds them together, and reads no row of logits.
+    // required: as for test_greedy
+    bool test_greedy_rows(ggml_backend_t tensix, bool required)
     {
-        if (std::strncmp(text, "ggml-tensix: ", 13) == 0 && std::strstr(text, " on the host (") != nullptr)
-            ++on_the_host;
-        if (level != GGML_LOG_LEVEL_DEBUG || show_times)
-            std::fputs(text, stderr);
+        constexpr std::int64_t n_vocab = 151936;
+        bool ok = true;
+        std::mt19937 gen(6);
+        std::normal_distribution<float> normal(0.0f, 3.0f);
+        std::vector<int> all(31);    // and PAD's row: a tile
+        std::iota(all.begin(), all.end(), 0);
+        struct batch
+        {
+            int rows;
+            std::vector<int> asked;
+        };
+        // two; not in order and with a gap; as many as eight; one that isn't
+        // the first; a gap and more than eight; as many as fit
+        for (auto const& [rows, asked] : {batch{2, {0, 1}}, batch{7, {5, 0, 2}}, batch{8, {0, 1, 2, 3, 4, 5, 6, 7}},
+                 batch{3, {2}}, batch{12, {0, 11}}, batch{31, all}})
+        {
+            ggml_init_params const ip = {
+                (8 + 4 * asked.size()) * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true};
+            ggml_context* const ctx = ggml_init(ip);
+            ggml_tensor* const logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, rows);
+            ggml_tensor* const padded = ggml_pad(ctx, logits, 0, 1, 0, 0);
+            std::vector<ggml_tensor*> tokens;
+            ggml_cgraph* const graph = ggml_new_graph(ctx);
+            bool supported = ggml_backend_supports_op(tensix, padded);
+            // An ARGMAX that isn't computed, as of a sequence without a token
+            // in this step: one before the others must not pass for the first
+            // of them, and one after them must not add its row
+            auto const not_computed = [&](int row) {
+                ggml_tensor* const token = ggml_argmax(ctx, ggml_view_1d(ctx, padded, n_vocab, row * padded->nb[1]));
+                ggml_build_forward_expand(graph, token);
+                token->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            };
+            not_computed(0);
+            // then the token of a part of a row, which is read, and must not
+            // pass for the first of the others either
+            constexpr std::int64_t part = 1000;
+            ggml_tensor* const of_a_part = ggml_argmax(ctx, ggml_view_1d(ctx, padded, part, 0));
+            supported = supported && ggml_backend_supports_op(tensix, of_a_part);
+            ggml_build_forward_expand(graph, of_a_part);
+            for (int row : asked)
+            {
+                ggml_tensor* const one = ggml_view_1d(ctx, padded, n_vocab, row * padded->nb[1]);
+                tokens.push_back(ggml_argmax(ctx, ggml_reshape_1d(ctx, one, n_vocab)));
+                supported = supported && ggml_backend_supports_op(tensix, tokens.back());
+                ggml_build_forward_expand(graph, tokens.back());
+            }
+            not_computed(rows);    // the row that PAD adds
+            if (!supported)
+            {
+                std::printf("tokens of several rows: not in this bundle%s\n", required ? ": FAIL" : "");
+                ggml_free(ctx);
+                return ok && !required;
+            }
+            ggml_backend_buffer_t const buf = ggml_backend_alloc_ctx_tensors(ctx, tensix);
+            std::size_t wrong = 0;
+            long long read = 0;
+            // twice with other values: the second graph must not get the
+            // tokens of the first
+            for (int run = 0; run != 2; ++run)
+            {
+                std::vector<float> values(n_vocab * rows);
+                for (auto& v : values)
+                    v = normal(gen);
+                std::vector<std::int32_t> expected(rows);
+                for (int row = 0; row != rows; ++row)
+                {
+                    // two equal largest ones, another pair in each row, in
+                    // the same tile in every other one
+                    expected[row] = 1024 + 4704 * row + run;
+                    values[row * n_vocab + expected[row]] = 50.0f;
+                    values[row * n_vocab + (row % 2 == 0 ? n_vocab - 1 - row : expected[row] + 20)] = 50.0f;
+                }
+                ggml_backend_tensor_set(logits, values.data(), 0, ggml_nbytes(logits));
+                engine_read = 0;
+                if (ggml_backend_graph_compute(tensix, graph) != GGML_STATUS_SUCCESS)
+                    throw std::runtime_error("the graph with several tokens failed");
+                read += engine_read;
+                for (std::size_t i = 0; i != asked.size(); ++i)
+                {
+                    std::int32_t got = -1;
+                    ggml_backend_tensor_get(tokens[i], &got, 0, sizeof(got));
+                    wrong += got != expected[asked[i]];
+                }
+            }
+            // an index for each row up to the last, in each run, and the part
+            read -= 2 * part * std::int64_t(sizeof(float));
+            bool const together =
+                read == 2 * (*std::max_element(asked.begin(), asked.end()) + 1) * int(sizeof(std::int32_t));
+            bool const pass = wrong == 0 && (together || !required);
+            ok = ok && pass;
+            std::printf("tokens of several rows: %zu of %d rows, twice: %zu wrong, %lld bytes read (%s): %s\n",
+                asked.size(), rows, wrong, read, together ? "picked together" : "logits read", pass ? "pass" : "FAIL");
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+        return ok;
+    }
+
+    // A sampler may change the logits of its row between two tokens: the second
+    // is that of the new ones. SET_ROWS replaces a row, on the host.
+    bool test_greedy_changed(ggml_backend_t tensix, bool required)
+    {
+        constexpr std::int64_t n_vocab = 151936;
+        ggml_init_params const ip = {16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true};
+        ggml_context* const ctx = ggml_init(ip);
+        ggml_tensor* const logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, 2);
+        ggml_tensor* const row = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, 1);
+        ggml_tensor* const index = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor* const padded = ggml_pad(ctx, logits, 0, 1, 0, 0);
+        auto const token = [&](ggml_tensor* t, int i) {
+            return ggml_argmax(ctx, ggml_view_1d(ctx, t, n_vocab, i * t->nb[1]));
+        };
+        ggml_tensor* const first = token(padded, 0);
+        ggml_tensor* const before = token(padded, 1);
+        ggml_tensor* const changed = ggml_set_rows(ctx, padded, row, index);
+        ggml_tensor* const after = token(changed, 1);
+        ggml_cgraph* const graph = ggml_new_graph(ctx);
+        for (auto* t : {first, before, changed, after})
+            ggml_build_forward_expand(graph, t);
+        for (int i = 0; i != ggml_graph_n_nodes(graph); ++i)
+        {
+            ggml_tensor* const node = ggml_graph_node(graph, i);
+            if (node->op != GGML_OP_VIEW && !ggml_backend_supports_op(tensix, node))
+            {
+                std::printf("a token after its logits changed: not in this bundle%s\n", required ? ": FAIL" : "");
+                ggml_free(ctx);
+                return !required;
+            }
+        }
+        ggml_backend_buffer_t const buf = ggml_backend_alloc_ctx_tensors(ctx, tensix);
+        std::vector<float> values(2 * n_vocab, 0.0f), new_row(n_vocab, 0.0f);
+        values[7] = values[n_vocab + 70000] = new_row[90000] = 1.0f;
+        std::int32_t const one = 1;
+        ggml_backend_tensor_set(logits, values.data(), 0, ggml_nbytes(logits));
+        ggml_backend_tensor_set(row, new_row.data(), 0, ggml_nbytes(row));
+        ggml_backend_tensor_set(index, &one, 0, sizeof(one));
+        if (ggml_backend_graph_compute(tensix, graph) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("the graph with changed logits failed");
+        std::int32_t got[3] = {-1, -1, -1};
+        ggml_tensor* const tokens[3] = {first, before, after};
+        for (int i = 0; i != 3; ++i)
+            ggml_backend_tensor_get(tokens[i], &got[i], 0, sizeof(got[i]));
+        bool const pass = got[0] == 7 && got[1] == 70000 && got[2] == 90000;
+        std::printf("a token after its logits changed: %d, %d, then %d (expected 7, 70000, 90000): %s\n", int(got[0]),
+            int(got[1]), int(got[2]), pass ? "pass" : "FAIL");
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return pass;
     }
 
     bool test_layer(std::string const& file, std::vector<int> const& layers, std::vector<int> const& lengths,
@@ -1132,6 +1295,8 @@ namespace {
         ok = test_views(tensix) && ok;
         ok = test_cache_parts(tensix) && ok;
         ok = test_greedy(tensix, greedy) && ok;
+        ok = test_greedy_rows(tensix, greedy) && ok;
+        ok = test_greedy_changed(tensix, greedy) && ok;
         ggml_backend_free(tensix);
         gguf_free(g);
         ggml_free(meta);
