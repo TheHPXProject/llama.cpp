@@ -63,6 +63,19 @@
 //       0.1 GB of its memory. With --greedy 1 llama.cpp's greedy sampler is
 //       in the backend's graph: only the tokens are compared, the logits
 //       aren't read.
+//   --model FILE --conversations 1,4,8 [--tokens N] [--prompt TEXT]
+//           [--layers-on-device N]
+//       a whole model with several conversations, each in a stream of the
+//       cache of its own: first each one alone, then the given numbers of
+//       them in the same steps, all tokens picked in the backend's graph.
+//       They have to get the tokens that each one gets alone. Prints the time
+//       of each step and where it goes, and how long it takes to save a
+//       conversation from the cache and to restore it into another stream,
+//       where it has to go on alike. Compares nothing with the CPU. Up to
+//       16 conversations, the largest number 1, 2, 4, 8 or 16. Each asks for
+//       the capital of another country, TEXT comes before that. On the card
+//       each one takes the memory of a whole stream (4096 cells, 576 MiB for
+//       Qwen3-4B), however long it is.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -83,6 +96,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -108,7 +122,12 @@ namespace {
         std::vector<int> v;
         std::stringstream in(s);
         for (std::string part; std::getline(in, part, ',');)
-            v.push_back(std::stoi(part));
+        {
+            std::size_t end = 0;
+            v.push_back(std::stoi(part, &end));
+            if (end != part.size())    // "1 4 8" would be 1
+                throw std::invalid_argument("not a list of numbers");
+        }
         return v;
     }
 
@@ -1321,7 +1340,7 @@ namespace {
         llama_context* ctx = nullptr;
         llama_batch_ext* batch = nullptr;
         llama_pos pos = 0;    // the next token's position
-        llama_sampler* sampler = nullptr;    // in the graph, if any
+        std::vector<llama_sampler*> samplers;    // in the graph, one for each sequence, if any
 
         model_run() = default;
         model_run(model_run const&) = delete;
@@ -1330,7 +1349,8 @@ namespace {
         {
             llama_batch_ext_free(batch);
             llama_free(ctx);
-            llama_sampler_free(sampler);    // after the context that uses it
+            for (llama_sampler* const s : samplers)    // after the context that uses them
+                llama_sampler_free(s);
             llama_model_free(model);
         }
     };
@@ -1369,9 +1389,10 @@ namespace {
         return std::uint32_t(std::clamp(cells, std::size_t(512), max_context));
     }
 
-    // greedy: with llama.cpp's greedy sampler in the graph
+    // greedy: with llama.cpp's greedy sampler in the graph. context: the cells
+    // of each sequence, which has a stream of the cache of its own
     void open(model_run& m, std::string const& file, bool tensix, int layers_on_device, std::uint32_t context,
-        bool greedy = false)
+        bool greedy = false, int sequences = 1)
     {
         llama_model_params mp = llama_model_default_params();
         static ggml_backend_dev_t tensix_devices[2] = {ggml_backend_dev_by_name("Tensix"), nullptr};
@@ -1383,7 +1404,9 @@ namespace {
         if (m.model == nullptr)
             throw std::runtime_error("can't load " + file);
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = context;
+        cp.n_ctx = context * std::uint32_t(sequences);
+        cp.n_seq_max = std::uint32_t(sequences);
+        cp.kv_unified = false;
         cp.n_batch = max_batch;
         cp.n_ubatch = max_batch;
         // the KV cache on the backend, in sdpa_decode's tiles; decode
@@ -1397,16 +1420,19 @@ namespace {
         // only the last token's logits are asked for: with a sampler in the
         // graph, llama.cpp samples once for every output there may be
         if (greedy)
-            cp.n_outputs_max = cp.n_outputs_max_per_seq = 1;
+        {
+            cp.n_outputs_max = std::uint32_t(sequences);
+            cp.n_outputs_max_per_seq = 1;
+        }
         m.ctx = llama_init_from_model(m.model, cp);
         if (m.ctx == nullptr)
             throw std::runtime_error("can't make a context");
-        if (greedy)
+        for (int i = 0; greedy && i != sequences; ++i)
         {
-            m.sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
-            llama_sampler_chain_add(m.sampler, llama_sampler_init_greedy());
-            llama_sampler_chain_add(m.sampler, only_the_token());
-            if (!llama_set_sampler(m.ctx, 0, m.sampler))
+            m.samplers.push_back(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+            llama_sampler_chain_add(m.samplers.back(), llama_sampler_init_greedy());
+            llama_sampler_chain_add(m.samplers.back(), only_the_token());
+            if (!llama_set_sampler(m.ctx, i, m.samplers.back()))
                 throw std::runtime_error("llama.cpp doesn't take the sampler into the graph");
         }
         m.batch = llama_batch_ext_init(m.ctx);
@@ -1434,7 +1460,7 @@ namespace {
         *seconds = seconds_since(t0);
         if (!output)
             return {};
-        if (m.sampler != nullptr)
+        if (!m.samplers.empty())
         {
             llama_token const token = llama_get_sampled_token_ith(m.ctx, -1);
             if (token == LLAMA_TOKEN_NULL)
@@ -1509,6 +1535,7 @@ namespace {
         };
         std::chrono::steady_clock::time_point begin, last_end;    // of the step, of the last graph
         double before = 0;                                        // ms from begin to the first graph
+        int on_host = 0;                                          // operations that the engine ran on the CPU
         sum graphs, waits, engine_reads;                          // the last two are within the graphs
         sum reads, writes, after;                                 // copies outside the graphs, after: since the last
 
@@ -1530,6 +1557,8 @@ namespace {
                 last_end = now;
                 after = {};
             }
+            else if (std::strstr(line, " on the host (") != nullptr)
+                ++on_host;
             else if (std::sscanf(line, "ggml-tensix: engine waited %lf", &t) == 1)
                 waits.add(t);
             else if (std::sscanf(line, "ggml-tensix: engine read %lf bytes in %lf", &bytes, &t) == 2)
@@ -1569,8 +1598,9 @@ namespace {
             std::printf("times in ms: %.1f before the backend's first graph, %.1f in its %d graphs, %.1f between them, "
                         "%.1f after the last\n",
                 before, graphs.ms, graphs.n, std::max(until_end - before - graphs.ms, 0.0), total - until_end);
-            std::printf("  in the graphs: %d waits for the card %.1f, %d values read %.1f, the rest %.1f\n", waits.n,
-                waits.ms, engine_reads.n, engine_reads.ms, graphs.ms - waits.ms - engine_reads.ms);
+            std::printf("  in the graphs: %d waits for the card %.1f, %d values read %.1f, the rest %.1f; "
+                        "%d operations on the CPU\n",
+                waits.n, waits.ms, engine_reads.n, engine_reads.ms, graphs.ms - waits.ms - engine_reads.ms, on_host);
             std::printf("  outside of them: %d tensors read %.1f (%.0f bytes), %d written %.1f (%.0f bytes); of that "
                         "after the last graph %.1f\n",
                 reads.n, reads.ms, reads.bytes, writes.n, writes.ms, writes.bytes, after.ms);
@@ -1758,6 +1788,19 @@ namespace {
         return ref;
     }
 
+    // Only the vocabulary, without a context, the weights or the backend
+    void open_vocabulary(model_run& m, std::string const& file)
+    {
+        ggml_backend_dev_t no_devices[1] = {nullptr};
+        llama_model_params mp = llama_model_default_params();
+        mp.vocab_only = true;
+        mp.devices = no_devices;
+        mp.n_gpu_layers = 0;
+        m.model = llama_model_load_from_file(file.c_str(), mp);
+        if (m.model == nullptr)
+            throw std::runtime_error("can't load the vocabulary of " + file);
+    }
+
     // Throws if ref isn't of this model, prompt and number of tokens. Loads
     // only the vocabulary and doesn't use the backend, so that a mistake
     // shows before gigabytes are written to the card.
@@ -1766,15 +1809,8 @@ namespace {
         if (ref.steps.size() != std::size_t(n_tokens) + 1)
             throw std::runtime_error("the reference has " + std::to_string(ref.steps.size()) +
                 " steps, the prompt and --tokens make " + std::to_string(n_tokens + 1));
-        ggml_backend_dev_t no_devices[1] = {nullptr};
-        llama_model_params mp = llama_model_default_params();
-        mp.vocab_only = true;
-        mp.devices = no_devices;
-        mp.n_gpu_layers = 0;
-        model_run vocabulary;    // without a context
-        vocabulary.model = llama_model_load_from_file(file.c_str(), mp);
-        if (vocabulary.model == nullptr)
-            throw std::runtime_error("can't load the vocabulary of " + file);
+        model_run vocabulary;
+        open_vocabulary(vocabulary, file);
         if (ref.model != model_name(vocabulary.model))
             throw std::runtime_error("the reference is of another model: " + ref.model);
         if (ref.prompt != tokenized(vocabulary.model, prompt, n_tokens))
@@ -1787,9 +1823,8 @@ namespace {
         }
     }
 
-    // ref: from make_reference() or a file. cpu: whose times it has
-    bool compare_model(reference const& ref, std::string const& file, std::string const& prompt, int n_tokens,
-        int layers_on_device, char const* cpu, bool greedy)
+    // The device, once it is sure that there is one with an engine
+    ggml_backend_dev_t tensix_device()
     {
         // Without the engine llama.cpp would put all weights into the CPU's
         // memory, which may be too small for them. Asking for the memory
@@ -1802,6 +1837,15 @@ namespace {
         if (total == 0)
             throw std::runtime_error(ggml_backend_dev_description(dev));
         std::printf("device: %s\n", ggml_backend_dev_description(dev));
+        return dev;
+    }
+
+    // ref: from make_reference() or a file. cpu: whose times it has
+    bool compare_model(reference const& ref, std::string const& file, std::string const& prompt, int n_tokens,
+        int layers_on_device, char const* cpu, bool greedy)
+    {
+        ggml_backend_dev_t const dev = tensix_device();
+        std::size_t free = 0, total = 0;
 
         model_run tensix;
         auto const t_load = std::chrono::steady_clock::now();
@@ -1910,6 +1954,313 @@ namespace {
         return same_tokens && one_split && !logits_read && !read_back;
     }
 
+    // One step for several conversations: tokens[i] are the next ones of the
+    // conversation in sequence first + i, equally many of each, at most max_batch together. Returns
+    // the token that the sampler in the graph takes for each, or without
+    // output (not the end of the prompts) nothing. The sequences follow each
+    // other and are in order: otherwise llama.cpp makes several passes of it.
+    std::vector<llama_token> decode_together(model_run& m, std::vector<std::vector<llama_token>> const& tokens,
+        llama_seq_id first, std::size_t pos, bool output, double* seconds)
+    {
+        auto const t0 = std::chrono::steady_clock::now();
+        llama_batch_ext_clear(m.batch);
+        std::vector<std::int32_t> last;    // the batch's index of each conversation's last token
+        for (std::size_t s = 0; s != tokens.size(); ++s)
+        {
+            for (std::size_t i = 0; i != tokens[s].size(); ++i)
+            {
+                std::int32_t const idx = llama_batch_ext_add_token(m.batch, first + llama_seq_id(s), tokens[s][i]);
+                llama_pos const p = llama_pos(pos + i);
+                bool const wanted = output && i + 1 == tokens[s].size();
+                if (idx < 0 || !llama_batch_ext_set_pos(m.batch, idx, &p) ||
+                    !llama_batch_ext_set_output_logits(m.batch, idx, wanted))
+                    throw std::runtime_error("can't make the batch");
+                if (wanted)
+                    last.push_back(idx);
+            }
+        }
+        if (llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, m.batch) != 0)
+            throw std::runtime_error("llama_process failed");
+        std::vector<llama_token> picked;
+        for (std::int32_t const idx : last)
+        {
+            picked.push_back(llama_get_sampled_token_ith(m.ctx, idx));
+            if (picked.back() == LLAMA_TOKEN_NULL)
+                throw std::runtime_error("no token was sampled in the graph");
+        }
+        *seconds = seconds_since(t0);
+        return picked;
+    }
+
+    // Saves a conversation from the backend's cache and restores it into another
+    // stream, as AccretiX's backup of the cache does, and says how long that
+    // takes. What is in the stream then has to be what was saved, and the
+    // conversation has to go on as if nothing had happened. prompt, reply: a
+    // conversation and what the backend has answered to it. other: another
+    // prompt, which is in the stream before.
+    bool test_saving(model_run& m, std::vector<llama_token> const& prompt, std::vector<llama_token> const& reply,
+        std::vector<llama_token> const& other)
+    {
+        using clock = std::chrono::steady_clock;
+        llama_memory_t const memory = llama_get_memory(m.ctx);
+        llama_memory_clear(memory, false);
+        llama_seq_id const from = 0, to = 1;
+        // returns the time
+        auto const fill = [&](std::vector<llama_token> const& tokens, llama_seq_id sequence) {
+            auto const t0 = clock::now();
+            std::size_t pos = 0;
+            double t = 0;
+            for (auto const& part : parts_of(tokens))
+            {
+                pos += part.size();
+                decode_together(m, {part}, sequence, pos - part.size(), pos == tokens.size(), &t);
+            }
+            return seconds_since(t0);
+        };
+        auto const print = [](char const* what, std::size_t tokens, std::size_t bytes, double seconds) {
+            std::printf("%s %zu tokens: %.1f ms, %zu bytes, %.1f MB/s\n", what, tokens, seconds * 1000, bytes,
+                double(bytes) / 1e6 / seconds);
+        };
+        // The cells from p0 on. Not in the time: making the buffer
+        auto const save = [&](char const* what, llama_seq_id sequence, std::size_t p0, std::size_t p1) {
+            std::vector<std::uint8_t> state(
+                llama_state_seq_get_size_range(m.ctx, sequence, llama_pos(p0), llama_pos(p1)));
+            auto const t0 = clock::now();
+            std::size_t const bytes = llama_state_seq_get_data_range(
+                m.ctx, state.data(), state.size(), sequence, llama_pos(p0), llama_pos(p1));
+            double const t = seconds_since(t0);
+            if (bytes == 0 || bytes != state.size())
+                throw std::runtime_error("a conversation can't be saved");
+            print(what, p1 - p0, bytes, t);
+            return state;
+        };
+        std::printf("\n");
+
+        // all but the reply's last token, which hasn't been decoded
+        std::vector<llama_token> all = prompt;
+        all.insert(all.end(), reply.begin(), reply.end() - 1);
+        std::size_t const n = all.size();
+        double const t_fill = fill(all, from);
+        // the end of the conversation alone, as after a turn
+        std::size_t const turn = std::min<std::size_t>(n, 80);
+        save("saving the last", from, n - turn, n);
+        std::vector<std::uint8_t> const saved = save("saving", from, 0, n);
+        double t = 0;
+        std::vector<llama_token> const next = {reply.back()};
+        llama_token const expected = decode_together(m, {next}, from, n, true, &t)[0];
+
+        fill(other, to);
+        auto const t0 = clock::now();
+        if (llama_state_seq_set_data(m.ctx, saved.data(), saved.size(), to) == 0)
+            throw std::runtime_error("a conversation can't be restored");
+        print("restoring", n, saved.size(), seconds_since(t0));
+        std::printf("computing the same %zu tokens: %.1f ms\n", n, t_fill * 1000);
+
+        // The same K and V. Before them each state has 12 bytes, the number of
+        // cells of every stream (4 bytes), and after its own stream's number a
+        // record of 12 bytes for each cell. So they start later in a later
+        // stream, and the other streams' numbers after it follow them.
+        std::vector<std::uint8_t> const restored = save("saving the restored", to, 0, n);
+        std::size_t const records = 12 + 4 + 12 * n, streams = 4 * llama_n_seq_max(m.ctx);
+        std::size_t const size = saved.size() - std::min(saved.size(), 12 + streams + 12 * n);
+        if (size == 0 || restored.size() != saved.size())
+            throw std::runtime_error("the saved conversations have an unexpected size");
+        std::size_t differ = 0;
+        for (std::size_t i = 0; i != size; ++i)
+            differ += saved[records + 4 * from + i] != restored[records + 4 * to + i];
+        llama_token const got = decode_together(m, {next}, to, n, true, &t)[0];
+        std::printf("the restored conversation: %zu of %zu bytes of K and V differ: %s\n", differ, size,
+            differ == 0 ? "pass" : "FAIL");
+        std::printf("it goes on with token %d (%d expected): %s\n", got, expected, got == expected ? "pass" : "FAIL");
+        return differ == 0 && got == expected;
+    }
+
+    // What the conversations ask, the end of their prompts: the replies differ,
+    // so that a conversation with another one's cache or token shows.
+    char const* const countries[] = {"France", "Japan", "Italy", "Egypt", "Spain", "Germany", "Russia", "China",
+        "Greece", "Austria", "Poland", "Norway", "Cuba", "Peru", "Iran", "Portugal"};
+    constexpr int max_conversations = int(std::size(countries));
+
+    // Several conversations in one step: do they get the tokens that each one
+    // gets alone, and how long does a step take? Needs no results of the CPU:
+    // that one conversation is right is compare_model()'s to check. prompt:
+    // before the question, the same for all, to make them longer.
+    bool test_conversations(std::string const& file, std::string const& prompt, int n_tokens, int layers_on_device,
+        std::vector<int> const& counts)
+    {
+        setenv("GGML_SCHED_DEBUG", "1", 1);
+        setenv("GGML_TENSIX_TIMES", "1", 1);
+        setenv("LLAMA_GRAPH_REUSE_DISABLE", "1", 1);
+        llama_log_set(count_splits, nullptr);
+        llama_backend_init();
+        int const most = *std::max_element(counts.begin(), counts.end());
+        bool ok = true;
+        {
+            // the prompts first: what is wrong with them shows before
+            // gigabytes are written to the card
+            std::vector<std::vector<llama_token>> prompts;
+            std::size_t length = max_context, longest = 0;    // in tokens, in bytes
+            {
+                model_run vocabulary;
+                open_vocabulary(vocabulary, file);
+                for (int i = 0; i != most; ++i)
+                {
+                    std::string const text = prompt + "The capital of " + countries[i] + " is";
+                    // one more token: test_saving() goes on with it
+                    prompts.push_back(tokenized(vocabulary.model, text, n_tokens + 1));
+                    length = std::min(length, prompts.back().size());
+                    longest = std::max(longest, text.size());
+                }
+            }
+            // equally many tokens of each in a step: without the first ones of
+            // the longer prompts
+            for (auto& p : prompts)
+                p.erase(p.begin(), p.end() - std::ptrdiff_t(length));
+
+            tensix_device();
+            model_run m;
+            open(m, file, true, layers_on_device, context_size(std::string(longest, ' '), n_tokens + 1), true, most);
+            double const logits =
+                double(llama_vocab_n_tokens(llama_model_get_vocab(m.model))) * double(sizeof(float));
+
+            // The first step plans the graphs, which isn't to be measured
+            double untimed = 0;
+            decode_together(m, {{prompts[0][0]}}, 0, 0, true, &untimed);
+
+            // The conversation whose values each stream has
+            std::vector<int> held(most, -1);
+            // The replies of the given conversations, which are in the
+            // sequences first, first + 1, ... and in the same batches.
+            // seconds: of the prompts, and of the steps after them
+            auto const replies = [&](std::vector<int> const& who, int first, bool print, double (&seconds)[2]) {
+                // frees the cells, what they hold stays
+                llama_memory_clear(llama_get_memory(m.ctx), false);
+                std::copy(who.begin(), who.end(), held.begin() + first);
+                std::size_t const n = who.size(), per_step = max_batch / n;
+                std::vector<std::vector<llama_token>> result(n), in(n);
+                seconds[0] = seconds[1] = 0;
+                for (std::size_t pos = 0; pos != length + std::size_t(n_tokens);)
+                {
+                    bool const in_prompt = pos < length;
+                    std::size_t const size = in_prompt ? std::min(per_step, length - pos) : 1;
+                    for (std::size_t s = 0; in_prompt && s != n; ++s)
+                    {
+                        auto const at = prompts[who[s]].begin() + std::ptrdiff_t(pos);
+                        in[s].assign(at, at + std::ptrdiff_t(size));
+                    }
+                    bool const output = pos + size >= length;
+                    double t = 0;
+                    splits = {};
+                    times = {};
+                    times.begin = std::chrono::steady_clock::now();
+                    std::vector<llama_token> const picked = decode_together(m, in, first, pos, output, &t);
+                    step_times const step_times_ = times;
+                    seconds[in_prompt ? 0 : 1] += t;
+                    pos += size;
+                    for (std::size_t s = 0; s != picked.size(); ++s)
+                    {
+                        result[s].push_back(picked[s]);
+                        in[s] = {picked[s]};
+                    }
+                    if (print)
+                    {
+                        std::printf("\n== %zu conversations, %zu tokens of each up to cell %zu%s: %.1f ms, "
+                                    "%d splits (%s)\n",
+                            n, size, pos, output ? "" : ", without a result", t * 1000, splits.splits,
+                            splits.backends.c_str());
+                        step_times_.print(t * 1000);
+                    }
+                    if (step_times_.graphs.n == 0)
+                        throw std::runtime_error("a step computed nothing on the Tensix backend");
+                    // One pass: the backend's graph, in two parts if the rows
+                    // with a result are picked on the CPU between them, or an
+                    // empty second one if there are none. More
+                    // are several passes, or an operation that the backend
+                    // has declined.
+                    if (step_times_.graphs.n > 2)
+                    {
+                        std::printf("a step took %d graphs on the backend, not 1 or 2: FAIL\n", step_times_.graphs.n);
+                        ok = false;
+                    }
+                    if (std::max(step_times_.reads.largest, step_times_.engine_reads.largest) >= logits)
+                    {
+                        std::printf("the logits were read, though the tokens were picked in the graph: FAIL\n");
+                        ok = false;
+                    }
+                }
+                return result;
+            };
+            auto const text = [&](std::vector<llama_token> const& tokens) {
+                std::string t;
+                for (llama_token const token : tokens)
+                    t += piece(m.model, token);
+                return t;
+            };
+
+            std::vector<std::vector<llama_token>> alone;
+            double t[2] = {}, t_alone[2] = {};
+            for (int i = 0; i != most; ++i)
+            {
+                alone.push_back(replies({i}, i, false, t)[0]);
+                t_alone[0] += t[0];
+                t_alone[1] += t[1];
+                std::printf("conversation %d alone: \"%s\"\n", i + 1, text(alone.back()).c_str());
+            }
+            std::printf("one conversation: %.1f ms for its prompt of %zu tokens\n", t_alone[0] * 1000 / most, length);
+            if (n_tokens != 0)
+                std::printf("one conversation: %.1f ms for a step\n", t_alone[1] * 1000 / most / n_tokens);
+            auto sorted = alone;
+            std::sort(sorted.begin(), sorted.end());
+            std::printf("different replies: %d of %d%s\n",
+                int(std::unique(sorted.begin(), sorted.end()) - sorted.begin()), most,
+                most > 1 && sorted.front() == sorted.back() ? ", mixed up conversations can't show" : "");
+            for (int const n : counts)
+            {
+                // In the last n streams, if possible in an order in which each gets
+                // another conversation than it still has the values of, so
+                // that one that isn't written shows.
+                int const first = most - n;
+                std::vector<int> who(n);
+                std::iota(who.begin(), who.end(), 0);
+                for (int i = 0; i != n; ++i)
+                {
+                    bool changed = true;
+                    for (int s = 0; s != n; ++s)
+                        changed = changed && who[s] != held[first + s];
+                    if (changed)
+                        break;
+                    std::rotate(who.begin(), who.begin() + 1, who.end());
+                }
+                auto const together = replies(who, first, true, t);
+                std::printf("\n");
+                bool same = true;
+                for (int s = 0; s != n; ++s)
+                {
+                    std::vector<llama_token> const &a = alone[who[s]], &b = together[s];
+                    if (a == b)
+                        continue;
+                    same = false;
+                    auto const at = std::mismatch(a.begin(), a.end(), b.begin());
+                    std::printf("conversation %d together: \"%s\", alone: \"%s\", first at token %d: %d, not %d\n",
+                        who[s] + 1, text(b).c_str(), text(a).c_str(), int(at.first - a.begin()) + 1, *at.second,
+                        *at.first);
+                }
+                std::printf("%d conversations together: the tokens of each one alone: %s\n", n,
+                    same ? "pass" : "FAIL");
+                std::printf("%d conversations: %.1f ms for their prompts, %.1f tokens per second\n", n, t[0] * 1000,
+                    double(n * length) / t[0]);
+                if (n_tokens != 0)
+                    std::printf("%d conversations: %.1f ms for a step, %.1f tokens per second\n", n,
+                        t[1] * 1000 / n_tokens, n * n_tokens / t[1]);
+                ok = ok && same;
+            }
+            if (most > 1)
+                ok = test_saving(m, prompts[0], alone[0], prompts[1]) && ok;
+        }
+        llama_backend_free();
+        return ok;
+    }
+
     // written: only write the CPU's results there. given: take them from there
     bool test_model(std::string const& file, std::string const& prompt, int n_tokens, int layers_on_device,
         std::string const& written, std::string const& given, bool greedy)
@@ -1967,9 +2318,11 @@ namespace {
 
 int main(int argc, char** argv)
 {
-    std::string gguf, model, layer, written, given, prompt = "The capital of France is";
+    // a line at a time also into a file: a run on the card is watched there
+    std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
+    std::string gguf, model, layer, written, given, prompt;
     std::vector<std::string> tensors;
-    std::vector<int> layers = {0, 35}, rows = {32, 7, 1}, lengths = {1, 33, 140, 1000};
+    std::vector<int> layers = {0, 35}, rows = {32, 7, 1}, lengths = {1, 33, 140, 1000}, conversations;
     int tokens = 1, layers_on_device = -1;    // all
     // an option without a value or an unknown one is an error: without its
     // --reference the test would load the whole model on the CPU
@@ -2016,6 +2369,8 @@ int main(int argc, char** argv)
                 prompt = v;
             else if (a == "--layers-on-device")
                 layers_on_device = std::stoi(v);
+            else if (a == "--conversations")
+                conversations = int_list(v);
             else if (a == "--write-reference")
                 written = v;
             else if (a == "--reference")
@@ -2030,6 +2385,17 @@ int main(int argc, char** argv)
     }
     // the tensors take the place of the layers
     usage = usage || (!tensors.empty() && (gguf.empty() || layers_given));
+    // they are compared with each other, not with a reference; the tokens are
+    // always picked in the graph
+    usage = usage || (!conversations.empty() && (model.empty() || !written.empty() || !given.empty()));
+    usage = usage || std::any_of(conversations.begin(), conversations.end(),
+                         [](int n) { return n < 1 || n > max_conversations; });
+    // llama.cpp plans its graphs for 32 tokens, rounded up to a multiple of the
+    // conversations: more than 32 the backend doesn't take
+    usage = usage || (!conversations.empty() &&
+                         int(max_batch) % *std::max_element(conversations.begin(), conversations.end()) != 0);
+    if (prompt.empty() && conversations.empty())
+        prompt = "The capital of France is";
     if (usage || int(!gguf.empty()) + int(!layer.empty()) + int(!model.empty()) != 1 || tokens < 0 ||
         (model.empty() && !(written.empty() && given.empty())) || (!written.empty() && !given.empty()))
     {
@@ -2038,13 +2404,16 @@ int main(int argc, char** argv)
             "       test-tensix-replay --layer FILE [--layers 0,35] [--lengths 1,33,140,1000]\n"
             "                          [--rows 32,7,1] [--one-by-one 0] [--greedy 1]\n"
             "       test-tensix-replay --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]\n"
-            "                          [--write-reference FILE | --reference FILE] [--greedy 1]\n");
+            "                          [--write-reference FILE | --reference FILE] [--greedy 1]\n"
+            "       test-tensix-replay --model FILE --conversations 1,4,8 [--tokens N] [--prompt TEXT]\n"
+            "                          [--layers-on-device N]\n");
         return 2;
     }
     try
     {
         bool const ok = !gguf.empty() ? test_products(gguf, layers, tensors, rows) :
             !layer.empty()            ? test_layer(layer, layers, lengths, rows, one_by_one, greedy) :
+            !conversations.empty()    ? test_conversations(model, prompt, tokens, layers_on_device, conversations) :
                                         test_model(model, prompt, tokens, layers_on_device, written, given, greedy);
         std::printf("\nVERDICT %s\n", ok ? "passed" : "FAILED");
         return ok ? 0 : 1;
