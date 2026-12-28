@@ -53,18 +53,24 @@
 //                into heads and the attention's output back, are views of
 //                the same tiles. A norm's weight vector is a one-token
 //                activation: the layout the norm recordings read it in.
-//   KV cache     F16 tensors [kv heads * head size, cells] (llama.cpp's K
-//                and V of a layer, cells up to the recorded capacity), in
-//                buffers neither of weights nor of computed tensors: the
-//                tiles sdpa_decode reads, [1, kv heads, capacity, head size]
-//                in bfloat16, written by the KV-write recording (SET_ROWS)
+//   KV cache     F16 tensors [kv heads * head size, cells, streams]
+//                (llama.cpp's K and V of a layer, cells up to the recorded
+//                capacity; with a cache that isn't unified each sequence has
+//                a stream of its own), in buffers neither of weights nor of
+//                computed tensors: for each stream the tiles sdpa_decode
+//                reads, [1, kv heads, capacity, head size] in bfloat16,
+//                written by the KV-write recording (SET_ROWS). Every stream
+//                takes the room of the recorded capacity and starts in bank
+//                0, so a recording takes it as a cache of its own.
 //   raw          everything else: ggml's bytes as they are (positions, the
 //                mask, the KV indices: read on the host by the engine)
 // A view reads and writes through the tensor it views (view_src), converting
-// all of it (of an activation, only the rows that are read). A recording takes
-// a view where it starts at a page of bank 0 of its root: a view of all of an
-// activation or cache, or of whole columns of an activation whose first tile
-// is a multiple of the bank count (a head of q, for example).
+// all of it (of an activation, only the rows that are read, and of a cache
+// only the rows of tiles with the cells). A recording takes a view where it
+// starts at a page of bank 0 of its root: a view of all of an activation or
+// cache, of a cache from one of its streams on, or of whole columns of an
+// activation whose first tile is a multiple of the bank count (a head of q,
+// for example).
 //
 // The operations, each one or more replays (start()), patched where their
 // tensors' addresses or runtime parameters changed:
@@ -92,8 +98,8 @@
 //                    after the other, each up to its position in a cur_pos
 //                    tensor (data written once per step, the last cell the
 //                    mask shows), and the outputs transposed back. With a
-//                    mask that isn't of this form (several sequences in the
-//                    cache) it runs on the host
+//                    mask that isn't of this form (several sequences in one
+//                    stream of the cache) it runs on the host
 //   PAD, ARGMAX      llama.cpp's greedy sampler, if the bundle has them: a
 //                    row of zeros after the logits, and the token of the
 //                    first row. Another row's token is found on the host.
@@ -339,10 +345,11 @@ namespace ggml_tensix {
                     write(to + done, bytes.data(), std::min(chunk, size - done));
             }
 
-            // A part of a tensor in a layout of its own is read, changed and
-            // written whole: only weights are always set whole (llama.cpp
-            // sets them once); activations and caches are small enough, or
-            // changed so rarely (the host's KV writes), that it doesn't matter
+            // A part of an activation is read, changed and written whole,
+            // which is small enough. Weights are always set whole (llama.cpp
+            // sets them once). Of a cache only the tiles with the cells that
+            // are written: llama.cpp restores a sequence's cells this way,
+            // and the cache may have those of many other sequences.
             void write_tensor(ggml_tensor const* t, void const* from, std::size_t offset,
                 std::size_t size) override
             {
@@ -363,14 +370,22 @@ namespace ggml_tensix {
                     write_weights(root, from);
                     return;
                 }
-                std::vector<std::uint8_t> bytes(ggml_nbytes(root));
+                if (k == kind::cache)
+                {
+                    cache_part const part = cache_part_of(root, at, size);
+                    std::vector<ggml_fp16_t> values((part.last - part.first) * kv_heads_ * head_size_);
+                    auto* const bytes = reinterpret_cast<std::uint8_t*>(values.data());
+                    if (size != values.size() * sizeof(ggml_fp16_t))
+                        read_cache(root, part, values.data());    // the rest stays
+                    std::memcpy(bytes + part.skipped, from, size);
+                    write_cache(root, part, values.data());
+                    return;
+                }
+                std::vector<float> values(ggml_nelements(root));
                 if (!whole)
-                    read_converted(root, k, bytes.data());    // the rest stays
-                std::memcpy(bytes.data() + at, from, size);
-                if (k == kind::activations)
-                    write_activations(root, reinterpret_cast<float const*>(bytes.data()));
-                else
-                    write_cache(root, reinterpret_cast<ggml_fp16_t const*>(bytes.data()));
+                    read_activations(root, 0, activation_shape(root)->rows, values.data());    // the rest stays
+                std::memcpy(reinterpret_cast<std::uint8_t*>(values.data()) + at, from, size);
+                write_activations(root, values.data());
             }
 
             void read_tensor(ggml_tensor const* t, void* to, std::size_t offset,
@@ -396,8 +411,17 @@ namespace ggml_tensix {
                     std::memcpy(to, bytes + (at - first * row_bytes), size);
                     return;
                 }
-                std::vector<std::uint8_t> bytes(ggml_nbytes(root));
-                read_converted(root, k, bytes.data());
+                if (k == kind::cache)
+                {
+                    cache_part const part = cache_part_of(root, at, size);
+                    std::vector<ggml_fp16_t> values((part.last - part.first) * kv_heads_ * head_size_);
+                    read_cache(root, part, values.data());
+                    std::memcpy(to, reinterpret_cast<std::uint8_t const*>(values.data()) + part.skipped, size);
+                    return;
+                }
+                // weights, only when the CPU runs a product with them (more
+                // than 32 rows): the device's values, in ggml's type
+                auto const bytes = read_weights(root);
                 std::memcpy(to, bytes.data() + at, size);
             }
 
@@ -411,7 +435,7 @@ namespace ggml_tensix {
                 if (auto const a = geometry(t))
                     size = std::max(size, extent(a->cols / layout::tile, layout::bf16_tile_bytes));
                 if (is_cache_shape(t))
-                    size = std::max(size, extent(cache_tiles(), layout::bf16_tile_bytes));
+                    size = std::max(size, extent(std::size_t(t->ne[2]) * cache_tiles(), layout::bf16_tile_bytes));
                 return round_up(size, alignment());
             }
 
@@ -771,16 +795,17 @@ namespace ggml_tensix {
 
             // An F32 tensor's tokens and values per token if it can be an
             // activation, from its shape alone (views included): per head
-            // [head size, heads, tokens] when ne[0] is the head size, else
-            // [width, tokens]
+            // [head size, heads, tokens] when ne[0] is the head size
+            // (attention's output has the streams as another dimension, each
+            // with the same number of tokens), else [width, tokens]
             std::optional<rows_and_columns> geometry(ggml_tensor const* t) const
             {
-                if (t->type != GGML_TYPE_F32 || t->ne[3] != 1)
+                if (t->type != GGML_TYPE_F32)
                     return std::nullopt;
                 rows_and_columns a;
                 if (head_size_ != 0 && t->ne[0] == std::int64_t(head_size_))
-                    a = {std::size_t(t->ne[2]), std::size_t(t->ne[0] * t->ne[1])};
-                else if (t->ne[2] == 1)
+                    a = {std::size_t(t->ne[2] * t->ne[3]), std::size_t(t->ne[0] * t->ne[1])};
+                else if (t->ne[2] == 1 && t->ne[3] == 1)
                     a = {std::size_t(t->ne[1]), std::size_t(t->ne[0])};
                 else
                     return std::nullopt;
@@ -794,18 +819,28 @@ namespace ggml_tensix {
                 return ggml_is_contiguous(t) ? geometry(t) : std::nullopt;
             }
 
-            // llama.cpp's K or V of a layer, one stream, up to the recorded
-            // capacity of cells
+            // llama.cpp's K or V of a layer, up to the recorded capacity of
+            // cells for each stream. The streams after the first have to
+            // start in bank 0, too.
             bool is_cache_shape(ggml_tensor const* t) const
             {
                 return capacity_ != 0 && t->type == GGML_TYPE_F16 && ggml_is_contiguous(t) &&
                     t->ne[0] == std::int64_t(kv_heads_ * head_size_) && t->ne[1] % layout::tile == 0 &&
-                    t->ne[1] <= std::int64_t(capacity_) && t->ne[2] == 1 && t->ne[3] == 1;
+                    t->ne[1] <= std::int64_t(capacity_) && t->ne[3] == 1 &&
+                    (t->ne[2] == 1 || cache_tiles() % banks_ == 0);
             }
 
+            // Of one stream
             std::size_t cache_tiles() const noexcept
             {
                 return kv_heads_ * capacity_ / layout::tile * head_size_ / layout::tile;
+            }
+
+            // How far a stream's tiles are after those of the one before it,
+            // in every bank
+            std::size_t stream_bank_bytes() const noexcept
+            {
+                return cache_tiles() / banks_ * layout::bf16_tile_bytes;
             }
 
             // Weight shapes (1024 rows or more) and activation shapes (32
@@ -833,7 +868,8 @@ namespace ggml_tensix {
             // interleaved buffer of tiles, if t is in layout k and starts at a
             // page of bank 0: its root's address, or for a view of whole
             // columns of an activation (with the root's strides) the root's
-            // moved by the tiles before it
+            // moved by the tiles before it, or for a view of a cache that
+            // starts with a stream the root's moved by the streams before it
             std::optional<std::uint32_t> address_for(ggml_tensor const* t, kind k) const
             {
                 ggml_tensor const* const root = root_of(t);
@@ -841,7 +877,13 @@ namespace ggml_tensix {
                     return std::nullopt;
                 std::size_t const offset = offset_in_root(t);
                 std::size_t page = 0;
-                if (offset != 0)
+                if (offset != 0 && k == kind::cache)
+                {
+                    if (offset % root->nb[2] != 0)
+                        return std::nullopt;
+                    page = offset / root->nb[2] * cache_tiles();
+                }
+                else if (offset != 0)
                 {
                     auto const a = activation_shape(root);
                     std::size_t const value = offset / sizeof(float);
@@ -874,30 +916,6 @@ namespace ggml_tensix {
 
             ///////////////////////////////////////////////////////////////////
             // Conversions on the host
-
-            void read_converted(ggml_tensor const* root, kind k, std::uint8_t* bytes) const
-            {
-                switch (k)
-                {
-                case kind::weights:
-                {
-                    // only when the CPU runs a product with these weights
-                    // (more than 32 rows): the device's values, in ggml's type
-                    auto const w = read_weights(root);
-                    std::memcpy(bytes, w.data(), w.size());
-                    return;
-                }
-                case kind::activations:
-                    read_activations(root, 0, activation_shape(root)->rows, reinterpret_cast<float*>(bytes));
-                    return;
-                case kind::cache:
-                    read_cache(root, reinterpret_cast<ggml_fp16_t*>(bytes));
-                    return;
-                case kind::raw:
-                    read(bytes, address_of(root->data), ggml_nbytes(root));
-                    return;
-                }
-            }
 
             // ggml's rows of a weight matrix that are converted at a time
             static constexpr std::size_t weights_block = 512 * layout::tile;
@@ -1059,50 +1077,88 @@ namespace ggml_tensix {
                 }
             }
 
-            // The KV cache: llama.cpp's [heads * head size, cells] in F16 and
-            // the device's tiles of each head; only the tile rows of the cells
-            // the tensor has, a head at a time
-            void transfer_cache(ggml_tensor const* t, std::vector<std::uint16_t>& tiles, bool write)
+            // The cells [first, last) of a cache, counted over all streams as
+            // llama.cpp's KV indices are: those of whole rows of tiles, as
+            // many as it takes for some bytes of the tensor, which start
+            // `skipped` bytes after the first cell's. A stream has a whole
+            // number of rows of tiles (is_cache_shape()).
+            struct cache_part
             {
-                std::size_t const head_tiles = capacity_ / layout::tile * head_size_ / layout::tile;
-                std::size_t const used_tiles = std::size_t(t->ne[1]) / layout::tile * head_size_ / layout::tile;
-                std::size_t const used_values = used_tiles * layout::tile_values;
+                std::size_t first, last, skipped;
+            };
+            cache_part cache_part_of(ggml_tensor const* root, std::size_t at, std::size_t size) const
+            {
+                std::size_t const bytes = root->nb[1] * layout::tile;    // of a row of tiles
+                std::size_t const first = at / bytes, last = (at + size + bytes - 1) / bytes;
+                return {first * layout::tile, last * layout::tile, at - first * bytes};
+            }
+
+            // The KV cache: llama.cpp's [heads * head size, cells, streams] in
+            // F16 and the device's tiles of each stream and head. Calls f for
+            // each stream that the part has cells of, with the stream, its
+            // first cell in the part, how many there are, and where the first
+            // one's values are among the part's.
+            template <typename F>
+            void for_each_stream(ggml_tensor const* t, cache_part const& part, F&& f) const
+            {
+                std::size_t const cells = t->ne[1];
+                for (std::size_t from = part.first; from < part.last;)
+                {
+                    std::size_t const stream = from / cells;
+                    std::size_t const to = std::min(part.last, (stream + 1) * cells);
+                    f(stream, from - stream * cells, to - from, (from - part.first) * kv_heads_ * head_size_);
+                    from = to;
+                }
+            }
+
+            // The tiles of `cells` cells of a stream, from cell `first` on, a
+            // head at a time: written from or read into the host's, which are
+            // one head after the other, too
+            void transfer_cache(ggml_tensor const* t, std::size_t stream, std::size_t first, std::size_t cells,
+                std::vector<std::uint16_t>& tiles, bool write)
+            {
+                std::size_t const head_bytes = capacity_ * head_size_ * sizeof(std::uint16_t);
+                std::size_t const values = cells * head_size_;    // of a head
                 for (std::size_t h = 0; h != kv_heads_; ++h)
                 {
-                    transfer(bank_address_of_root(t), layout::bf16_tile_bytes,
-                        h * head_tiles * layout::bf16_tile_bytes, used_values * 2,
-                        reinterpret_cast<std::uint8_t*>(tiles.data() + h * used_values), write);
+                    transfer(bank_address_of_root(t) + stream * stream_bank_bytes(), layout::bf16_tile_bytes,
+                        h * head_bytes + first * head_size_ * sizeof(std::uint16_t), values * sizeof(std::uint16_t),
+                        reinterpret_cast<std::uint8_t*>(tiles.data() + h * values), write);
                 }
             }
-            void write_cache(ggml_tensor const* t, ggml_fp16_t const* values)
+            void write_cache(ggml_tensor const* t, cache_part const& part, ggml_fp16_t const* values)
             {
-                std::size_t const cells = t->ne[1], per_head = cells * head_size_;
-                std::vector<std::uint16_t> tiles(kv_heads_ * per_head);
-                for (std::size_t cell = 0; cell != cells; ++cell)
-                {
-                    for (std::size_t c = 0; c != kv_heads_ * head_size_; ++c)
+                for_each_stream(t, part, [&](std::size_t stream, std::size_t first, std::size_t cells, std::size_t at) {
+                    std::size_t const per_head = cells * head_size_;
+                    std::vector<std::uint16_t> tiles(kv_heads_ * per_head);
+                    for (std::size_t cell = 0; cell != cells; ++cell)
                     {
-                        std::size_t const h = c / head_size_, d = c % head_size_;
-                        tiles[h * per_head + layout::tiled_index(cell, d, head_size_)] =
-                            layout::to_bf16(ggml_fp16_to_fp32(values[cell * kv_heads_ * head_size_ + c]));
+                        for (std::size_t c = 0; c != kv_heads_ * head_size_; ++c)
+                        {
+                            std::size_t const h = c / head_size_, d = c % head_size_;
+                            tiles[h * per_head + layout::tiled_index(cell, d, head_size_)] =
+                                layout::to_bf16(ggml_fp16_to_fp32(values[at + cell * kv_heads_ * head_size_ + c]));
+                        }
                     }
-                }
-                transfer_cache(t, tiles, true);
+                    transfer_cache(t, stream, first, cells, tiles, true);
+                });
             }
-            void read_cache(ggml_tensor const* t, ggml_fp16_t* values) const
+            void read_cache(ggml_tensor const* t, cache_part const& part, ggml_fp16_t* values) const
             {
-                std::size_t const cells = t->ne[1], per_head = cells * head_size_;
-                std::vector<std::uint16_t> tiles(kv_heads_ * per_head);
-                const_cast<replay_engine*>(this)->transfer_cache(t, tiles, false);
-                for (std::size_t cell = 0; cell != cells; ++cell)
-                {
-                    for (std::size_t c = 0; c != kv_heads_ * head_size_; ++c)
+                for_each_stream(t, part, [&](std::size_t stream, std::size_t first, std::size_t cells, std::size_t at) {
+                    std::size_t const per_head = cells * head_size_;
+                    std::vector<std::uint16_t> tiles(kv_heads_ * per_head);
+                    const_cast<replay_engine*>(this)->transfer_cache(t, stream, first, cells, tiles, false);
+                    for (std::size_t cell = 0; cell != cells; ++cell)
                     {
-                        std::size_t const h = c / head_size_, d = c % head_size_;
-                        values[cell * kv_heads_ * head_size_ + c] = ggml_fp32_to_fp16(
-                            layout::from_bf16(tiles[h * per_head + layout::tiled_index(cell, d, head_size_)]));
+                        for (std::size_t c = 0; c != kv_heads_ * head_size_; ++c)
+                        {
+                            std::size_t const h = c / head_size_, d = c % head_size_;
+                            values[at + cell * kv_heads_ * head_size_ + c] = ggml_fp32_to_fp16(
+                                layout::from_bf16(tiles[h * per_head + layout::tiled_index(cell, d, head_size_)]));
+                        }
                     }
-                }
+                });
             }
 
             // A small raw tensor's values on the host (positions, indices,
@@ -1316,7 +1372,7 @@ namespace ggml_tensix {
                 auto const a = activation_shape(x);
                 int const n_dims = ggml_get_op_params_i32(node, 1);
                 int const mode = ggml_get_op_params_i32(node, 2);
-                return a && head_size_ != 0 && x->ne[0] == std::int64_t(head_size_) &&
+                return a && head_size_ != 0 && x->ne[0] == std::int64_t(head_size_) && x->ne[3] == 1 &&
                     n_dims == int(head_size_) && mode == GGML_ROPE_TYPE_NEOX && node->src[2] == nullptr &&
                     pos->type == GGML_TYPE_I32 && pos->ne[0] == x->ne[2] && layout_of(root_of(pos)) == kind::raw &&
                     op_float(node, 6) == 1.0f && op_float(node, 7) == 0.0f && op_float(node, 8) == 1.0f &&
@@ -1566,9 +1622,10 @@ namespace ggml_tensix {
                     offset_in_root(node) == 0 && node->type == GGML_TYPE_F16;
             }
 
-            // A replay per row: the row of the input and the cell of the
-            // cache in runtime parameters (the cache's tile row per core, the
-            // row in the tile, the input's row)
+            // A replay per row: the row of the input and the cell of its
+            // stream in runtime parameters (the cache's tile row per core, the
+            // row in the tile, the input's row), the stream by its address.
+            // llama.cpp counts the cells over all streams.
             void run_kv_write(ggml_tensor const* node)
             {
                 ggml_tensor const* const src = node->src[0];
@@ -1585,15 +1642,19 @@ namespace ggml_tensix {
                 loaded_recording& r = *kv_recording();
                 std::uint32_t const input = address_of_tensor(src, kind::activations);
                 std::uint32_t const cache = address_of_tensor(node, kind::cache);
+                std::int64_t const stream_cells = root_of(node)->ne[1], streams = root_of(node)->ne[2];
                 std::vector<std::pair<std::string, std::uint32_t>> runtime;
                 for (std::size_t row = 0; row != rows; ++row)
                 {
-                    if (cells[row] < 0 || cells[row] >= root_of(node)->ne[1])
+                    if (cells[row] < 0 || cells[row] >= stream_cells * streams)
                         throw std::runtime_error("ggml-tensix: a KV index past the cache");
+                    std::uint64_t const cell = std::uint64_t(cells[row] % stream_cells);
+                    std::uint32_t const stream = std::uint32_t(cells[row] / stream_cells);
                     runtime.clear();
                     for (auto const& p : r.recording->runtime)
-                        runtime.emplace_back(p.name, p.value(std::uint64_t(cells[row]), row));
-                    replay_with(r, {{"input", input}, {"cache", cache}}, runtime);
+                        runtime.emplace_back(p.name, p.value(cell, row));
+                    replay_with(r,
+                        {{"input", input}, {"cache", cache + stream * std::uint32_t(stream_bank_bytes())}}, runtime);
                 }
             }
 
@@ -1606,11 +1667,11 @@ namespace ggml_tensix {
                 return head_size_ / layout::tile;
             }
 
-            // Attention of up to 32 tokens: q per head ([head size, tokens,
-            // heads], the permuted view of an activation), K and V the views
-            // of two caches of one stream, an F16 mask with a row per token,
-            // the recorded scale; no ALiBi, soft-capping, sinks, row lists or
-            // biases
+            // Attention of up to 32 tokens in all: q per head ([head size,
+            // tokens, heads, streams], the permuted view of an activation), K
+            // and V the views of as many streams of two caches, one after the
+            // other, an F16 mask with a row per token, the recorded scale; no
+            // ALiBi, soft-capping, sinks, row lists or biases
             bool supports_attention(ggml_tensor const* node) const
             {
                 ggml_tensor const* const q = node->src[0];
@@ -1626,9 +1687,11 @@ namespace ggml_tensix {
                     {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
                 loaded_recording const* const t =
                     find_recording("TRANSPOSE", {1, 32, 32, std::uint32_t(head_size_)});
-                std::int64_t const tokens = q->ne[1];
+                // each stream has as many tokens as the others
+                std::int64_t const streams = q->ne[3], tokens = q->ne[1] * streams;
                 if (r == nullptr || t == nullptr || mask == nullptr || mask->type != GGML_TYPE_F16 ||
-                    !ggml_is_contiguous(mask) || mask->ne[1] < tokens || mask->ne[2] != 1 || mask->ne[3] != 1)
+                    !ggml_is_contiguous(mask) || mask->ne[2] != 1 || mask->ne[3] != streams ||
+                    (streams == 1 ? mask->ne[1] < tokens : mask->ne[1] != q->ne[1]))
                     return false;
                 // The scheduler asks before the mask has a buffer. Without
                 // one, a mask of 1024 cells and 32 tokens looks like a cache,
@@ -1640,19 +1703,24 @@ namespace ggml_tensix {
                 if (tokens > 1 && head_tiles() % banks_ != 0)
                     return false;
                 auto const qa = activation_shape(root_of(q));
-                bool const q_heads = q->ne[0] == std::int64_t(head_size_) && q->ne[2] == 32 && q->ne[3] == 1 && qa &&
+                bool const q_heads = q->ne[0] == std::int64_t(head_size_) && q->ne[2] == 32 && qa &&
                     qa->rows == std::size_t(tokens) && qa->cols == 32 * head_size_ && offset_in_root(q) == 0 &&
                     q->nb[2] == q->nb[0] * std::size_t(head_size_) &&    // heads one after the other
-                    q->nb[1] == q->nb[2] * 32;                           // tokens one after the other
+                    q->nb[1] == q->nb[2] * 32 &&                         // tokens one after the other
+                    (streams == 1 || q->nb[3] == q->nb[1] * std::size_t(q->ne[1]));    // and streams
                 auto const cache_view = [&](ggml_tensor const* c) {
-                    // [head, cells, kv heads] over a cache of rows of
-                    // kv heads * head: llama.cpp's get_k/get_v, permuted
+                    // [head, cells, kv heads, streams] over a cache of rows
+                    // of kv heads * head: llama.cpp's get_k/get_v, permuted.
+                    // Not more cells than a stream has: the next stream's
+                    // aren't behind them on the device.
                     std::size_t const value = ggml_type_size(GGML_TYPE_F16);
+                    ggml_tensor const* const root = root_of(c);
                     return c->type == GGML_TYPE_F16 && c->ne[0] == std::int64_t(head_size_) &&
-                        c->ne[2] == std::int64_t(kv_heads_) && c->ne[3] == 1 && offset_in_root(c) == 0 &&
+                        c->ne[2] == std::int64_t(kv_heads_) && c->ne[3] == streams && c->ne[1] <= root->ne[1] &&
                         c->nb[0] == value && c->nb[1] == value * kv_heads_ * head_size_ &&
                         c->nb[2] == value * head_size_ &&
-                        layout_of(root_of(c)) == kind::cache && mask->ne[0] == c->ne[1];
+                        layout_of(root) == kind::cache && offset_in_root(c) % root->nb[2] == 0 &&
+                        (streams == 1 || c->nb[3] == root->nb[2]) && mask->ne[0] == c->ne[1];
                 };
                 float const scale = op_float(node, 0);
                 // op parameters: scale, ALiBi bias, soft-cap, precision,
@@ -1715,10 +1783,12 @@ namespace ggml_tensix {
             // attention is replayed for one token after the other, then the
             // same transpose brings all outputs back into rows. The cache
             // already has the cells of all tokens of the batch: each token
-            // sees those up to its position.
+            // sees those up to its position, in its own stream. The tokens
+            // are in the order of their streams.
             void run_attention(ggml_tensor const* node)
             {
-                std::size_t const tokens = std::size_t(node->src[0]->ne[1]);
+                std::size_t const per_stream = std::size_t(node->src[0]->ne[1]);
+                std::size_t const tokens = per_stream * std::size_t(node->src[0]->ne[3]);
                 if (!write_cur_pos(node->src[3], tokens))
                     return run_on_host(node);
                 loaded_recording& transpose = *find_recording("TRANSPOSE", {1, 32, 32, std::uint32_t(head_size_)});
@@ -1733,7 +1803,8 @@ namespace ggml_tensix {
                                            {"output", q_heads}});
                 for (std::uint32_t t = 0; t != tokens; ++t)
                 {
-                    replay_with(attention, {{"q", q_heads + t * token_bytes}, {"k", k}, {"v", v},
+                    std::uint32_t const stream = std::uint32_t(t / per_stream * stream_bank_bytes());
+                    replay_with(attention, {{"q", q_heads + t * token_bytes}, {"k", k + stream}, {"v", v + stream},
                                                {"cur_pos", address_of_own(cur_pos_) + t * std::uint32_t(page_)},
                                                {"out", out_heads + t * token_bytes}});
                 }
@@ -1747,12 +1818,15 @@ namespace ggml_tensix {
             // An operation the engine has to take but has no recording for
             // (SET_ROWS into its cache with more than 32 rows, or from an
             // input in another layout, attention with a mask of another
-            // form): ggml's CPU backend on host copies of
-            // its tensors, converted from and back to their layouts. Waits for
-            // the queue first.
+            // form): ggml's CPU backend on host copies of its tensors,
+            // converted from and back to their layouts. All of each tensor: a
+            // SET_ROWS here converts the cells of every stream. Waits for the
+            // queue first.
             void run_on_host(ggml_tensor const* node)
             {
                 finish();
+                if (log_times())
+                    GGML_LOG_DEBUG("ggml-tensix: %s on the host (%s)\n", ggml_op_desc(node), node->name);
                 if (cpu_ == nullptr)
                 {
                     cpu_ = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
