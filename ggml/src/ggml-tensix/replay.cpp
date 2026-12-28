@@ -42,7 +42,9 @@
 //                tiles of the K x N matrix (TT-NN's in1: ggml's src0
 //                transposed), converted from F32, F16, BF16 or Q8_0
 //   activations  F32 tensors of up to 32 tokens, one row of bfloat16 tiles,
-//                a token per row, the rows beyond the last token zero. A
+//                a token per row. The rows beyond the last token are zero,
+//                or what attention left there for an earlier, longer batch:
+//                no operation mixes rows, and nothing reads those. A
 //                token's values are a row: ne[0] values of a 2-D tensor
 //                [width, tokens], or all heads of a tensor per head
 //                [head size, heads, tokens] (ne[0] is the head size, so
@@ -84,11 +86,13 @@
 //                    and the cell in runtime parameters; other forms (more
 //                    than 32 rows, an input in another layout) run on the
 //                    host, since the cache can only be written here
-//   FLASH_ATTN_EXT   decode attention of one token over the cache: q
-//                    transposed to heads as rows, sdpa_decode up to the
-//                    position in a cur_pos tensor (data written once per
-//                    step, the last cell the mask shows), and the output
-//                    transposed back to the token's row
+//   FLASH_ATTN_EXT   attention over the cache: q transposed to heads as
+//                    rows, for all tokens at once, sdpa_decode for one token
+//                    after the other, each up to its position in a cur_pos
+//                    tensor (data written once per step, the last cell the
+//                    mask shows), and the outputs transposed back. With a
+//                    mask that isn't of this form (several sequences in the
+//                    cache) it runs on the host
 // The patches go through the command queue, in order with the replays, so the
 // same recording serves k and v, gate and up, and all layers within one
 // split; finish() queues a marker and waits for it: once per split, and once
@@ -604,9 +608,10 @@ namespace ggml_tensix {
             }
 
             // The engine's own tensors: the cos and sin rows of rope, the
-            // position attention reads, and the transposed q and output of
-            // attention (one token's heads as rows of tiles). Zero to begin
-            // with, so that the rows nothing writes stay zero.
+            // positions attention reads (a page of bank 0 per token), and the
+            // transposed q and output of attention (every token's heads as
+            // rows of tiles). Zero to begin with, so that the rows nothing
+            // has written are zero.
             void allocate_own_buffers()
             {
                 auto own = [&](std::size_t bytes) {
@@ -620,7 +625,7 @@ namespace ggml_tensix {
                 std::size_t const rope_tiles = head_size_ / layout::tile;    // 32 rows
                 cos_ = own(extent(rope_tiles, layout::bf16_tile_bytes));
                 sin_ = own(extent(rope_tiles, layout::bf16_tile_bytes));
-                cur_pos_ = own(page_ * banks_);
+                cur_pos_ = own(max_rows * page_ * banks_);
                 std::size_t const heads_tiles = layout::tile * head_size_ / layout::tile;    // [1, 32, 32, head]
                 attention_q_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
                 attention_out_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
@@ -1294,7 +1299,7 @@ namespace ggml_tensix {
             // The cos and sin of each row's position, [32 rows, head_size] in
             // bfloat16 tiles (10c's "rows" form of rope), written when the
             // positions change: once per step, for all layers. Rows past the
-            // tokens stay zero, as do those rows of the activations.
+            // tokens are zero, so what rope makes of those rows is, too.
             void write_rope_rows(ggml_tensor const* pos, std::size_t tokens, float freq_base)
             {
                 if (positions_checked_ == pos)
@@ -1347,8 +1352,7 @@ namespace ggml_tensix {
                 // TT-NN's rotary_embedding reads the other half of a head's
                 // row after it may have written the first: into a buffer of
                 // the engine's (as large as q), then copied back. Replays run
-                // in order. (Not the attention's buffers: their rows past
-                // token 0 must stay zero.)
+                // in order.
                 std::uint32_t const tmp = address_of_own(rope_scratch_);
                 replay_with(r, {{"input", input}, {"cos", address_of_own(cos_)}, {"sin", address_of_own(sin_)},
                                    {"output", tmp}});
@@ -1459,10 +1463,17 @@ namespace ggml_tensix {
             ///////////////////////////////////////////////////////////////////
             // FLASH_ATTN_EXT
 
-            // Decode attention of one token: q per head ([head size, 1 token,
+            // A token's heads as rows, in tiles
+            std::size_t head_tiles() const noexcept
+            {
+                return head_size_ / layout::tile;
+            }
+
+            // Attention of up to 32 tokens: q per head ([head size, tokens,
             // heads], the permuted view of an activation), K and V the views
-            // of two caches of one stream, an F16 mask, the recorded scale; no
-            // ALiBi, soft-capping, sinks, row lists or biases
+            // of two caches of one stream, an F16 mask with a row per token,
+            // the recorded scale; no ALiBi, soft-capping, sinks, row lists or
+            // biases
             bool supports_attention(ggml_tensor const* node) const
             {
                 ggml_tensor const* const q = node->src[0];
@@ -1478,14 +1489,24 @@ namespace ggml_tensix {
                     {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
                 loaded_recording const* const t =
                     find_recording("TRANSPOSE", {1, 32, 32, std::uint32_t(head_size_)});
+                std::int64_t const tokens = q->ne[1];
                 if (r == nullptr || t == nullptr || mask == nullptr || mask->type != GGML_TYPE_F16 ||
-                    layout_of(root_of(mask)) != kind::raw)
+                    !ggml_is_contiguous(mask) || mask->ne[1] < tokens || mask->ne[2] != 1 || mask->ne[3] != 1)
+                    return false;
+                // The scheduler asks before the mask has a buffer. Without
+                // one, a mask of 1024 cells and 32 tokens looks like a cache,
+                // which has the same shape. With a buffer this is asked again.
+                if (root_of(mask)->buffer != nullptr && layout_of(root_of(mask)) != kind::raw)
+                    return false;
+                // the tiles of the tokens after the first have to start in
+                // bank 0, too (run_attention())
+                if (tokens > 1 && head_tiles() % banks_ != 0)
                     return false;
                 auto const qa = activation_shape(root_of(q));
-                bool const one_token = q->ne[0] == std::int64_t(head_size_) && q->ne[1] == 1 &&
-                    q->ne[2] == 32 && q->ne[3] == 1 && qa && qa->rows == 1 &&
-                    qa->cols == 32 * head_size_ && offset_in_root(q) == 0 &&
-                    q->nb[2] == q->nb[0] * std::size_t(head_size_);    // heads one after the other
+                bool const q_heads = q->ne[0] == std::int64_t(head_size_) && q->ne[2] == 32 && q->ne[3] == 1 && qa &&
+                    qa->rows == std::size_t(tokens) && qa->cols == 32 * head_size_ && offset_in_root(q) == 0 &&
+                    q->nb[2] == q->nb[0] * std::size_t(head_size_) &&    // heads one after the other
+                    q->nb[1] == q->nb[2] * 32;                           // tokens one after the other
                 auto const cache_view = [&](ggml_tensor const* c) {
                     // [head, cells, kv heads] over a cache of rows of
                     // kv heads * head: llama.cpp's get_k/get_v, permuted
@@ -1499,64 +1520,86 @@ namespace ggml_tensix {
                 float const scale = op_float(node, 0);
                 // op parameters: scale, ALiBi bias, soft-cap, precision,
                 // a limit of cells (0: the mask's)
-                return one_token && cache_view(k) && cache_view(v) && op_float(node, 1) == 0.0f &&
+                return q_heads && cache_view(k) && cache_view(v) && op_float(node, 1) == 0.0f &&
                     op_float(node, 2) == 0.0f && ggml_get_op_params_i32(node, 4) == 0 &&
                     std::abs(scale - float(r->recording->attribute_or("scale", 0))) <= 1e-6f * scale &&
                     node->type == GGML_TYPE_F32 && address_for(node, kind::activations).has_value();
             }
 
-            // The last cell the token sees: its row of the mask is 0 for the
+            // The last cell each token sees: its row of the mask is 0 for the
             // cells 0 to L - 1 and -inf for the rest, which is what
             // sdpa_decode's causal attention up to position L - 1 computes.
-            // Written into the cur_pos tensor when it changes: once per step.
-            void write_cur_pos(ggml_tensor const* mask)
+            // Written into the cur_pos tensors when they change: once per
+            // step. False if a row isn't like that: the recording can't take
+            // this mask, and nothing is written.
+            bool write_cur_pos(ggml_tensor const* mask, std::size_t tokens)
             {
-                if (mask_checked_ == mask)
-                    return;
+                if (mask_checked_ == mask && cur_pos_values_.size() == tokens)
+                    return true;
                 std::size_t const n_kv = std::size_t(mask->ne[0]);
-                auto const row = read_values<ggml_fp16_t>(mask, n_kv);
-                std::size_t visible = 0;
-                while (visible != n_kv && ggml_fp16_to_fp32(row[visible]) == 0.0f)
-                    ++visible;
-                for (std::size_t c = visible; c != n_kv; ++c)
+                auto const values = read_values<ggml_fp16_t>(mask, n_kv * tokens);
+                std::vector<std::int32_t> positions(tokens);
+                for (std::size_t t = 0; t != tokens; ++t)
                 {
-                    if (!std::isinf(ggml_fp16_to_fp32(row[c])))
-                        throw std::runtime_error("ggml-tensix: attention's mask isn't causal over the "
-                                                 "first cells; the recording can't take it");
+                    ggml_fp16_t const* const row = values.data() + t * n_kv;
+                    std::size_t visible = 0;
+                    while (visible != n_kv && ggml_fp16_to_fp32(row[visible]) == 0.0f)
+                        ++visible;
+                    if (visible == 0 || visible > capacity_)
+                        return false;
+                    for (std::size_t c = visible; c != n_kv; ++c)
+                    {
+                        if (!std::isinf(ggml_fp16_to_fp32(row[c])))
+                            return false;
+                    }
+                    positions[t] = std::int32_t(visible - 1);
                 }
-                if (visible == 0 || visible > capacity_)
-                    throw std::runtime_error("ggml-tensix: attention over no cells or past the capacity");
-                std::int32_t const position = std::int32_t(visible - 1);
-                if (position != cur_pos_value_)
+                if (positions != cur_pos_values_)
                 {
                     before_rewriting_data();
-                    std::uint8_t bytes[sizeof(position)];
-                    std::memcpy(bytes, &position, sizeof(position));
-                    transfer(bank_address_of(cur_pos_), page_, 0, sizeof(bytes), bytes, true);
-                    cur_pos_value_ = position;
+                    // a page for each token, all in bank 0, one after the
+                    // other: written as one page
+                    std::vector<std::uint8_t> pages(tokens * page_, 0);
+                    for (std::size_t t = 0; t != tokens; ++t)
+                        std::memcpy(pages.data() + t * page_, &positions[t], sizeof(positions[t]));
+                    transfer(bank_address_of(cur_pos_), pages.size(), 0, pages.size(), pages.data(), true);
+                    cur_pos_values_ = std::move(positions);
                 }
-                mask_checked_ = mask;
+                mask_checked_ = mask;    // not before: finish() forgets it
+                return true;
             }
 
-            // Three replays: q's row of heads transposed to heads as rows
-            // ([1, 32, 32, head] with dimensions 1 and 2 swapped: token 0's
-            // tiles are then q as sdpa_decode reads it), the attention into
-            // the engine's buffer of heads as rows, and the same transpose
-            // back into the output's row (the rows of the other tokens are
-            // the zero tiles sdpa_decode doesn't write)
+            // The recorded transpose ([1, 32 heads, 32 rows, head] with
+            // dimensions 1 and 2 swapped) makes each token's row of heads a
+            // tile row of heads as rows, which is q as sdpa_decode reads it.
+            // Its tiles are a whole number of pages in every bank, so token
+            // t's q is a buffer of its own that starts in bank 0, t times
+            // that far into the transposed one, and its output likewise. The
+            // attention is replayed for one token after the other, then the
+            // same transpose brings all outputs back into rows. The cache
+            // already has the cells of all tokens of the batch: each token
+            // sees those up to its position.
             void run_attention(ggml_tensor const* node)
             {
-                write_cur_pos(node->src[3]);
+                std::size_t const tokens = std::size_t(node->src[0]->ne[1]);
+                if (!write_cur_pos(node->src[3], tokens))
+                    return run_on_host(node);
                 loaded_recording& transpose = *find_recording("TRANSPOSE", {1, 32, 32, std::uint32_t(head_size_)});
                 loaded_recording& attention = *find_recording("FLASH_ATTN_EXT",
                     {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
                 std::uint32_t const q_heads = address_of_own(attention_q_);
                 std::uint32_t const out_heads = address_of_own(attention_out_);
+                std::uint32_t const k = address_of_tensor(node->src[1], kind::cache);
+                std::uint32_t const v = address_of_tensor(node->src[2], kind::cache);
+                std::uint32_t const token_bytes = std::uint32_t(head_tiles() / banks_ * layout::bf16_tile_bytes);
                 replay_with(transpose, {{"input", address_of_tensor(node->src[0], kind::activations)},
                                            {"output", q_heads}});
-                replay_with(attention, {{"q", q_heads}, {"k", address_of_tensor(node->src[1], kind::cache)},
-                                           {"v", address_of_tensor(node->src[2], kind::cache)},
-                                           {"cur_pos", address_of_own(cur_pos_)}, {"out", out_heads}});
+                for (std::uint32_t t = 0; t != tokens; ++t)
+                {
+                    replay_with(attention, {{"q", q_heads + t * token_bytes}, {"k", k}, {"v", v},
+                                               {"cur_pos", address_of_own(cur_pos_) + t * std::uint32_t(page_)},
+                                               {"out", out_heads + t * token_bytes}});
+                }
                 replay_with(transpose, {{"input", out_heads},
                                            {"output", address_of_tensor(node, kind::activations)}});
             }
@@ -1566,7 +1609,8 @@ namespace ggml_tensix {
 
             // An operation the engine has to take but has no recording for
             // (SET_ROWS into its cache with more than 32 rows, or from an
-            // input in another layout): ggml's CPU backend on host copies of
+            // input in another layout, attention with a mask of another
+            // form): ggml's CPU backend on host copies of
             // its tensors, converted from and back to their layouts. Waits for
             // the queue first.
             void run_on_host(ggml_tensor const* node)
@@ -1645,7 +1689,7 @@ namespace ggml_tensix {
             device_address cos_ = 0, sin_ = 0, cur_pos_ = 0, attention_q_ = 0, attention_out_ = 0, rope_scratch_ = 0;
             std::vector<std::int32_t> rope_positions_;
             float rope_freq_base_ = 0;
-            std::int32_t cur_pos_value_ = -1;
+            std::vector<std::int32_t> cur_pos_values_;    // of the last step's tokens
             // the positions and mask checked in this split
             ggml_tensor const* positions_checked_ = nullptr;
             ggml_tensor const* mask_checked_ = nullptr;
