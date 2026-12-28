@@ -7,7 +7,7 @@
 // (GGML_TENSIX_ENGINE=replay, GGML_TENSIX_BUNDLE, GGML_TENSIX_CHIP; in ttsim
 // the simulator's).
 //
-//   --gguf FILE [--layers 0,35] [--rows 32,7,1]
+//   --gguf FILE [--layers 0,35 | --tensors NAMES] [--rows 32,7,1]
 //       the seven matrix products of the given layers of a Qwen3-4B GGUF
 //       (q, k, v, o, gate, up, down), one graph per layer and number of rows
 //       with all seven, through the backend with the GGUF's weights and
@@ -22,6 +22,11 @@
 //         - float64 with the GGUF's weights and the activations as given:
 //           what the conversions cost on top, about 1 % (10a: 0.84-0.87 %)
 //         - ggml's CPU backend on the same weights and activations
+//       With --tensors NAMES instead of --layers the products with these
+//       weights, one graph per weight. token_embd.weight is the output layer
+//       of a model that ties it to the embedding. Refused where the memory
+//       isn't enough for it, as on a node of the card: there --model with
+//       --reference tests the output layer.
 //   --layer FILE [--layers 0,35] [--lengths 1,33,50,300]
 //       one decoding step of a whole Qwen3-4B layer (12b.2): the graph of
 //       llama.cpp's Qwen3 layer for one token, with the GGUF's weights, a KV
@@ -35,9 +40,10 @@
 //           [--write-reference FILE | --reference FILE]
 //       a whole model: the same prompt through llama.cpp on the CPU alone,
 //       and then with all layers and the KV cache on the backend (the output
-//       layer's weights on the CPU), flash attention on in both; the last
+//       layer too, if the bundle has it), flash attention on in both; the last
 //       position's logits compared, then N tokens decoded greedily by both.
-//       The scheduler's splits of each step are counted (GGML_SCHED_DEBUG=1).
+//       The scheduler's splits of each step are counted (GGML_SCHED_DEBUG=1),
+//       and it is printed where its time goes (GGML_TENSIX_TIMES=1).
 //       The model has to fit into the CPU's memory for the first half. Where
 //       it doesn't, as on a node of the card, --reference takes the results
 //       of the CPU from a file that --write-reference has written on another
@@ -215,6 +221,9 @@ namespace {
             ggml_set_name(ws.back(), w.name.c_str());
         }
         ggml_backend_buffer_t const wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+        // ggml would abort, and the card's command queue not be given back
+        if (wbuf == nullptr)
+            throw std::runtime_error("the backend has no memory for the weights");
         ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         for (std::size_t i = 0; i != n; ++i)
             ggml_backend_tensor_set(ws[i], weights[i].bytes.data(), 0, weights[i].bytes.size());
@@ -245,7 +254,11 @@ namespace {
                 throw std::runtime_error("the scheduler can't allocate the graph");
         }
         else
+        {
             gbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+            if (gbuf == nullptr)
+                throw std::runtime_error("the backend has no memory for the inputs and outputs");
+        }
         for (std::size_t i = 0; i != n; ++i)
         {
             if (!scheduled && !ggml_backend_supports_op(backend, ys[i]))
@@ -282,13 +295,66 @@ namespace {
         return outputs;
     }
 
-    bool test_products(std::string const& file, std::vector<int> const& layers, std::vector<int> const& row_counts)
+    // In bytes
+    double available_memory()
+    {
+        std::ifstream in("/proc/meminfo");
+        for (std::string line; std::getline(in, line);)
+        {
+            double kb = 0;
+            if (std::sscanf(line.c_str(), "MemAvailable: %lf kB", &kb) == 1)
+                return kb * 1024;
+        }
+        throw std::runtime_error("can't tell how much memory is available");
+    }
+
+    // Refuses a tensor that the products can't be tested with, for at most
+    // `rows` rows. To be called before the backend is used: a program that
+    // aborts, or is killed for want of memory, doesn't give the card's command
+    // queue back.
+    void check_tensor(ggml_tensor const* t, std::string const& name, int rows)
+    {
+        if (t == nullptr)
+            throw std::runtime_error("no tensor " + name);
+        // A matrix of whole tiles, as device_weights() needs it, of a type
+        // that dequantized() converts and ggml_mul_mat() takes without a scale
+        bool const whole_tiles = ggml_nelements(t) != 0 && t->ne[0] % std::int64_t(layout::tile) == 0 &&
+            t->ne[1] % std::int64_t(layout::tile) == 0 && t->ne[2] == 1 && t->ne[3] == 1;
+        bool const converts = t->type == GGML_TYPE_F32 || ggml_get_type_traits(t->type)->to_float != nullptr;
+        if (!whole_tiles || !converts || ggml_needs_scale(t->type))
+            throw std::runtime_error(name + " isn't a matrix the test can compute references for");
+
+        // Of the weight, at most four copies as floats at a time, and its
+        // bytes twice. For more than 32 rows it is read back for the CPU: a
+        // fifth copy, and its bytes four times. Of the rows, four copies of
+        // the inputs as floats (two here, two in the graphs), and of the
+        // outputs eight (the backend's and the CPU's, two each, and two
+        // references in float64).
+        bool const read_back = rows > 32;
+        double const needed = (read_back ? 4.0 : 2.0) * double(ggml_nbytes(t)) +
+            sizeof(float) *
+                ((read_back ? 5.0 : 4.0) * double(ggml_nelements(t)) +
+                    rows * (4.0 * double(t->ne[0]) + 8.0 * double(t->ne[1])));
+        if (needed > available_memory())
+            throw std::runtime_error("not enough memory for the products with " + name);
+    }
+
+    // tensors: the names of weights to use instead of the layers'
+    bool test_products(std::string const& file, std::vector<int> const& layers, std::vector<std::string> const& tensors,
+        std::vector<int> const& row_counts)
     {
         ggml_context* meta = nullptr;
         gguf_init_params const gp = {true, &meta};
         gguf_context* const g = gguf_init_from_file(file.c_str(), gp);
         if (g == nullptr)
             throw std::runtime_error("can't read " + file);
+        if (std::any_of(row_counts.begin(), row_counts.end(), [](int rows) { return rows < 1; }))
+            throw std::runtime_error("--rows takes numbers of at least 1");
+
+        // before the backend is used, see check_tensor()
+        int const most_rows = row_counts.empty() ? 0 : *std::max_element(row_counts.begin(), row_counts.end());
+        for (std::string const& name : tensors)
+            check_tensor(ggml_get_tensor(meta, name.c_str()), name, most_rows);
 
         ggml_backend_t const tensix = ggml_backend_tensix_init();
         ggml_backend_t const cpu = cpu_backend();
@@ -296,17 +362,37 @@ namespace {
             throw std::runtime_error("no Tensix or CPU backend");
         std::printf("Tensix device: %s\n", ggml_backend_dev_description(ggml_backend_get_device(tensix)));
 
-        char const* const names[] = {"attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"};
+        struct group
+        {
+            std::string title;
+            std::vector<std::string> names, weights;    // as printed, in the file
+        };
+        std::vector<group> groups;
+        for (std::string const& tensor : tensors)
+            groups.push_back({tensor, {tensor.substr(0, tensor.find('.'))}, {tensor}});
+        if (tensors.empty())
+        {
+            for (int layer : layers)
+            {
+                group one{"layer " + std::to_string(layer), {}, {}};
+                for (char const* name : {"attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"})
+                {
+                    one.names.push_back(name);
+                    one.weights.push_back("blk." + std::to_string(layer) + "." + name + ".weight");
+                }
+                groups.push_back(std::move(one));
+            }
+        }
         bool ok = true;
         std::mt19937 gen(1);
         std::normal_distribution<float> normal(0.0f, 1.0f);
-        for (int layer : layers)
+        for (group const& one : groups)
         {
             std::vector<weight> weights;
             std::vector<std::vector<float>> gguf_w, device_w;
-            for (char const* name : names)
+            for (std::string const& name : one.weights)
             {
-                weights.push_back(read_weight(g, meta, file, "blk." + std::to_string(layer) + "." + name + ".weight"));
+                weights.push_back(read_weight(g, meta, file, name));
                 gguf_w.push_back(dequantized(weights.back()));
                 device_w.push_back(device_weights(gguf_w.back(), weights.back().k, weights.back().n));
             }
@@ -325,9 +411,9 @@ namespace {
                 double t_tensix = 0, t_cpu = 0;
                 auto const out = run_products(tensix, weights, inputs, rows, &t_tensix);
                 auto const ref_cpu = run_products(cpu, weights, inputs, rows, &t_cpu);
-                std::printf("\n== layer %d, %d rows: 7 products in one graph, %.2f s on the Tensix backend, "
-                            "%.3f s on the CPU\n",
-                    layer, rows, t_tensix, t_cpu);
+                std::printf("\n== %s, %d rows: %zu products in one graph, %.4f s on the Tensix backend, "
+                            "%.4f s on the CPU\n",
+                    one.title.c_str(), rows, weights.size(), t_tensix, t_cpu);
                 std::printf("%-12s %-22s %-22s %-22s %-22s\n", "product", "vs float64 (device)",
                     "vs float64 (GGUF)", "CPU vs float64 (GGUF)", "vs CPU backend");
                 for (std::size_t i = 0; i != weights.size(); ++i)
@@ -344,7 +430,7 @@ namespace {
                         e_dev.norm <= 0.0125 && e_gguf.norm <= 0.0175 :
                         e_dev.norm <= 0.005 && e_dev.largest <= 0.01 && e_gguf.norm <= 0.0125;
                     ok = ok && pass;
-                    std::printf("%-12s %-22s %-22s %-22s %-22s %s\n", names[i], str(e_dev).c_str(),
+                    std::printf("%-12s %-22s %-22s %-22s %-22s %s\n", one.names[i].c_str(), str(e_dev).c_str(),
                         str(e_gguf).c_str(), str(error_of(ref_cpu[i], ref_gguf)).c_str(),
                         str(error_of(out[i], ref_cpu[i])).c_str(), pass ? "ok" : "FAILED");
                 }
@@ -739,15 +825,8 @@ namespace {
         llama_model_params mp = llama_model_default_params();
         static ggml_backend_dev_t tensix_devices[2] = {ggml_backend_dev_by_name("Tensix"), nullptr};
         static ggml_backend_dev_t no_devices[1] = {nullptr};
-        // the output layer's weights stay on the CPU: their product isn't
-        // one of the recorded shapes, and with them on the backend the CPU
-        // would read them back at every step
-        static llama_model_tensor_buft_override const output_on_cpu[2] = {
-            {"^output\\.weight$", ggml_backend_cpu_buffer_type()}, {nullptr, nullptr}};
         mp.devices = tensix ? tensix_devices : no_devices;
         mp.n_gpu_layers = tensix ? layers_on_device : 0;
-        if (tensix)
-            mp.tensor_buft_overrides = output_on_cpu;
         mp.load_mode = LLAMA_LOAD_MODE_NONE;
         m.model = llama_model_load_from_file(file.c_str(), mp);
         if (m.model == nullptr)
@@ -770,9 +849,11 @@ namespace {
         m.batch = llama_batch_ext_init(m.ctx);
     }
 
-    // decodes tokens, returns the last position's logits
+    // decodes tokens, returns the last position's logits; the time is that of
+    // the whole step, with the batch made
     std::vector<float> decode(model_run& m, std::vector<llama_token> const& tokens, double* seconds)
     {
+        auto const t0 = std::chrono::steady_clock::now();
         llama_batch_ext_clear(m.batch);
         for (std::size_t i = 0; i != tokens.size(); ++i)
         {
@@ -782,7 +863,6 @@ namespace {
                 !llama_batch_ext_set_output_logits(m.batch, idx, i + 1 == tokens.size()))
                 throw std::runtime_error("can't make the batch");
         }
-        auto const t0 = std::chrono::steady_clock::now();
         if (llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, m.batch) != 0)
             throw std::runtime_error("llama_process failed");
         *seconds = seconds_since(t0);
@@ -824,6 +904,85 @@ namespace {
     };
     split_counter splits;
 
+    // Where the time of a step on the backend goes, from the backend's debug
+    // output (GGML_TENSIX_TIMES=1). Each line comes when what it tells of has
+    // ended, so the time of its arrival is that moment.
+    struct step_times
+    {
+        struct sum
+        {
+            int n = 0;
+            double ms = 0, bytes = 0;    // of the tensors: tiles take more
+
+            void add(double ms_, double bytes_ = 0)
+            {
+                ++n;
+                ms += ms_;
+                bytes += bytes_;
+            }
+        };
+        std::chrono::steady_clock::time_point begin, last_end;    // of the step, of the last graph
+        double before = 0;                                        // ms from begin to the first graph
+        sum graphs, waits, engine_reads;                          // the last two are within the graphs
+        sum reads, writes, after;                                 // copies outside the graphs, after: since the last
+
+        static double ms(std::chrono::steady_clock::duration d)
+        {
+            return std::chrono::duration<double, std::milli>(d).count();
+        }
+
+        void add(char const* line)
+        {
+            auto const now = std::chrono::steady_clock::now();
+            int nodes = 0;
+            double t = 0, bytes = 0;
+            if (std::sscanf(line, "ggml-tensix: graph of %d nodes in %lf", &nodes, &t) == 2)
+            {
+                if (graphs.n == 0)
+                    before = ms(now - begin) - t;
+                graphs.add(t);
+                last_end = now;
+                after = {};
+            }
+            else if (std::sscanf(line, "ggml-tensix: engine waited %lf", &t) == 1)
+                waits.add(t);
+            else if (std::sscanf(line, "ggml-tensix: engine read %lf bytes in %lf", &bytes, &t) == 2)
+                engine_reads.add(t, bytes);
+            else if (std::sscanf(line, "ggml-tensix: read %lf bytes in %lf", &bytes, &t) == 2)
+            {
+                reads.add(t, bytes);
+                after.add(t, bytes);
+            }
+            else if (std::sscanf(line, "ggml-tensix: wrote %lf bytes in %lf", &bytes, &t) == 2)
+            {
+                writes.add(t, bytes);
+                after.add(t, bytes);
+            }
+        }
+
+        // total: of the whole step, which has just ended
+        void print(double total) const
+        {
+            if (graphs.n == 0)
+                return;
+            double const until_end = ms(last_end - begin);
+            // "before" has the building of the graph in it, which this test
+            // does for each step (LLAMA_GRAPH_REUSE_DISABLE). The rest of the
+            // graphs' time: preparing and writing the commands, waiting for
+            // space in the queue, and operations that the engine runs on the
+            // CPU.
+            std::printf("times in ms: %.1f before the backend's first graph, %.1f in its %d graphs, %.1f between them, "
+                        "%.1f after the last\n",
+                before, graphs.ms, graphs.n, std::max(until_end - before - graphs.ms, 0.0), total - until_end);
+            std::printf("  in the graphs: %d waits for the card %.1f, %d values read %.1f, the rest %.1f\n", waits.n,
+                waits.ms, engine_reads.n, engine_reads.ms, graphs.ms - waits.ms - engine_reads.ms);
+            std::printf("  outside of them: %d tensors read %.1f (%.0f bytes), %d written %.1f (%.0f bytes); of that "
+                        "after the last graph %.1f\n",
+                reads.n, reads.ms, reads.bytes, writes.n, writes.ms, writes.bytes, after.ms);
+        }
+    };
+    step_times times;
+
     void count_splits(ggml_log_level level, char const* text, void*)
     {
         // continuations belong to the message before them
@@ -842,6 +1001,8 @@ namespace {
                 splits.backends += (splits.backends.empty() ? "" : ", ") + name;
             }
         }
+        if (level == GGML_LOG_LEVEL_DEBUG)
+            times.add(text);
         if (last != GGML_LOG_LEVEL_DEBUG)
             std::fputs(text, stderr);
     }
@@ -1051,8 +1212,11 @@ namespace {
             auto const& [t_cpu, l_cpu] = ref.steps[step];
             double t_tensix = 0;
             splits = {};
+            times = {};
+            times.begin = std::chrono::steady_clock::now();
             auto const l_tensix = decode(tensix, in, &t_tensix);
             split_counter const step_splits = splits;
+            step_times const step_times_ = times;
             auto const top_cpu = top(l_cpu, 5);
             auto const top_tensix = top(l_tensix, 5);
             std::string const piece_cpu = piece(tensix.model, top_cpu[0]);
@@ -1067,9 +1231,11 @@ namespace {
                 piece_cpu.c_str(), overlap);
             std::printf("splits of the step on the Tensix side: %d (%s)\n", step_splits.splits,
                 step_splits.backends.c_str());
+            step_times_.print(t_tensix * 1000);
             same_tokens = same_tokens && top_tensix[0] == top_cpu[0];
             // a decoding step (one token) is one split on the backend, with
-            // the embedding and the output layer on the CPU around it
+            // the embedding on the CPU before it, and the output layer after
+            // it if the bundle has no recording for that
             if (step > 0 && step_splits.on_tensix != 1)
             {
                 std::printf("a decoding step must be one split on the Tensix backend: FAIL\n");
@@ -1089,6 +1255,7 @@ namespace {
         std::string const& written, std::string const& given)
     {
         setenv("GGML_SCHED_DEBUG", "1", 1);
+        setenv("GGML_TENSIX_TIMES", "1", 1);
         setenv("LLAMA_GRAPH_REUSE_DISABLE", "1", 1);
         llama_log_set(count_splits, nullptr);
         // first, a mistake in the file's name shows before anything is set up
@@ -1140,11 +1307,12 @@ namespace {
 int main(int argc, char** argv)
 {
     std::string gguf, model, layer, written, given, prompt = "The capital of France is";
+    std::vector<std::string> tensors;
     std::vector<int> layers = {0, 35}, rows = {32, 7, 1}, lengths = {1, 33, 50, 300};
     int tokens = 1, layers_on_device = -1;    // all
     // an option without a value or an unknown one is an error: without its
     // --reference the test would load the whole model on the CPU
-    bool usage = argc % 2 == 0;
+    bool usage = argc % 2 == 0, layers_given = false;
     try
     {
         for (int i = 1; i + 1 < argc; i += 2)
@@ -1165,7 +1333,16 @@ int main(int argc, char** argv)
             else if (a == "--lengths")
                 lengths = int_list(v);
             else if (a == "--layers")
+            {
                 layers = int_list(v);
+                layers_given = true;
+            }
+            else if (a == "--tensors")
+            {
+                std::stringstream names(v);
+                for (std::string name; std::getline(names, name, ',');)
+                    tensors.push_back(name);
+            }
             else if (a == "--rows")
                 rows = int_list(v);
             else if (a == "--tokens")
@@ -1186,11 +1363,13 @@ int main(int argc, char** argv)
     {
         usage = true;
     }
+    // the tensors take the place of the layers
+    usage = usage || (!tensors.empty() && (gguf.empty() || layers_given));
     if (usage || int(!gguf.empty()) + int(!layer.empty()) + int(!model.empty()) != 1 || tokens < 0 ||
         (model.empty() && !(written.empty() && given.empty())) || (!written.empty() && !given.empty()))
     {
         std::fprintf(stderr,
-            "usage: test-tensix-replay --gguf FILE [--layers 0,35] [--rows 32,7,1]\n"
+            "usage: test-tensix-replay --gguf FILE [--layers 0,35 | --tensors NAMES] [--rows 32,7,1]\n"
             "       test-tensix-replay --layer FILE [--layers 0,35] [--lengths 1,33,50,300]\n"
             "       test-tensix-replay --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]\n"
             "                          [--write-reference FILE | --reference FILE]\n");
@@ -1198,7 +1377,7 @@ int main(int argc, char** argv)
     }
     try
     {
-        bool const ok = !gguf.empty() ? test_products(gguf, layers, rows) :
+        bool const ok = !gguf.empty() ? test_products(gguf, layers, tensors, rows) :
             !layer.empty()            ? test_layer(layer, layers, lengths) :
                                         test_model(model, prompt, tokens, layers_on_device, written, given);
         std::printf("\nVERDICT %s\n", ok ? "passed" : "FAILED");

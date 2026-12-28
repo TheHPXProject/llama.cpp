@@ -189,14 +189,4 @@ namespace ggml_tensix::layout {
     {
         return h * capacity * head_size + tiled_index(cell, d, head_size);
     }
-
-    // And back: the first `rows` rows of a row of bfloat16 tiles as floats
-    inline void untilize_bf16(std::size_t rows, std::size_t cols, std::uint16_t const* in, float* out)
-    {
-        for (std::size_t r = 0; r != rows; ++r)
-        {
-            for (std::size_t c = 0; c != cols; ++c)
-                out[r * cols + c] = from_bf16(in[c / tile * tile_values + index_in_tile(r, c % tile)]);
-        }
-    }
 }    // namespace ggml_tensix::layout

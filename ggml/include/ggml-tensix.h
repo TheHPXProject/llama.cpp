@@ -16,7 +16,11 @@
 // test-backend-ops, anywhere. Chosen with the environment variable
 // GGML_TENSIX_ENGINE: "emulated" (the default) or, built with
 // GGML_TENSIX_REPLAY, "replay", which replays the recordings in the card's
-// memory (so far in ttsim, with the matrix products only).
+// memory: a decoding step's whole layers of Qwen3-4B.
+//
+// GGML_TENSIX_TIMES=1 writes to the debug log how long each graph and each
+// copy of a tensor took, and within the graphs each wait for the card and
+// each value read from it.
 
 #pragma once
 
