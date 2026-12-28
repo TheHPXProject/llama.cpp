@@ -445,6 +445,7 @@ engine::engine(engine_options opts)
       seqs_(budgets_.size()
             + static_cast<size_t>(std::max<int32_t>(
                 opts.lib.initial_idle_slots, 0))),
+      max_guessed_tokens_(opts.lib.max_guessed_tokens),
       n_seq_max_(opts.lib.n_seq_max),
       max_active_(opts.lib.max_active),
       waiting_queue_(opts.preload.waiting_queue),
@@ -463,6 +464,17 @@ engine::engine(engine_options opts)
     if (opts.lib.ctx == nullptr) {
         throw std::invalid_argument(
             "engine_options::lib.ctx must be non-null");
+    }
+    if (max_guessed_tokens_ < 0) {
+        throw std::invalid_argument(
+            "engine_options::lib.max_guessed_tokens must not be negative");
+    }
+    if (const llama_model * const model = llama_get_model(opts.lib.ctx);
+        max_guessed_tokens_ != 0 &&
+        (llama_model_is_recurrent(model) || llama_model_is_hybrid(model))) {
+        throw std::invalid_argument(
+            "engine_options::lib.max_guessed_tokens needs a model whose cache "
+            "can drop its last tokens");
     }
     // a unified cache gives each sequence the whole context
     if (llama_n_ctx_seq(opts.lib.ctx) == llama_n_ctx(opts.lib.ctx)) {
@@ -561,7 +573,8 @@ engine::engine(engine_options opts)
     // once. The preloaded requests need their logits: with those, the first
     // sequence only tells whether the context fits.
     if (opts.lib.sample_on_device && !seqs_.empty()) {
-        device_samplers_.emplace(ctx_);
+        device_samplers_.emplace(
+            ctx_, static_cast<uint32_t>(1 + max_guessed_tokens_));
         bool on_device = device_samplers_->add(0);
         if (!budgets_.empty()) device_samplers_->remove(0);
         for (size_t s = budgets_.size(); on_device && s < seqs_.size(); s++) {
@@ -1455,6 +1468,8 @@ bool engine::finalize_and_fulfill(seq_state & seq, int32_t iter,
             "kv_cleared seq=%d pos_max_at_clear=%d cross_talk_ok=1",
             seq.seq_id, seq.pos_max_at_clear);
     }
+
+    if (!seq.text.empty()) guesser_.remember(seq.generated_tokens);
 
     // Streaming Slice 8: close the per-seq token stream with
     // reason=completed before fulfilling the request_result promise.
@@ -3307,6 +3322,9 @@ bool engine::admit_one(int32_t              reuse_seq,
     // prompt is still a copy of the shared prompt source, so the
     // resulting prefill rows are byte-identical to M1b / M0.
     rseq.prompt_tokens          = std::move(w.prompt_tokens);
+    rseq.guesses.clear();
+    rseq.text.clear();
+    if (max_guessed_tokens_ != 0) rseq.text = rseq.prompt_tokens;
     // M6a: move the waiter's sampling_config into the bound slot.
     // Symmetric with the prompt_tokens hand-off; both are per-request
     // inputs fixed at admission.
@@ -3892,7 +3910,58 @@ int32_t engine::iter_build_batch(int32_t iter, llama_batch & batch,
             }
         }
     }
+    if (max_guessed_tokens_ != 0) add_guesses(batch, active_idx);
     return batch.n_tokens;
+}
+
+// After the rows that the requests need, so that guesses can't take their room.
+// They count as decode rows, but have no decode_row trace events.
+void engine::add_guesses(llama_batch & batch,
+                         const std::vector<int32_t> & active_idx) {
+    const int32_t capacity = std::min(
+        batch_capacity_, static_cast<int32_t>(llama_n_batch(ctx_)));
+    const int32_t n_ctx_seq = static_cast<int32_t>(llama_n_ctx_seq(ctx_));
+    for (const int32_t s : active_idx) {
+        seq_state & seq = seqs_[s];
+        if (!seq.prefill_complete || seq.text.empty()) continue;
+
+        // the step gives one token more than there are right guesses
+        const int32_t room = std::min({
+            max_guessed_tokens_,
+            capacity - batch.n_tokens,
+            seq.decode_budget - seq.n_decoded - 1,
+            n_ctx_seq - seq.pos_next,
+        });
+        if (room <= 0) continue;
+
+        seq.guesses   = guesser_.guess(seq.text, static_cast<size_t>(room));
+        seq.i_guesses = batch.n_tokens;
+        for (size_t g = 0; g != seq.guesses.size(); ++g) {
+            batch_add(batch, seq.guesses[g],
+                             /*pos=*/seq.pos_next + static_cast<int32_t>(g),
+                             /*seq_ids=*/{seq.seq_id},
+                             /*logits=*/true);
+        }
+        result_.guessed_tokens += static_cast<int64_t>(seq.guesses.size());
+        if (diag_enabled()) {
+            result_.metrics.cur_iter_diag.decode_rows +=
+                static_cast<int32_t>(seq.guesses.size());
+        }
+    }
+}
+
+bool engine::settle_guesses(seq_state & seq, std::size_t right,
+                            llama_memory_t mem) {
+    const bool all_right = right == seq.guesses.size();
+    seq.guesses.clear();
+    seq.pos_next += static_cast<int32_t>(right);
+    result_.guessed_right_tokens += static_cast<int64_t>(right);
+    if (!all_right &&
+        !llama_memory_seq_rm(mem, seq.seq_id, seq.pos_next, /*p1=*/-1)) {
+        result_.error = "the cache can't drop wrong guesses";
+        return false;
+    }
+    return true;
 }
 
 // N3.0 P10: per-iter decode site. Records the per-iter
@@ -3961,6 +4030,35 @@ bool engine::iter_run_decode(llama_batch & batch,
     return true;
 }
 
+// M6b: select the next token via per-seq sampler chain when stochastic,
+// otherwise via the bit-identical greedy argmax path. On greedy slots,
+// `seq.sampler_chain` is null and the path is byte-identical to the pre-M6b
+// argmax. `llama_sampler_sample` internally calls `llama_sampler_accept`; do
+// NOT call accept separately or the dist RNG double-advances and breaks
+// same-seed reproducibility.
+bool engine::pick_token(seq_state & seq, int32_t i_batch,
+                        llama_token & token) {
+    if (seq.sampler_chain) {
+        token = llama_sampler_sample(seq.sampler_chain.get(), ctx_, i_batch);
+    } else if (device_samplers_ && device_samplers_->has(seq.seq_id)) {
+        token = llama_get_sampled_token_ith(ctx_, i_batch);
+        if (token == LLAMA_TOKEN_NULL) {
+            result_.error = "the device picked no token during decode";
+            return false;
+        }
+        result_.device_sampled_tokens++;
+    } else {
+        const float * logits = llama_get_logits_ith(ctx_, i_batch);
+        if (logits == nullptr) {
+            result_.error =
+                "llama_get_logits_ith returned null during decode";
+            return false;
+        }
+        token = argmax(logits, n_vocab_);
+    }
+    return true;
+}
+
 // N3.0 P11: per-iter sample + EOG + publish + finalize. For each
 // active seq: sample (greedy argmax or per-seq sampler chain),
 // check EOG and finalize, otherwise publish the token, fold the
@@ -3983,80 +4081,69 @@ bool engine::iter_sample_and_finalize(
         // whole-prompt path; once prefill_complete is true the seq is
         // sampled exactly once per iter as before.
         if (!seq.prefill_complete) continue;
-        // M6b: select the next token via per-seq sampler chain
-        // when stochastic, otherwise fall through to the
-        // bit-identical greedy argmax path. This is the site
-        // where stochastic requests actually pick tokens in M6b
-        // (the post-prefill site stays greedy because preloaded
-        // actives carry no sampling_config). On greedy slots,
-        // `seq.sampler_chain` is null and the path is byte-
-        // identical to the pre-M6b argmax. `llama_sampler_sample`
-        // internally calls `llama_sampler_accept`; do NOT call
-        // accept separately or the dist RNG double-advances and
-        // breaks same-seed reproducibility.
-        llama_token next_id;
-        if (seq.sampler_chain) {
-            next_id = llama_sampler_sample(
-                seq.sampler_chain.get(), ctx_, seq.i_batch);
-        } else if (device_samplers_ && device_samplers_->has(seq.seq_id)) {
-            next_id = llama_get_sampled_token_ith(ctx_, seq.i_batch);
-            if (next_id == LLAMA_TOKEN_NULL) {
-                result_.error = "the device picked no token during decode";
+        // The first row is that of the last token (or of the prompt's end),
+        // the others are those of the guesses: each is used only if its guess
+        // is the token picked before it.
+        for (size_t row = 0;; ++row) {
+            llama_token next_id;
+            if (!pick_token(seq,
+                            row == 0 ? seq.i_batch
+                                     : seq.i_guesses + static_cast<int32_t>(row) - 1,
+                            next_id)) {
                 return false;
             }
-            result_.device_sampled_tokens++;
-        } else {
-            const float * logits = llama_get_logits_ith(ctx_, seq.i_batch);
-            if (logits == nullptr) {
-                result_.error =
-                    "llama_get_logits_ith returned null during decode";
+            // Live Admission Slice 4 / Slice C: capture the admitted-
+            // prefill-argmax predicate BEFORE n_decoded changes, so the
+            // event fires exactly once per admitted request (at the
+            // post-decode argmax of the iter in which its prefill
+            // completed and the first token is sampled). With chunked
+            // prefill that iter may be LATER than the admission iter, so
+            // the predicate is keyed on prefill having just finished
+            // (n_decoded == 0, and the skip above guarantees
+            // prefill_complete) rather than admitted_at_iter == iter. For
+            // B=0 the first sample is in the admission iter where
+            // admitted_at_iter == iter also held, so this selects the same
+            // single event. Mirrors the seq_prefilled placement (before
+            // the EOG check).
+            const bool is_admitted_prefill_argmax =
+                seq.admission_src != admission_source::none
+             && seq.n_decoded == 0;
+            if (is_admitted_prefill_argmax) {
+                trace::event(
+                    "admitted_prefilled request=%d seq_id=%d "
+                    "first_token=%d admission_source=%s",
+                    seq.request_id, seq.seq_id,
+                    static_cast<int>(next_id),
+                    admission_source_name(seq.admission_src));
+                result_.admitted_prefill_events++;
+            }
+            if (llama_vocab_is_eog(vocab_, next_id)) {
+                if (!settle_guesses(seq, row, mem) ||
+                    !finalize_and_fulfill(seq, iter, mem)) {
+                    return false;
+                }
+                break;
+            }
+            // Streaming Slice 8: publish the same int32 fed to the
+            // hash BEFORE n_decoded mutates.
+            publish_token(seq, static_cast<int32_t>(next_id));
+            seq.generated_tokens.push_back(next_id);
+            seq.hash_state = fold_token_hash(seq.hash_state,
+                                             static_cast<int32_t>(next_id));
+            seq.n_decoded++;
+            seq.last_token = next_id;
+            if (!seq.text.empty()) seq.text.push_back(next_id);
+
+            const bool finished = seq.n_decoded >= seq.decode_budget;
+            if (!finished && row != seq.guesses.size() &&
+                seq.guesses[row] == next_id) {
+                continue;
+            }
+            if (!settle_guesses(seq, row, mem) ||
+                (finished && !finalize_and_fulfill(seq, iter, mem))) {
                 return false;
             }
-            next_id = argmax(logits, n_vocab_);
-        }
-        // Live Admission Slice 4 / Slice C: capture the admitted-
-        // prefill-argmax predicate BEFORE n_decoded changes, so the
-        // event fires exactly once per admitted request (at the
-        // post-decode argmax of the iter in which its prefill
-        // completed and the first token is sampled). With chunked
-        // prefill that iter may be LATER than the admission iter, so
-        // the predicate is keyed on prefill having just finished
-        // (n_decoded == 0, and the skip above guarantees
-        // prefill_complete) rather than admitted_at_iter == iter. For
-        // B=0 the first sample is in the admission iter where
-        // admitted_at_iter == iter also held, so this selects the same
-        // single event. Mirrors the seq_prefilled placement (before
-        // the EOG check).
-        const bool is_admitted_prefill_argmax =
-            seq.admission_src != admission_source::none
-         && seq.n_decoded == 0;
-        if (is_admitted_prefill_argmax) {
-            trace::event(
-                "admitted_prefilled request=%d seq_id=%d "
-                "first_token=%d admission_source=%s",
-                seq.request_id, seq.seq_id,
-                static_cast<int>(next_id),
-                admission_source_name(seq.admission_src));
-            result_.admitted_prefill_events++;
-        }
-        if (llama_vocab_is_eog(vocab_, next_id)) {
-            if (!finalize_and_fulfill(seq, iter, mem)) {
-                return false;
-            }
-            continue;
-        }
-        // Streaming Slice 8: publish the same int32 fed to the
-        // hash BEFORE n_decoded mutates.
-        publish_token(seq, static_cast<int32_t>(next_id));
-        seq.generated_tokens.push_back(next_id);
-        seq.hash_state = fold_token_hash(seq.hash_state,
-                                         static_cast<int32_t>(next_id));
-        seq.n_decoded++;
-        seq.last_token = next_id;
-        if (seq.n_decoded >= seq.decode_budget) {
-            if (!finalize_and_fulfill(seq, iter, mem)) {
-                return false;
-            }
+            break;
         }
     }
     return true;
@@ -4110,6 +4197,9 @@ void engine::run_body() {
     result_.cancelled_count    = 0;
     result_.residual_kv_ok     = false;
     result_.residual_kv_error.clear();
+    result_.device_sampled_tokens            = 0;
+    result_.guessed_tokens                   = 0;
+    result_.guessed_right_tokens             = 0;
     result_.queued_count                     = 0;
     result_.waiting_queue_size_at_engine_end = 0;
     result_.admitted_count                   = 0;
@@ -4276,6 +4366,8 @@ void engine::run_body() {
         seq.promise_fulfilled = false;
         seq.hash_state        = k_token_hash_init;
         seq.generated_tokens.clear();
+        seq.text.clear();
+        seq.guesses.clear();
         seq.admitted_at_iter     = -1;
         seq.previous_request_id  = -1;
         seq.admission_src        = admission_source::none;

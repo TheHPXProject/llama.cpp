@@ -35,6 +35,7 @@
 
 #include "device_sampler.h"
 #include "session_parts.h"
+#include "token_guesser.h"
 #include "types.h"
 
 #include "llama.h"
@@ -184,15 +185,35 @@ struct engine_options {
         // logits stay there (see device_sampler.h). Applies to requests
         // from submit_request and the waiting queue, not to the preloaded
         // ones. The context has to be created with n_outputs_max_per_seq =
-        // 1; the constructor throws std::invalid_argument otherwise. If the
-        // output layer is on the CPU, or the device can't do it, the engine
-        // picks the tokens itself, as with false (default). Among tokens of
+        // 1 + max_guessed_tokens; the constructor throws
+        // std::invalid_argument otherwise. If the output layer is on the
+        // CPU, or the device can't do it, the engine picks the tokens
+        // itself, as with false (default). Among tokens of
         // equal logits a device may take another one than the engine, which
         // takes the first. The first request in a sequence that doesn't
         // sample as the one before it there makes llama.cpp plan its graphs
         // again. llama.cpp also keeps more memory on the host then: two
-        // floats and a token for each token of the vocabulary and sequence.
+        // floats and a token for each token of the vocabulary, for each
+        // token that a batch asks for.
         bool                sample_on_device   = false;
+        // How many tokens of a request the engine may guess in each step
+        // (see token_guesser.h), 0 (default) for none. The model checks the
+        // guesses in the same step as the token before them: it takes longer
+        // with more tokens, but each right guess saves a step. The request
+        // gets the tokens it would get without guesses, except that llama.cpp
+        // may compute slightly different logits in batches of another size.
+        // Applies to requests from submit_request and the waiting queue, not
+        // to the preloaded ones. A request is also given guesses from the
+        // replies to others, so its speed can tell something about those.
+        // If the context sets n_outputs_max, it has to be at least
+        // n_seq_max * (1 + max_guessed_tokens): llama.cpp ends the program
+        // for a batch with more outputs, and the engine can't ask for it.
+        // The constructor throws std::invalid_argument for a model whose
+        // cache can't drop the last tokens (recurrent and hybrid ones). A
+        // model with a sliding window needs a context with swa_full = true:
+        // otherwise wrong guesses can push tokens out of the window that are
+        // needed again once the guesses are dropped.
+        int32_t             max_guessed_tokens = 0;
         // Slice C: per-seq chunked-prefill row budget for the live-
         // admission build path (engine.cpp iter_build_batch). Default 0
         // means unbounded — the whole prompt is placed in the admission
@@ -539,6 +560,19 @@ private:
                          llama_memory_t mem);
 
     void publish_token(seq_state & seq, int32_t token_id);
+
+    // Appends guesses for the sequences of the batch that get a token from it,
+    // as far as there is room.
+    void add_guesses(llama_batch & batch,
+                     const std::vector<int32_t> & active_idx);
+
+    // The next token of the sequence, from the given row of the batch. False
+    // with result_.error set if there is none.
+    bool pick_token(seq_state & seq, int32_t i_batch, llama_token & token);
+
+    // Moves the sequence on by its first `right` guesses, and removes the
+    // others from the cache. False with result_.error set if that fails.
+    bool settle_guesses(seq_state & seq, std::size_t right, llama_memory_t mem);
 
     void close_stream(seq_state & seq, stream_close_reason reason);
 
@@ -945,6 +979,9 @@ private:
     std::vector<seq_state>           seqs_;
     // lib.sample_on_device; empty: the engine picks all tokens
     std::optional<device_samplers>   device_samplers_;
+    // lib.max_guessed_tokens
+    int32_t                          max_guessed_tokens_;
+    token_guesser                    guesser_;
     // Live Admission Slice 3: cancel-freed-slot reuse queue. cancel_and_fulfill
     // appends to this after its KV clear succeeds. At the top of each decode
     // iter, the admission loop pops up to the snapshot count captured BEFORE

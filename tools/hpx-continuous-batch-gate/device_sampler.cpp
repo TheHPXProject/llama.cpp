@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace {
@@ -24,7 +25,7 @@ bool token_only_backend_init(llama_sampler * sampler,
     self.outputs   = outputs;
     self.on_device = device != nullptr &&
         ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_CPU;
-    return self.on_device && outputs == 1;
+    return self.on_device;
 }
 
 // llama.cpp copies everything that the samplers leave from the device, also
@@ -76,12 +77,12 @@ bool device_samplers::add(int32_t seq_id) {
     // samples on the CPU: `state` has what it found
     const bool set = llama_set_sampler(ctx_, seq_id, chain.get());
     last->ctx = nullptr;    // only the setup needs the state
-    if (!set || !state.on_device || state.outputs != 1) {
+    if (!set || !state.on_device || state.outputs != outputs_) {
         llama_set_sampler(ctx_, seq_id, nullptr);
         if (set && state.on_device) {
             throw std::invalid_argument(
                 "sampling on the device needs a context with "
-                "n_outputs_max_per_seq = 1");
+                "n_outputs_max_per_seq = " + std::to_string(outputs_));
         }
         unsupported_ = true;
         return false;
