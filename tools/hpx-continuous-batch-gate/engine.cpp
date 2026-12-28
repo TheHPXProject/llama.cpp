@@ -116,6 +116,20 @@ ggml_threadpool * attach_compute_threads(llama_context * ctx) {
     return threadpool;
 }
 
+// llama_decode, which can also throw: it plans its graphs again if the samplers
+// on the device have changed, and their memory may not be there. The engine has
+// to end with an error then, so that the requests get an answer.
+bool decode_batch(llama_context * ctx, const llama_batch & batch,
+                  std::string & error) {
+    try {
+        if (llama_decode(ctx, batch) == 0) return true;
+        error = "llama_decode failed";
+    } catch (const std::exception & e) {
+        error = std::string("llama_decode failed: ") + e.what();
+    }
+    return false;
+}
+
 using namespace token_hash;
 
 // ---- Phase 1 serving-overhead diagnostics --------------------------------
@@ -542,6 +556,18 @@ engine::engine(engine_options opts)
         seqs_[s].decode_budget = 0;
         seqs_[s].done          = true;
         free_idle_.push_back(static_cast<int32_t>(s));
+    }
+    // All idle sequences at once, so that llama.cpp plans its graphs only
+    // once. The preloaded requests need their logits: with those, the first
+    // sequence only tells whether the context fits.
+    if (opts.lib.sample_on_device && !seqs_.empty()) {
+        device_samplers_.emplace(ctx_);
+        bool on_device = device_samplers_->add(0);
+        if (!budgets_.empty()) device_samplers_->remove(0);
+        for (size_t s = budgets_.size(); on_device && s < seqs_.size(); s++) {
+            on_device = device_samplers_->add(static_cast<int32_t>(s));
+        }
+        if (!on_device) device_samplers_.reset();
     }
     // Cancel Slice 2: propagate the deterministic plan into
     // seq_state. Out-of-range seq_ids are silently skipped here
@@ -3340,6 +3366,15 @@ bool engine::admit_one(int32_t              reuse_seq,
         }
         rseq.sampler_chain = std::move(chain);
     }
+    // A sequence keeps its sampler on the device between its requests. The
+    // sampler has to go for a request that needs the logits.
+    if (device_samplers_) {
+        if (rseq.sampler_chain) {
+            device_samplers_->remove(rseq.seq_id);
+        } else {
+            device_samplers_->add(rseq.seq_id);
+        }
+    }
     rseq.cancel_observed             = false;
     rseq.cancel_observed_iter        = -1;
     rseq.n_decoded_at_cancel         = -1;
@@ -3910,9 +3945,9 @@ bool engine::iter_run_decode(llama_batch & batch,
 
     std::chrono::steady_clock::time_point decode_t0;
     if (diag_enabled()) decode_t0 = std::chrono::steady_clock::now();
-    if (llama_decode(ctx_, batch) != 0) {
+    if (std::string error; !decode_batch(ctx_, batch, error)) {
         result_.decode_failures++;
-        result_.error = "llama_decode failed during decode loop";
+        result_.error = error + " during decode loop";
         return false;
     }
     llama_synchronize(ctx_);
@@ -3963,6 +3998,13 @@ bool engine::iter_sample_and_finalize(
         if (seq.sampler_chain) {
             next_id = llama_sampler_sample(
                 seq.sampler_chain.get(), ctx_, seq.i_batch);
+        } else if (device_samplers_ && device_samplers_->has(seq.seq_id)) {
+            next_id = llama_get_sampled_token_ith(ctx_, seq.i_batch);
+            if (next_id == LLAMA_TOKEN_NULL) {
+                result_.error = "the device picked no token during decode";
+                return false;
+            }
+            result_.device_sampled_tokens++;
         } else {
             const float * logits = llama_get_logits_ith(ctx_, seq.i_batch);
             if (logits == nullptr) {
@@ -4214,6 +4256,11 @@ void engine::run_body() {
     // never enters the else branch and behavior is byte-identical.
     for (size_t s = 0; s < seqs_.size(); s++) {
         seq_state & seq = seqs_[s];
+        // a preloaded request needs its logits, also if a request of an
+        // earlier run was sampled on the device in its sequence
+        if (device_samplers_ && s < budgets_.size()) {
+            device_samplers_->remove(static_cast<int32_t>(s));
+        }
         seq.n_decoded         = 0;
         seq.pos_next          = 0;
         // Slice B: reset prefill progress for the new repeat. With the
@@ -4342,9 +4389,9 @@ void engine::run_body() {
         result_.metrics.rows_per_batch.push_back(batch.n_tokens);
         result_.decode_calls++;
         result_.metrics.decode_calls = result_.decode_calls;
-        if (llama_decode(ctx_, batch) != 0) {
+        if (std::string error; !decode_batch(ctx_, batch, error)) {
             result_.decode_failures++;
-            result_.error = "llama_decode failed during prefill";
+            result_.error = error + " during prefill";
             llama_batch_free(batch);
             finalize_wall_ms();
             return;

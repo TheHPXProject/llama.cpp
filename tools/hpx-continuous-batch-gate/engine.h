@@ -33,6 +33,7 @@
 
 #pragma once
 
+#include "device_sampler.h"
 #include "session_parts.h"
 #include "types.h"
 
@@ -178,6 +179,20 @@ struct engine_options {
         // benchmark binary so existing gates do not pay extra clock
         // reads.
         bool                enable_responsiveness_timing = false;
+        // Whether the device that computes the logits also picks the
+        // tokens of greedy requests without a grammar, so that their
+        // logits stay there (see device_sampler.h). Applies to requests
+        // from submit_request and the waiting queue, not to the preloaded
+        // ones. The context has to be created with n_outputs_max_per_seq =
+        // 1; the constructor throws std::invalid_argument otherwise. If the
+        // output layer is on the CPU, or the device can't do it, the engine
+        // picks the tokens itself, as with false (default). Among tokens of
+        // equal logits a device may take another one than the engine, which
+        // takes the first. The first request in a sequence that doesn't
+        // sample as the one before it there makes llama.cpp plan its graphs
+        // again. llama.cpp also keeps more memory on the host then: two
+        // floats and a token for each token of the vocabulary and sequence.
+        bool                sample_on_device   = false;
         // Slice C: per-seq chunked-prefill row budget for the live-
         // admission build path (engine.cpp iter_build_batch). Default 0
         // means unbounded — the whole prompt is placed in the admission
@@ -928,6 +943,8 @@ private:
     int32_t                          batch_capacity_;
     std::vector<hpx::promise<request_result>> promises_;
     std::vector<seq_state>           seqs_;
+    // lib.sample_on_device; empty: the engine picks all tokens
+    std::optional<device_samplers>   device_samplers_;
     // Live Admission Slice 3: cancel-freed-slot reuse queue. cancel_and_fulfill
     // appends to this after its KV clear succeeds. At the top of each decode
     // iter, the admission loop pops up to the snapshot count captured BEFORE
