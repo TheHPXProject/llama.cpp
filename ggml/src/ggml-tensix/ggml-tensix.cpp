@@ -246,7 +246,7 @@ namespace {
             for (int i = 0; i < graph->n_nodes;)
             {
                 ggml_tensor* const node = graph->nodes[i];
-                if (is_view(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)
+                if (is_view(node) || ggml_is_empty(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)
                 {
                     ++i;
                     continue;
@@ -357,7 +357,10 @@ namespace {
 
     bool device_supports_op(ggml_backend_dev_t dev, ggml_tensor const* op)
     {
-        if (is_view(op))
+        // Operations without rows, too: a part of a prompt that asks for no
+        // logits has an output layer of zero rows. Declined, it would go to
+        // the CPU, and the scheduler would copy its weights back for it.
+        if (is_view(op) || ggml_is_empty(op))
             return true;
         auto* const engine = static_cast<device_context*>(dev->context)->get();
         if (engine == nullptr || !engine->supports(op))
