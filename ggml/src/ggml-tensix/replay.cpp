@@ -61,10 +61,10 @@
 //   raw          everything else: ggml's bytes as they are (positions, the
 //                mask, the KV indices: read on the host by the engine)
 // A view reads and writes through the tensor it views (view_src), converting
-// all of it. A recording takes a view where it starts at a page of bank 0 of
-// its root: a view of all of an activation or cache, or of whole columns of
-// an activation whose first tile is a multiple of the bank count (a head of
-// q, for example).
+// all of it (of an activation, only the rows that are read). A recording takes
+// a view where it starts at a page of bank 0 of its root: a view of all of an
+// activation or cache, or of whole columns of an activation whose first tile
+// is a multiple of the bank count (a head of q, for example).
 //
 // The operations, each one or more replays (start()), patched where their
 // tensors' addresses or runtime parameters changed:
@@ -81,7 +81,8 @@
 //                    (ggml-alloc's choice) through a scratch buffer and a copy
 //   ADD, GLU         the residual adds and SwiGLU (silu(gate) * up)
 //   GET_ROWS         of one row with one index (the last layer's output row
-//                    when decoding): a copy
+//                    when decoding): a copy. A token's id by its index, for
+//                    llama.cpp's samplers, runs on the host
 //   SET_ROWS         K or V rows into the cache: a replay per row, the row
 //                    and the cell in runtime parameters; other forms (more
 //                    than 32 rows, an input in another layout) run on the
@@ -93,6 +94,9 @@
 //                    mask shows), and the outputs transposed back. With a
 //                    mask that isn't of this form (several sequences in the
 //                    cache) it runs on the host
+//   PAD, ARGMAX      llama.cpp's greedy sampler, if the bundle has them: a
+//                    row of zeros after the logits, and the token of the
+//                    first row. Another row's token is found on the host.
 // The patches go through the command queue, in order with the replays, so the
 // same recording serves k and v, gate and up, and all layers within one
 // split; finish() queues a marker and waits for it: once per split, and once
@@ -380,6 +384,18 @@ namespace ggml_tensix {
                     read(to, address_of(t->data) + offset, size);
                     return;
                 }
+                if (k == kind::activations)
+                {
+                    // only the rows asked for: a view of one token's logits
+                    // is much smaller than the tensor
+                    std::size_t const cols = activation_shape(root)->cols, row_bytes = cols * sizeof(float);
+                    std::size_t const first = at / row_bytes, last = (at + size + row_bytes - 1) / row_bytes;
+                    std::vector<float> values((last - first) * cols);
+                    read_activations(root, first, last, values.data());
+                    auto const* const bytes = reinterpret_cast<std::uint8_t const*>(values.data());
+                    std::memcpy(to, bytes + (at - first * row_bytes), size);
+                    return;
+                }
                 std::vector<std::uint8_t> bytes(ggml_nbytes(root));
                 read_converted(root, k, bytes.data());
                 std::memcpy(to, bytes.data() + at, size);
@@ -421,7 +437,11 @@ namespace ggml_tensix {
                     return ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
                         ggml_get_op_params_i32(node, 1) == 0 && elementwise_recording("GLU", node) != nullptr;
                 case GGML_OP_GET_ROWS:
-                    return supports_copy_row(node);
+                    return supports_copy_row(node) || supports_candidate(node);
+                case GGML_OP_PAD:
+                    return supports_pad(node);
+                case GGML_OP_ARGMAX:
+                    return supports_argmax(node);
                 case GGML_OP_SET_ROWS:
                     // always: the cache it writes is the engine's (recorded
                     // where it can be, on the host otherwise). src[0] is the
@@ -477,7 +497,13 @@ namespace ggml_tensix {
                 case GGML_OP_GLU:
                     return run_elementwise("GLU", node, {"in0", "in1", "out"});
                 case GGML_OP_GET_ROWS:
-                    return run_copy_row(node);
+                    if (supports_copy_row(node))
+                        return run_copy_row(node);
+                    return run_on_host(node);
+                case GGML_OP_PAD:
+                    return run_pad(node);
+                case GGML_OP_ARGMAX:
+                    return run_argmax(node);
                 case GGML_OP_SET_ROWS:
                     if (kv_write_recorded(node))
                         return run_kv_write(node);
@@ -608,10 +634,10 @@ namespace ggml_tensix {
             }
 
             // The engine's own tensors: the cos and sin rows of rope, the
-            // positions attention reads (a page of bank 0 per token), and the
+            // positions attention reads (a page of bank 0 per token), the
             // transposed q and output of attention (every token's heads as
-            // rows of tiles). Zero to begin with, so that the rows nothing
-            // has written are zero.
+            // rows of tiles), and the rows that PAD copies. Zero to begin
+            // with, so that the rows nothing has written are zero.
             void allocate_own_buffers()
             {
                 auto own = [&](std::size_t bytes) {
@@ -630,6 +656,7 @@ namespace ggml_tensix {
                 attention_q_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
                 attention_out_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
                 rope_scratch_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
+                rows_in_use_ = own(extent(1, layout::bf16_tile_bytes));
             }
 
             // The bytes [first, first + size) of an interleaved buffer whose
@@ -861,7 +888,7 @@ namespace ggml_tensix {
                     return;
                 }
                 case kind::activations:
-                    read_activations(root, reinterpret_cast<float*>(bytes));
+                    read_activations(root, 0, activation_shape(root)->rows, reinterpret_cast<float*>(bytes));
                     return;
                 case kind::cache:
                     read_cache(root, reinterpret_cast<ggml_fp16_t*>(bytes));
@@ -992,10 +1019,11 @@ namespace ggml_tensix {
                 transfer(bank_address_of_root(t), layout::bf16_tile_bytes, 0, tiles.size() * 2,
                     reinterpret_cast<std::uint8_t*>(tiles.data()), true);
             }
-            // Only the tokens' rows: the output layer's 4748 tiles have 9.7 MB,
-            // a token's logits in them 0.3 MB. A tile is four faces of 16 x 16
-            // values, the upper two hold its rows 0 to 15.
-            void read_activations(ggml_tensor const* t, float* values) const
+            // The tokens' rows [first, last), and only those: the output
+            // layer's 4748 tiles have 9.7 MB, a token's logits in them 0.3 MB.
+            // A tile is four faces of 16 x 16 values, the upper two hold its
+            // rows 0 to 15.
+            void read_activations(ggml_tensor const* t, std::size_t first, std::size_t last, float* values) const
             {
                 auto const a = *activation_shape(t);
                 constexpr std::size_t side = layout::tile / 2;    // of a face
@@ -1013,14 +1041,16 @@ namespace ggml_tensix {
                         for (std::size_t f = 0; f != 4; ++f)
                         {
                             std::size_t const above = f / 2 * side;    // the tile's rows above this face
-                            if (a.rows <= above)
-                                break;
-                            std::size_t const rows = std::min(a.rows - above, side);
-                            memory.read(b.noc_x, b.noc_y, from + f * sizeof(face), face,
-                                rows * side * sizeof(std::uint16_t));
-                            for (std::size_t r = 0; r != rows; ++r)
+                            std::size_t const lo = std::max(first, above), hi = std::min(last, above + side);
+                            if (lo >= hi)
+                                continue;
+                            memory.read(b.noc_x, b.noc_y,
+                                from + f * sizeof(face) + (lo - above) * side * sizeof(std::uint16_t), face,
+                                (hi - lo) * side * sizeof(std::uint16_t));
+                            for (std::size_t r = 0; r != hi - lo; ++r)
                             {
-                                float* const to = values + (above + r) * a.cols + page * layout::tile + f % 2 * side;
+                                float* const to =
+                                    values + (lo - first + r) * a.cols + page * layout::tile + f % 2 * side;
                                 for (std::size_t c = 0; c != side; ++c)
                                     to[c] = layout::from_bf16(face[r * side + c]);
                             }
@@ -1409,6 +1439,113 @@ namespace ggml_tensix {
             }
 
             ///////////////////////////////////////////////////////////////////
+            // llama.cpp's greedy sampler in the graph: PAD adds a row of
+            // zeros to the logits, ARGMAX takes the token of a row
+
+            // Rows of zeros after an activation's own, up to 32 in all
+            bool supports_pad(ggml_tensor const* node) const
+            {
+                ggml_tensor const* const a = node->src[0];
+                // zeros before and after in each dimension, and whether
+                // around the edges instead (ggml_pad_ext())
+                for (int i = 0; i != 9; ++i)
+                {
+                    if (i != 3 && ggml_get_op_params_i32(node, i) != 0)
+                        return false;
+                }
+                // per head, a row is something else
+                return a->ne[2] == 1 && a->ne[0] != std::int64_t(head_size_) &&
+                    address_for(a, kind::activations) && address_for(node, kind::activations) &&
+                    activation_shape(a) && activation_shape(node) &&
+                    find_recording("PAD", {1, 1, 32, std::uint32_t(a->ne[0])}) != nullptr;
+            }
+
+            // The recording multiplies each row by a value of its own: one for
+            // the rows there are, zero for the others, in which an earlier
+            // batch may have left something
+            void run_pad(ggml_tensor const* node)
+            {
+                std::size_t const rows = std::size_t(node->src[0]->ne[1]);
+                if (rows != rows_in_use_value_)
+                {
+                    before_rewriting_data();
+                    std::vector<float> values(layout::tile * layout::tile, 0.0f);
+                    for (std::size_t i = 0; i != rows; ++i)
+                        values[i * layout::tile] = 1.0f;    // the first column is read
+                    std::vector<std::uint16_t> tile(values.size());
+                    layout::tilize_bf16(layout::tile, layout::tile, values.data(), tile.data());
+                    transfer(bank_address_of(rows_in_use_), layout::bf16_tile_bytes, 0, tile.size() * 2,
+                        reinterpret_cast<std::uint8_t*>(tile.data()), true);
+                    rows_in_use_value_ = rows;
+                }
+                replay_with(*find_recording("PAD", {1, 1, 32, std::uint32_t(node->ne[0])}),
+                    {{"input", address_of_tensor(node->src[0], kind::activations)},
+                        {"rows", address_of_own(rows_in_use_)},
+                        {"output", address_of_tensor(node, kind::activations)}});
+            }
+
+            // Whether the bundle has the sampler's operations. An older one
+            // hasn't: then the sampler stays on the CPU.
+            bool has_argmax() const
+            {
+                return std::any_of(recordings_.begin(), recordings_.end(),
+                    [](loaded_recording const& r) { return r.recording->op == "ARGMAX"; });
+            }
+
+            // One row of an activation, of any width: llama.cpp asks with a
+            // number of values of its own whether it can put its sampler here.
+            // What isn't recorded is read, see run_argmax(). Not a row of
+            // logits that are on the CPU (32 rows or more, with PAD's too many
+            // for a tile): copied here it would be rounded to bfloat16, which
+            // may change the token. There ggml takes the last of equal values.
+            bool supports_argmax(ggml_tensor const* node) const
+            {
+                ggml_tensor const* const a = node->src[0];
+                return has_argmax() && a->type == GGML_TYPE_F32 && ggml_is_contiguous(a) && ggml_nrows(a) == 1 &&
+                    layout_of(root_of(a)) == kind::activations && node->type == GGML_TYPE_I32;
+            }
+
+            // The first of equal values, as llama.cpp's greedy sampler takes it
+            // on the CPU, and as the recording does. ggml's ARGMAX on the CPU
+            // takes the last one, so run_on_host() is not used. With a NaN
+            // among the values the two ways here may differ.
+            void run_argmax(ggml_tensor const* node)
+            {
+                ggml_tensor const* const a = node->src[0];
+                loaded_recording* const r = find_recording("ARGMAX", {1, 1, 1, std::uint32_t(a->ne[0])});
+                // the recording reads the whole first row of its tensor
+                if (r != nullptr && offset_in_root(a) == 0 &&
+                    activation_shape(root_of(a))->cols == std::size_t(a->ne[0]))
+                {
+                    std::uint32_t const input = address_of_tensor(a, kind::activations);
+                    // one 32-bit word at the start of its buffer, in bank 0
+                    auto const output = static_cast<std::uint32_t>(bank_address_of(address_of(node->data)));
+                    replay_with(*r, {{"input", input}, {"output", output}});
+                    return;
+                }
+                finish();
+                std::vector<float> values(std::size_t(a->ne[0]));
+                stopwatch const watch;
+                read_tensor(a, values.data(), 0, values.size() * sizeof(float));
+                if (log_times())
+                    GGML_LOG_DEBUG("ggml-tensix: engine read %zu bytes in %.3f ms (%s)\n",
+                        values.size() * sizeof(float), watch.ms(), a->name);
+                std::int32_t const index =
+                    std::int32_t(std::max_element(values.begin(), values.end()) - values.begin());
+                write_tensor(node, &index, 0, sizeof(index));
+            }
+
+            // The sampler's last operation if another one before it has chosen
+            // candidates: the token's id by its index. llama.cpp asks for it
+            // with any sampler; it runs on the host.
+            bool supports_candidate(ggml_tensor const* node) const
+            {
+                ggml_tensor const* const ids = node->src[0];
+                return has_argmax() && ids->type == GGML_TYPE_I32 && ids->ne[0] == 1 && ggml_n_dims(ids) <= 2 &&
+                    node->src[1]->type == GGML_TYPE_I32 && ggml_nelements(node->src[1]) == 1;
+            }
+
+            ///////////////////////////////////////////////////////////////////
             // SET_ROWS into the KV cache
 
             loaded_recording* kv_recording() const
@@ -1687,9 +1824,11 @@ namespace ggml_tensix {
             // the engine's own tensors (allocate_own_buffers()) and what they
             // hold
             device_address cos_ = 0, sin_ = 0, cur_pos_ = 0, attention_q_ = 0, attention_out_ = 0, rope_scratch_ = 0;
+            device_address rows_in_use_ = 0;
             std::vector<std::int32_t> rope_positions_;
             float rope_freq_base_ = 0;
             std::vector<std::int32_t> cur_pos_values_;    // of the last step's tokens
+            std::size_t rows_in_use_value_ = 0;
             // the positions and mask checked in this split
             ggml_tensor const* positions_checked_ = nullptr;
             ggml_tensor const* mask_checked_ = nullptr;

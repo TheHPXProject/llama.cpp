@@ -39,9 +39,11 @@
 //       tolerances compounded from steps 10a, 10c and 10d, the caches cell by
 //       cell. Every batch also has to give, bit for bit, what its tokens
 //       give one by one on the backend (not with --one-by-one 0). Then
-//       views on whole tiles: an ADD of a view of columns.
+//       views on whole tiles: an ADD of a view of columns. Last, llama.cpp's
+//       greedy sampler on random logits, if the bundle has it; with
+//       --greedy 1 it has to.
 //   --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]
-//           [--write-reference FILE | --reference FILE]
+//           [--write-reference FILE | --reference FILE] [--greedy 1]
 //       a whole model: the same prompt through llama.cpp on the CPU alone,
 //       and then with all layers and the KV cache on the backend (the output
 //       layer too, if the bundle has it), flash attention on in both; the last
@@ -55,7 +57,9 @@
 //       needs neither the backend nor its environment, and doesn't replace
 //       a file that is there already. On a node leave
 //       --layers-on-device alone: each layer kept on the CPU takes about
-//       0.1 GB of its memory.
+//       0.1 GB of its memory. With --greedy 1 llama.cpp's greedy sampler is
+//       in the backend's graph: only the tokens are compared, the logits
+//       aren't read.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -762,8 +766,77 @@ namespace {
         return all;
     }
 
+    // llama.cpp's greedy sampler on logits as it puts it into the graph: PAD
+    // by a row, and ARGMAX of one of the rows. The first of equal values, as
+    // the sampler takes it on the CPU (ggml's ARGMAX there takes the last)
+    // required: a bundle without these operations is an error
+    bool test_greedy(ggml_backend_t tensix, bool required)
+    {
+        constexpr std::int64_t n_vocab = 151936;    // as recorded, Qwen3's
+        bool ok = true;
+        std::mt19937 gen(4);
+        std::normal_distribution<float> normal(0.0f, 3.0f);
+        // the tokens with logits, and the row sampled: from 16 on, a row is in
+        // the lower half of its tiles
+        for (auto const& [rows, row] : {std::pair{3, 0}, std::pair{3, 2}, std::pair{20, 18}, std::pair{1, 0}})
+        {
+            ggml_init_params const ip = {16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true};
+            ggml_context* const ctx = ggml_init(ip);
+            // the first rows of a tile full of values, as if an earlier batch
+            // had left the others: PAD has to clear them
+            ggml_tensor* const tile = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, layout::tile);
+            ggml_tensor* const logits = ggml_view_2d(ctx, tile, n_vocab, rows, tile->nb[1], 0);
+            ggml_tensor* const padded = ggml_pad(ctx, logits, 0, 1, 0, 0);
+            ggml_tensor* const one = ggml_view_1d(ctx, padded, n_vocab, row * padded->nb[1]);
+            ggml_tensor* const token = ggml_argmax(ctx, ggml_reshape_1d(ctx, one, n_vocab));
+            if (!ggml_backend_supports_op(tensix, padded) || !ggml_backend_supports_op(tensix, token))
+            {
+                std::printf("greedy sampler: not in this bundle%s\n", required ? ": FAIL" : "");
+                ggml_free(ctx);
+                return ok && !required;
+            }
+            // the logits of more tokens than a tile has rows are on the CPU:
+            // rounded for the backend, they might give another token
+            ggml_context* const other = ggml_init(ip);
+            ggml_tensor* const many = ggml_new_tensor_2d(other, GGML_TYPE_F32, n_vocab, layout::tile + 1);
+            bool const declined =
+                !ggml_backend_supports_op(tensix, ggml_argmax(other, ggml_view_1d(other, many, n_vocab, 0)));
+            ggml_free(other);
+            ggml_cgraph* const graph = ggml_new_graph(ctx);
+            ggml_build_forward_expand(graph, token);
+            ggml_backend_buffer_t const buf = ggml_backend_alloc_ctx_tensors(ctx, tensix);
+            std::vector<float> values(n_vocab * layout::tile), out(n_vocab * (rows + 1)), sampled(n_vocab);
+            for (auto& v : values)
+                v = normal(gen);
+            // two equal largest ones in the sampled row, in different tiles
+            std::int64_t const first = 1234, second = 120001;
+            values[row * n_vocab + first] = values[row * n_vocab + second] = 50.0f;
+            ggml_backend_tensor_set(tile, values.data(), 0, ggml_nbytes(tile));
+            bool const ran = ggml_backend_graph_compute(tensix, graph) == GGML_STATUS_SUCCESS;
+            std::int32_t got = -1;
+            std::size_t different = 0;
+            if (ran)
+            {
+                ggml_backend_tensor_get(token, &got, 0, sizeof(got));
+                ggml_backend_tensor_get(padded, out.data(), 0, ggml_nbytes(padded));
+                ggml_backend_tensor_get(one, sampled.data(), 0, ggml_nbytes(one));    // reads this row only
+                for (std::size_t i = 0; i != out.size(); ++i)
+                    different += out[i] !=
+                        (i < std::size_t(n_vocab * rows) ? layout::from_bf16(layout::to_bf16(values[i])) : 0.0f);
+            }
+            bool const pass = ran && got == first && different == 0 && declined &&
+                std::equal(sampled.begin(), sampled.end(), out.begin() + row * n_vocab);
+            ok = ok && pass;
+            std::printf("greedy sampler: row %d of %d: token %d (expected %d), %zu padded values differ: %s\n", row,
+                rows, int(got), int(first), different, pass ? "pass" : "FAIL");
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+        return ok;
+    }
+
     bool test_layer(std::string const& file, std::vector<int> const& layers, std::vector<int> const& lengths,
-        std::vector<int> const& row_counts, bool one_by_one)
+        std::vector<int> const& row_counts, bool one_by_one, bool greedy)
     {
         // the cells after the step, the tokens in it, and a cell they don't
         // see
@@ -910,6 +983,7 @@ namespace {
             }
         }
         ok = test_views(tensix) && ok;
+        ok = test_greedy(tensix, greedy) && ok;
         ggml_backend_free(tensix);
         gguf_free(g);
         ggml_free(meta);
@@ -925,6 +999,7 @@ namespace {
         llama_context* ctx = nullptr;
         llama_batch_ext* batch = nullptr;
         llama_pos pos = 0;    // the next token's position
+        llama_sampler* sampler = nullptr;    // in the graph, if any
 
         model_run() = default;
         model_run(model_run const&) = delete;
@@ -933,11 +1008,32 @@ namespace {
         {
             llama_batch_ext_free(batch);
             llama_free(ctx);
+            llama_sampler_free(sampler);    // after the context that uses it
             llama_model_free(model);
         }
     };
 
-    void open(model_run& m, std::string const& file, bool tensix, int layers_on_device)
+    // The last sampler of a chain in the graph if only the token is wanted.
+    // llama.cpp copies what the samplers leave to the host, also the logits
+    // that nothing has changed (for llama_get_sampled_logits_ith()): this one
+    // leaves nothing but the token.
+    llama_sampler* only_the_token()
+    {
+        static llama_sampler_i iface = [] {
+            llama_sampler_i i = {};
+            i.name = [](llama_sampler const*) { return "only-the-token"; };
+            i.apply = [](llama_sampler*, llama_token_data_array*) {};
+            i.backend_init = [](llama_sampler*, ggml_backend_buffer_type_t, std::uint32_t) { return true; };
+            i.backend_apply = [](llama_sampler*, ggml_context*, ggml_cgraph*, llama_sampler_data* data) {
+                data->logits = data->probs = data->candidates = nullptr;
+            };
+            return i;
+        }();
+        return llama_sampler_init(&iface, nullptr);
+    }
+
+    // greedy: with llama.cpp's greedy sampler in the graph
+    void open(model_run& m, std::string const& file, bool tensix, int layers_on_device, bool greedy = false)
     {
         llama_model_params mp = llama_model_default_params();
         static ggml_backend_dev_t tensix_devices[2] = {ggml_backend_dev_by_name("Tensix"), nullptr};
@@ -960,14 +1056,27 @@ namespace {
         // not more than there are cores: ggml's threads wait for each other
         // in busy loops, which is slow if they have to share cores
         cp.n_threads = cp.n_threads_batch = std::int32_t(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+        // only the last token's logits are asked for: with a sampler in the
+        // graph, llama.cpp samples once for every output there may be
+        if (greedy)
+            cp.n_outputs_max = cp.n_outputs_max_per_seq = 1;
         m.ctx = llama_init_from_model(m.model, cp);
         if (m.ctx == nullptr)
             throw std::runtime_error("can't make a context");
+        if (greedy)
+        {
+            m.sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(m.sampler, llama_sampler_init_greedy());
+            llama_sampler_chain_add(m.sampler, only_the_token());
+            if (!llama_set_sampler(m.ctx, 0, m.sampler))
+                throw std::runtime_error("llama.cpp doesn't take the sampler into the graph");
+        }
         m.batch = llama_batch_ext_init(m.ctx);
     }
 
     // decodes tokens, returns the last position's logits; the time is that of
-    // the whole step, with the batch made
+    // the whole step, with the batch made. With a sampler in the graph the
+    // logits stay where they are: returns the one token it has taken.
     std::vector<float> decode(model_run& m, std::vector<llama_token> const& tokens, double* seconds)
     {
         auto const t0 = std::chrono::steady_clock::now();
@@ -983,6 +1092,13 @@ namespace {
         if (llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, m.batch) != 0)
             throw std::runtime_error("llama_process failed");
         *seconds = seconds_since(t0);
+        if (m.sampler != nullptr)
+        {
+            llama_token const token = llama_get_sampled_token_ith(m.ctx, -1);
+            if (token == LLAMA_TOKEN_NULL)
+                throw std::runtime_error("no token was sampled in the graph");
+            return {float(token)};
+        }
         int const n = llama_vocab_n_tokens(llama_model_get_vocab(m.model));
         float const* const l = llama_get_logits_ith(m.ctx, -1);
         return {l, l + n};
@@ -1030,12 +1146,14 @@ namespace {
         {
             int n = 0;
             double ms = 0, bytes = 0;    // of the tensors: tiles take more
+            double largest = 0;          // the bytes of one of them
 
             void add(double ms_, double bytes_ = 0)
             {
                 ++n;
                 ms += ms_;
                 bytes += bytes_;
+                largest = std::max(largest, bytes_);
             }
         };
         std::chrono::steady_clock::time_point begin, last_end;    // of the step, of the last graph
@@ -1294,7 +1412,7 @@ namespace {
 
     // ref: from make_reference() or a file. cpu: whose times it has
     bool compare_model(reference const& ref, std::string const& file, std::string const& prompt, int n_tokens,
-        int layers_on_device, char const* cpu)
+        int layers_on_device, char const* cpu, bool greedy)
     {
         // Without the engine llama.cpp would put all weights into the CPU's
         // memory, which may be too small for them. Asking for the memory
@@ -1310,7 +1428,7 @@ namespace {
 
         model_run tensix;
         auto const t_load = std::chrono::steady_clock::now();
-        open(tensix, file, true, layers_on_device);
+        open(tensix, file, true, layers_on_device, greedy);
         std::printf("loaded the model onto the Tensix backend in %.1f s\n", seconds_since(t_load));
         // the weights must really be in the card's memory, not on the CPU
         ggml_backend_dev_memory(dev, &free, &total);
@@ -1323,6 +1441,7 @@ namespace {
         std::printf("prompt \"%s\": %d tokens\n", prompt.c_str(), int(in.size()));
 
         bool same_tokens = true, one_split = true;
+        bool logits_read = false;
         std::string text_cpu, text_tensix;
         for (int step = 0; step <= n_tokens; ++step)
         {
@@ -1335,7 +1454,7 @@ namespace {
             split_counter const step_splits = splits;
             step_times const step_times_ = times;
             auto const top_cpu = top(l_cpu, 5);
-            auto const top_tensix = top(l_tensix, 5);
+            auto const top_tensix = greedy ? std::vector<int>{int(l_tensix[0])} : top(l_tensix, 5);
             std::string const piece_cpu = piece(tensix.model, top_cpu[0]);
             std::string const piece_tensix = piece(tensix.model, top_tensix[0]);
             int overlap = 0;
@@ -1343,13 +1462,27 @@ namespace {
                 overlap += std::count(top_cpu.begin(), top_cpu.end(), t) != 0;
             std::printf("\n== %s: %.3f s on the Tensix backend, %.3f s on %s\n",
                 step == 0 ? "prompt" : ("token " + std::to_string(step)).c_str(), t_tensix, t_cpu, cpu);
-            std::printf("logits vs the CPU's: %s; top token %d \"%s\" (CPU: %d \"%s\"), top-5 overlap %d of 5\n",
-                str(error_of(l_tensix, l_cpu)).c_str(), top_tensix[0], piece_tensix.c_str(), top_cpu[0],
-                piece_cpu.c_str(), overlap);
+            if (greedy)
+                std::printf("token sampled in the graph: %d \"%s\" (CPU: %d \"%s\")\n", top_tensix[0],
+                    piece_tensix.c_str(), top_cpu[0], piece_cpu.c_str());
+            else
+                std::printf("logits vs the CPU's: %s; top token %d \"%s\" (CPU: %d \"%s\"), top-5 overlap %d of 5\n",
+                    str(error_of(l_tensix, l_cpu)).c_str(), top_tensix[0], piece_tensix.c_str(), top_cpu[0],
+                    piece_cpu.c_str(), overlap);
             std::printf("splits of the step on the Tensix side: %d (%s)\n", step_splits.splits,
                 step_splits.backends.c_str());
             step_times_.print(t_tensix * 1000);
             same_tokens = same_tokens && top_tensix[0] == top_cpu[0];
+            // what the sampler in the graph is for. The engine's own reads
+            // count as well: without a recording it picks the token on the
+            // host. Not the sum: a long prompt's other tensors have as much
+            if (greedy &&
+                std::max(step_times_.reads.largest, step_times_.engine_reads.largest) >=
+                    double(l_cpu.size() * sizeof(float)))
+            {
+                std::printf("the logits were read, though the token was picked in the graph: FAIL\n");
+                logits_read = true;
+            }
             // a decoding step (one token) is one split on the backend, with
             // the embedding on the CPU before it, and the output layer after
             // it if the bundle has no recording for that
@@ -1364,12 +1497,12 @@ namespace {
         }
         std::printf("\nCPU:    %s%s\nTensix: %s%s\n", prompt.c_str(), text_cpu.c_str(), prompt.c_str(),
             text_tensix.c_str());
-        return same_tokens && one_split;
+        return same_tokens && one_split && !logits_read;
     }
 
     // written: only write the CPU's results there. given: take them from there
     bool test_model(std::string const& file, std::string const& prompt, int n_tokens, int layers_on_device,
-        std::string const& written, std::string const& given)
+        std::string const& written, std::string const& given, bool greedy)
     {
         setenv("GGML_SCHED_DEBUG", "1", 1);
         setenv("GGML_TENSIX_TIMES", "1", 1);
@@ -1409,12 +1542,13 @@ namespace {
         else if (!given.empty())
         {
             check_reference(ref, file, prompt, n_tokens);
-            ok = compare_model(ref, file, prompt, n_tokens, layers_on_device, "the CPU that made the reference");
+            ok = compare_model(ref, file, prompt, n_tokens, layers_on_device, "the CPU that made the reference",
+                greedy);
         }
         else
         {
             ok = compare_model(
-                make_reference(file, prompt, n_tokens), file, prompt, n_tokens, layers_on_device, "the CPU");
+                make_reference(file, prompt, n_tokens), file, prompt, n_tokens, layers_on_device, "the CPU", greedy);
         }
         llama_backend_free();
         return ok;
@@ -1429,7 +1563,7 @@ int main(int argc, char** argv)
     int tokens = 1, layers_on_device = -1;    // all
     // an option without a value or an unknown one is an error: without its
     // --reference the test would load the whole model on the CPU
-    bool usage = argc % 2 == 0, layers_given = false, one_by_one = true;
+    bool usage = argc % 2 == 0, layers_given = false, one_by_one = true, greedy = false;
     try
     {
         for (int i = 1; i + 1 < argc; i += 2)
@@ -1464,6 +1598,8 @@ int main(int argc, char** argv)
                 rows = int_list(v);
             else if (a == "--one-by-one")
                 one_by_one = std::stoi(v) != 0;
+            else if (a == "--greedy")
+                greedy = std::stoi(v) != 0;
             else if (a == "--tokens")
                 tokens = std::stoi(v);
             else if (a == "--prompt")
@@ -1490,16 +1626,16 @@ int main(int argc, char** argv)
         std::fprintf(stderr,
             "usage: test-tensix-replay --gguf FILE [--layers 0,35 | --tensors NAMES] [--rows 32,7,1]\n"
             "       test-tensix-replay --layer FILE [--layers 0,35] [--lengths 1,33,140,1000]\n"
-            "                          [--rows 32,7,1] [--one-by-one 0]\n"
+            "                          [--rows 32,7,1] [--one-by-one 0] [--greedy 1]\n"
             "       test-tensix-replay --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]\n"
-            "                          [--write-reference FILE | --reference FILE]\n");
+            "                          [--write-reference FILE | --reference FILE] [--greedy 1]\n");
         return 2;
     }
     try
     {
         bool const ok = !gguf.empty() ? test_products(gguf, layers, tensors, rows) :
-            !layer.empty()            ? test_layer(layer, layers, lengths, rows, one_by_one) :
-                                        test_model(model, prompt, tokens, layers_on_device, written, given);
+            !layer.empty()            ? test_layer(layer, layers, lengths, rows, one_by_one, greedy) :
+                                        test_model(model, prompt, tokens, layers_on_device, written, given, greedy);
         std::printf("\nVERDICT %s\n", ok ? "passed" : "FAILED");
         return ok ? 0 : 1;
     }
