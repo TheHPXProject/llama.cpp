@@ -308,6 +308,37 @@ namespace {
         throw std::runtime_error("can't tell how much memory is available");
     }
 
+    // Refuses a tensor that the products can't be tested with, for at most
+    // `rows` rows. To be called before the backend is used: a program that
+    // aborts, or is killed for want of memory, doesn't give the card's command
+    // queue back.
+    void check_tensor(ggml_tensor const* t, std::string const& name, int rows)
+    {
+        if (t == nullptr)
+            throw std::runtime_error("no tensor " + name);
+        // A matrix of whole tiles, as device_weights() needs it, of a type
+        // that dequantized() converts and ggml_mul_mat() takes without a scale
+        bool const whole_tiles = ggml_nelements(t) != 0 && t->ne[0] % std::int64_t(layout::tile) == 0 &&
+            t->ne[1] % std::int64_t(layout::tile) == 0 && t->ne[2] == 1 && t->ne[3] == 1;
+        bool const converts = t->type == GGML_TYPE_F32 || ggml_get_type_traits(t->type)->to_float != nullptr;
+        if (!whole_tiles || !converts || ggml_needs_scale(t->type))
+            throw std::runtime_error(name + " isn't a matrix the test can compute references for");
+
+        // Of the weight, at most four copies as floats at a time, and its
+        // bytes twice. For more than 32 rows it is read back for the CPU: a
+        // fifth copy, and its bytes four times. Of the rows, four copies of
+        // the inputs as floats (two here, two in the graphs), and of the
+        // outputs eight (the backend's and the CPU's, two each, and two
+        // references in float64).
+        bool const read_back = rows > 32;
+        double const needed = (read_back ? 4.0 : 2.0) * double(ggml_nbytes(t)) +
+            sizeof(float) *
+                ((read_back ? 5.0 : 4.0) * double(ggml_nelements(t)) +
+                    rows * (4.0 * double(t->ne[0]) + 8.0 * double(t->ne[1])));
+        if (needed > available_memory())
+            throw std::runtime_error("not enough memory for the products with " + name);
+    }
+
     // tensors: the names of weights to use instead of the layers'
     bool test_products(std::string const& file, std::vector<int> const& layers, std::vector<std::string> const& tensors,
         std::vector<int> const& row_counts)
@@ -320,34 +351,10 @@ namespace {
         if (std::any_of(row_counts.begin(), row_counts.end(), [](int rows) { return rows < 1; }))
             throw std::runtime_error("--rows takes numbers of at least 1");
 
-        // Before the backend is used: a program that is killed for want of
-        // memory doesn't give the card's command queue back. Of a weight, at
-        // most four copies as floats at a time, and its bytes twice. For more
-        // than 32 rows it is read back for the CPU: a fifth copy, and its
-        // bytes four times. Of the most rows, four copies of the inputs as
-        // floats (two here, two in the graphs), and of the outputs eight (the
-        // backend's and the CPU's, two each, and two references in float64).
-        double const most_rows = row_counts.empty() ?
-            0 :
-            *std::max_element(row_counts.begin(), row_counts.end());
+        // before the backend is used, see check_tensor()
+        int const most_rows = row_counts.empty() ? 0 : *std::max_element(row_counts.begin(), row_counts.end());
         for (std::string const& name : tensors)
-        {
-            ggml_tensor const* const t = ggml_get_tensor(meta, name.c_str());
-            if (t == nullptr)
-                throw std::runtime_error("no tensor " + name);
-            // what the references are computed from, see dequantized(), and
-            // what ggml_mul_mat() takes without a scale
-            if (t->ne[2] != 1 || t->ne[3] != 1 || ggml_nelements(t) == 0 || ggml_needs_scale(t->type) ||
-                (t->type != GGML_TYPE_F32 && ggml_get_type_traits(t->type)->to_float == nullptr))
-                throw std::runtime_error(name + " isn't a matrix the test can compute references for");
-            bool const read_back = most_rows > 32;
-            double const needed = (read_back ? 4.0 : 2.0) * double(ggml_nbytes(t)) +
-                sizeof(float) *
-                    ((read_back ? 5.0 : 4.0) * double(ggml_nelements(t)) +
-                        most_rows * (4.0 * double(t->ne[0]) + 8.0 * double(t->ne[1])));
-            if (needed > available_memory())
-                throw std::runtime_error("not enough memory for the products with " + name);
-        }
+            check_tensor(ggml_get_tensor(meta, name.c_str()), name, most_rows);
 
         ggml_backend_t const tensix = ggml_backend_tensix_init();
         ggml_backend_t const cpu = cpu_backend();
