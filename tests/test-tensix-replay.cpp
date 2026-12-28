@@ -288,7 +288,7 @@ namespace {
         return outputs;
     }
 
-    // In bytes; without /proc/meminfo as if there were enough
+    // In bytes
     double available_memory()
     {
         std::ifstream in("/proc/meminfo");
@@ -298,7 +298,7 @@ namespace {
             if (std::sscanf(line.c_str(), "MemAvailable: %lf kB", &kb) == 1)
                 return kb * 1024;
         }
-        return std::numeric_limits<double>::infinity();
+        throw std::runtime_error("can't tell how much memory is available");
     }
 
     // tensors: the names of weights to use instead of the layers'
@@ -312,14 +312,25 @@ namespace {
             throw std::runtime_error("can't read " + file);
 
         // Before the backend is used: a program that is killed for want of
-        // memory doesn't give the card's command queue back. At most four
-        // copies of a weight as floats at a time, and its bytes twice.
+        // memory doesn't give the card's command queue back. Of a weight, at
+        // most four copies as floats at a time, and its bytes twice. For more
+        // than 32 rows it is read back for the CPU: a fifth copy, and its
+        // bytes four times. Of the most rows, four copies of the inputs as
+        // floats (two here, two in the graphs), and of the outputs eight (the
+        // backend's and the CPU's, two each, and two references in float64).
+        double const most_rows = row_counts.empty() ?
+            0 :
+            *std::max_element(row_counts.begin(), row_counts.end());
         for (std::string const& name : tensors)
         {
             ggml_tensor const* const t = ggml_get_tensor(meta, name.c_str());
             if (t == nullptr)
                 throw std::runtime_error("no tensor " + name);
-            double const needed = 4.0 * double(ggml_nelements(t)) * sizeof(float) + 2.0 * double(ggml_nbytes(t));
+            bool const read_back = most_rows > 32;
+            double const needed = (read_back ? 4.0 : 2.0) * double(ggml_nbytes(t)) +
+                sizeof(float) *
+                    ((read_back ? 5.0 : 4.0) * double(ggml_nelements(t)) +
+                        most_rows * (4.0 * double(t->ne[0]) + 8.0 * double(t->ne[1])));
             if (needed > available_memory())
                 throw std::runtime_error("not enough memory for the products with " + name);
         }
@@ -817,9 +828,11 @@ namespace {
         m.batch = llama_batch_ext_init(m.ctx);
     }
 
-    // decodes tokens, returns the last position's logits
+    // decodes tokens, returns the last position's logits; the time is that of
+    // the whole step, with the batch made
     std::vector<float> decode(model_run& m, std::vector<llama_token> const& tokens, double* seconds)
     {
+        auto const t0 = std::chrono::steady_clock::now();
         llama_batch_ext_clear(m.batch);
         for (std::size_t i = 0; i != tokens.size(); ++i)
         {
@@ -829,7 +842,6 @@ namespace {
                 !llama_batch_ext_set_output_logits(m.batch, idx, i + 1 == tokens.size()))
                 throw std::runtime_error("can't make the batch");
         }
-        auto const t0 = std::chrono::steady_clock::now();
         if (llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, m.batch) != 0)
             throw std::runtime_error("llama_process failed");
         *seconds = seconds_since(t0);
