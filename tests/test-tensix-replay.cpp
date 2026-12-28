@@ -971,7 +971,7 @@ namespace {
                  batch{3, {2}}, batch{12, {0, 11}}, batch{31, all}})
         {
             ggml_init_params const ip = {
-                (8 + 4 * asked.size()) * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true};
+                (12 + 4 * asked.size()) * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true};
             ggml_context* const ctx = ggml_init(ip);
             ggml_tensor* const logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, rows);
             ggml_tensor* const padded = ggml_pad(ctx, logits, 0, 1, 0, 0);
@@ -987,6 +987,9 @@ namespace {
                 token->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
             };
             not_computed(0);
+            // nor must one of no rows, which the backend leaves out
+            ggml_build_forward_expand(
+                graph, ggml_argmax(ctx, ggml_view_2d(ctx, padded, n_vocab, 0, padded->nb[1], 0)));
             // then the token of a part of a row, which is read, and must not
             // pass for the first of the others either
             constexpr std::int64_t part = 1000;
@@ -1026,11 +1029,17 @@ namespace {
                     values[row * n_vocab + expected[row]] = 50.0f;
                     values[row * n_vocab + (row % 2 == 0 ? n_vocab - 1 - row : expected[row] + 20)] = 50.0f;
                 }
+                // the largest of the part, less than those of the row
+                std::int32_t const expected_of_a_part = 100 + run;
+                values[expected_of_a_part] = 40.0f;
                 ggml_backend_tensor_set(logits, values.data(), 0, ggml_nbytes(logits));
                 engine_read = 0;
                 if (ggml_backend_graph_compute(tensix, graph) != GGML_STATUS_SUCCESS)
                     throw std::runtime_error("the graph with several tokens failed");
                 read += engine_read;
+                std::int32_t got_of_a_part = -1;
+                ggml_backend_tensor_get(of_a_part, &got_of_a_part, 0, sizeof(got_of_a_part));
+                wrong += got_of_a_part != expected_of_a_part;
                 for (std::size_t i = 0; i != asked.size(); ++i)
                 {
                     std::int32_t got = -1;

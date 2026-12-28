@@ -1630,13 +1630,14 @@ namespace ggml_tensix {
                     return run_argmax(node);
                 // Calls f with the row of each ARGMAX of these logits, from
                 // node i on in steps of `step`, up to a node that writes to
-                // them. llama.cpp leaves out the samplers of sequences without
-                // a token in this step: they aren't computed.
+                // them. Leaves out what the backend doesn't compute, as the
+                // samplers of sequences without a token in this step.
                 auto const for_each_row = [&](int step, auto&& f) {
                     for (int j = i + step; j >= 0 && j < graph->n_nodes; j += step)
                     {
                         ggml_tensor const* const other = graph->nodes[j];
-                        if ((other->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_op_is_empty(other->op))
+                        if ((other->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_op_is_empty(other->op) ||
+                            ggml_is_empty(other))
                             continue;
                         if (root_of(other) == logits)
                             return;
