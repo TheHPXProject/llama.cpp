@@ -1549,7 +1549,7 @@ namespace ggml_tensix {
                         return false;
                     for (std::size_t c = visible; c != n_kv; ++c)
                     {
-                        if (!std::isinf(ggml_fp16_to_fp32(row[c])))
+                        if (ggml_fp16_to_fp32(row[c]) != -INFINITY)
                             return false;
                     }
                     positions[t] = std::int32_t(visible - 1);
