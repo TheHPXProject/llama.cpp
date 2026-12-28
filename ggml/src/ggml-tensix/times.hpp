@@ -4,8 +4,9 @@
 
 // Where the time goes, with GGML_TENSIX_TIMES=1: one line in the debug log
 // for each graph and each copy of a tensor, and within the graphs for each
-// wait of the engine for the card and each value it reads there. A line is
-// written when what it tells of has ended. test-tensix-replay reads them.
+// wait of the engine for the card and each value it reads there, written when
+// what it tells of has ended. And one for each operation that ggml's CPU
+// backend runs for the engine, before it does. test-tensix-replay reads them.
 
 #pragma once
 

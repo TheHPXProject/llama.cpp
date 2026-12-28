@@ -39,9 +39,10 @@
 //       tolerances compounded from steps 10a, 10c and 10d, the caches cell by
 //       cell. Every batch also has to give, bit for bit, what its tokens
 //       give one by one on the backend (not with --one-by-one 0). Then
-//       views on whole tiles: an ADD of a view of columns. Last, llama.cpp's
-//       greedy sampler on random logits, if the bundle has it; with
-//       --greedy 1 it has to.
+//       views on whole tiles: an ADD of a view of columns. Sequences in
+//       streams of their own, in one step and alone, and parts of such a
+//       cache read and written. Last, llama.cpp's greedy sampler on random
+//       logits, if the bundle has it; with --greedy 1 it has to.
 //   --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]
 //           [--write-reference FILE | --reference FILE] [--greedy 1]
 //       a whole model: the same prompt through llama.cpp on the CPU alone,
@@ -486,10 +487,38 @@ namespace {
     struct layer_inputs
     {
         std::vector<float> x;
-        std::vector<ggml_fp16_t> k_cache, v_cache;    // [kv_size][kv_width]
+        std::vector<ggml_fp16_t> k_cache, v_cache;    // [cache_streams][kv_size][kv_width]
         int length = 0;                              // cells after the step
         int tokens = 1;                              // of the step, in the last cells
         int hidden = -1;                             // a cell that the mask hides from all tokens
+        // Sequences in streams of their own, as in a cache that isn't
+        // unified: how many the cache has, those with tokens in this step
+        // (as many each, a sequence's tokens one after the other), and the
+        // first of them
+        int cache_streams = 1, streams = 1, first_stream = 0;
+        // The cells of a stream that attention gets, from the first on:
+        // llama.cpp passes those in use, rounded up, and not all of them
+        std::int64_t n_kv = kv_size;
+
+        // The cells after the step differ, so that a stream that takes
+        // another one's position or cache gives wrong results
+        int length_of(int stream) const
+        {
+            return length - stream;
+        }
+        int per_stream() const
+        {
+            return tokens / streams;
+        }
+        // Token t's cell in its stream, and among those of the whole cache
+        int cell_of(int t) const
+        {
+            return length_of(t / per_stream()) - per_stream() + t % per_stream();
+        }
+        std::int64_t index_of(int t) const
+        {
+            return std::int64_t(first_stream + t / per_stream()) * kv_size + cell_of(t);
+        }
     };
 
     // The intermediate results compared, with the tolerances (relative
@@ -559,21 +588,21 @@ namespace {
         ggml_tensor* const pos = ggml_new_tensor_1d(ictx, GGML_TYPE_I32, n);
         ggml_tensor* const idx = ggml_new_tensor_1d(ictx, GGML_TYPE_I64, n);
         ggml_tensor* const out_ids = ggml_new_tensor_1d(ictx, GGML_TYPE_I32, 1);
-        ggml_tensor* const k_cache = ggml_new_tensor_2d(ictx, GGML_TYPE_F16, kv_width, kv_size);
-        ggml_tensor* const v_cache = ggml_new_tensor_2d(ictx, GGML_TYPE_F16, kv_width, kv_size);
+        ggml_tensor* const k_cache = ggml_new_tensor_3d(ictx, GGML_TYPE_F16, kv_width, kv_size, in.cache_streams);
+        ggml_tensor* const v_cache = ggml_new_tensor_3d(ictx, GGML_TYPE_F16, kv_width, kv_size, in.cache_streams);
         ggml_backend_buffer_t const ibuf = ggml_backend_alloc_ctx_tensors(ictx, backend);
         // the tokens are in the last cells, each at its cell's position, and
         // see the cells up to their own
         std::int32_t const out_id = 0;
         std::vector<std::int32_t> positions(n);
         std::vector<std::int64_t> token_cells(n);
-        std::vector<ggml_fp16_t> m(kv_size * n);
+        std::vector<ggml_fp16_t> m(in.n_kv * n);
         for (std::int64_t t = 0; t != n; ++t)
         {
-            token_cells[t] = in.length - n + t;
-            positions[t] = std::int32_t(token_cells[t]);
-            for (std::int64_t c = 0; c != kv_size; ++c)
-                m[t * kv_size + c] = ggml_fp32_to_fp16(c <= token_cells[t] && c != in.hidden ? 0.0f : -INFINITY);
+            token_cells[t] = in.index_of(int(t));
+            positions[t] = in.cell_of(int(t));
+            for (std::int64_t c = 0; c != in.n_kv; ++c)
+                m[t * in.n_kv + c] = ggml_fp32_to_fp16(c <= positions[t] && c != in.hidden ? 0.0f : -INFINITY);
         }
         ggml_backend_tensor_set(x, in.x.data(), 0, ggml_nbytes(x));
         ggml_backend_tensor_set(pos, positions.data(), 0, ggml_nbytes(pos));
@@ -586,7 +615,8 @@ namespace {
         // compute buffer as there
         ggml_init_params const gp = {256 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true};
         ggml_context* const gctx = ggml_init(gp);
-        ggml_tensor* const mask = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, kv_size, n);
+        std::int64_t const per_stream = in.per_stream();
+        ggml_tensor* const mask = ggml_new_tensor_4d(gctx, GGML_TYPE_F16, in.n_kv, per_stream, 1, in.streams);
         ggml_set_input(mask);
         auto const norm = [&](ggml_tensor* t, ggml_tensor* weight) {
             return ggml_mul(gctx, ggml_rms_norm(gctx, t, p.eps), weight);
@@ -602,17 +632,24 @@ namespace {
         q = rope(norm(ggml_reshape_3d(gctx, q, head_size, n_head, n), W("attn_q_norm")));
         k = rope(norm(ggml_reshape_3d(gctx, k, head_size, n_head_kv, n), W("attn_k_norm")));
         v = ggml_reshape_3d(gctx, v, head_size, n_head_kv, n);
-        // the KV cache's cpy_k and cpy_v: the tokens' rows into their cells
-        ggml_tensor* const set_k = ggml_set_rows(gctx, k_cache, ggml_reshape_2d(gctx, k, kv_width, n), idx);
-        ggml_tensor* const set_v = ggml_set_rows(gctx, v_cache, ggml_reshape_2d(gctx, v, kv_width, n), idx);
-        // get_k/get_v's views of the cells, permuted as build_attn_mha does
+        // the KV cache's cpy_k and cpy_v: the tokens' rows into their cells,
+        // which are counted over all streams
+        auto const all_cells = [&](ggml_tensor* c) {
+            return in.cache_streams == 1 ? c : ggml_reshape_2d(gctx, c, kv_width, kv_size * in.cache_streams);
+        };
+        ggml_tensor* const set_k = ggml_set_rows(gctx, all_cells(k_cache), ggml_reshape_2d(gctx, k, kv_width, n), idx);
+        ggml_tensor* const set_v = ggml_set_rows(gctx, all_cells(v_cache), ggml_reshape_2d(gctx, v, kv_width, n), idx);
+        // get_k/get_v's views of the streams' cells, permuted as
+        // build_attn_mha does
         auto const cells = [&](ggml_tensor* c) {
-            ggml_tensor* const view = ggml_view_4d(gctx, c, head_size, n_head_kv, kv_size, 1,
-                ggml_row_size(c->type, head_size), c->nb[1], c->nb[2], 0);
+            ggml_tensor* const view = ggml_view_4d(gctx, c, head_size, n_head_kv, in.n_kv, in.streams,
+                ggml_row_size(c->type, head_size), c->nb[1], c->nb[2], in.first_stream * c->nb[2]);
             return ggml_permute(gctx, view, 0, 2, 1, 3);
         };
         ggml_tensor* const qv = ggml_permute(gctx,
-            ggml_view_4d(gctx, q, head_size, n_head, n, 1, q->nb[1], q->nb[2], q->nb[2], 0), 0, 2, 1, 3);
+            ggml_view_4d(gctx, q, head_size, n_head, per_stream, in.streams, q->nb[1], q->nb[2],
+                q->nb[2] * per_stream, 0),
+            0, 2, 1, 3);
         ggml_tensor* const fa = ggml_flash_attn_ext(gctx, qv, cells(k_cache), cells(v_cache), mask,
             1.0f / std::sqrt(float(head_size)), 0.0f, 0.0f);
         ggml_flash_attn_ext_set_n_kv_max(fa, 0);
@@ -670,8 +707,8 @@ namespace {
             out.results.emplace_back(ggml_nelements(r));
             ggml_backend_tensor_get(r, out.results.back().data(), 0, ggml_nbytes(r));
         }
-        out.k_cache.resize(kv_width * kv_size);
-        out.v_cache.resize(kv_width * kv_size);
+        out.k_cache.resize(ggml_nelements(k_cache));
+        out.v_cache.resize(ggml_nelements(v_cache));
         ggml_backend_tensor_get(k_cache, out.k_cache.data(), 0, ggml_nbytes(k_cache));
         ggml_backend_tensor_get(v_cache, out.v_cache.data(), 0, ggml_nbytes(v_cache));
 
@@ -741,6 +778,60 @@ namespace {
         return ok;
     }
 
+    // Parts of a KV cache with streams, as llama.cpp saves and restores a
+    // sequence: any cells of a stream through a view of it, and bytes that
+    // don't start with a cell or go on into the next stream
+    bool test_cache_parts(ggml_backend_t tensix)
+    {
+        constexpr std::int64_t cells = 96, streams = 3, row = kv_width * std::int64_t(sizeof(ggml_fp16_t));
+        ggml_init_params const ip = {8 * ggml_tensor_overhead(), nullptr, true};
+        ggml_context* const ctx = ggml_init(ip);
+        ggml_tensor* const cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kv_width, cells, streams);
+        ggml_tensor* const second = ggml_view_2d(ctx, cache, kv_width, cells, cache->nb[1], cache->nb[2]);
+        ggml_backend_buffer_t const buf = ggml_backend_alloc_ctx_tensors(ctx, tensix);
+        std::mt19937 gen(5);
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        // values that float16 and bfloat16 both hold exactly
+        auto const random = [&](std::size_t bytes) {
+            std::vector<ggml_fp16_t> v(bytes / sizeof(ggml_fp16_t));
+            for (auto& x : v)
+                x = ggml_fp32_to_fp16(layout::from_bf16(layout::to_bf16(normal(gen))));
+            return v;
+        };
+        std::vector<ggml_fp16_t> expected = random(ggml_nbytes(cache));
+        ggml_backend_tensor_set(cache, expected.data(), 0, ggml_nbytes(cache));
+        auto const bytes_of = [&](std::size_t at) { return reinterpret_cast<std::uint8_t*>(expected.data()) + at; };
+        struct part
+        {
+            ggml_tensor* tensor;
+            std::int64_t at, size;    // in bytes
+        };
+        part const parts[] = {{second, 0, cells * row}, {second, 5 * row, 2 * row}, {second, 32 * row, 32 * row},
+            {second, 30 * row, 40 * row}, {cache, 90 * row, 110 * row}, {cache, 40 * row + 6, 3 * row}};
+        bool ok = true;
+        for (auto const& p : parts)
+        {
+            std::size_t const in_cache = p.at + (p.tensor == second ? cache->nb[2] : 0);
+            std::vector<std::uint8_t> got(p.size);
+            ggml_backend_tensor_get(p.tensor, got.data(), p.at, p.size);
+            bool const read = std::memcmp(got.data(), bytes_of(in_cache), p.size) == 0;
+            // write other values there: they have to arrive, and nothing else
+            // may change
+            auto const values = random(p.size);
+            ggml_backend_tensor_set(p.tensor, values.data(), p.at, p.size);
+            std::memcpy(bytes_of(in_cache), values.data(), p.size);
+            std::vector<ggml_fp16_t> all(expected.size());
+            ggml_backend_tensor_get(cache, all.data(), 0, ggml_nbytes(cache));
+            bool const written = all == expected;
+            std::printf("cache parts: %lld bytes from %zu on: read %s, written %s\n", (long long) p.size, in_cache,
+                read ? "pass" : "FAIL", written ? "pass" : "FAIL");
+            ok = ok && read && written;
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return ok;
+    }
+
     // The tokens of a batch, one step each, every step with the cache the one
     // before left: what the batch has to give, whatever the CPU's results are
     layer_outputs run_layer_one_by_one(ggml_backend_t backend, std::vector<weight> const& w, layer_params const& p,
@@ -750,10 +841,11 @@ namespace {
         layer_outputs all;
         all.results.resize(std::size(layer_results));
         layer_inputs one = in;
-        one.tokens = 1;
+        one.tokens = one.streams = 1;
         for (int t = 0; t != in.tokens; ++t)
         {
-            one.length = in.length - in.tokens + t + 1;
+            one.length = in.cell_of(t) + 1;
+            one.first_stream = in.first_stream + t / in.per_stream();
             one.x.assign(in.x.begin() + t * width, in.x.begin() + (t + 1) * width);
             layer_outputs step = run_layer(backend, w, p, one, false);
             for (std::size_t i = 0; i != all.results.size(); ++i)
@@ -836,14 +928,28 @@ namespace {
         return ok;
     }
 
+    // How many operations the engine has run on the host since this was set to
+    // zero, from its log. The results would be right all the same.
+    int on_the_host = 0;
+    bool show_times = false;    // the user has asked for the engine's lines
+
+    void count_on_the_host(ggml_log_level level, char const* text, void*)
+    {
+        if (std::strncmp(text, "ggml-tensix: ", 13) == 0 && std::strstr(text, " on the host (") != nullptr)
+            ++on_the_host;
+        if (level != GGML_LOG_LEVEL_DEBUG || show_times)
+            std::fputs(text, stderr);
+    }
+
     bool test_layer(std::string const& file, std::vector<int> const& layers, std::vector<int> const& lengths,
         std::vector<int> const& row_counts, bool one_by_one, bool greedy)
     {
-        // the cells after the step, the tokens in it, and a cell they don't
-        // see
+        // the cells after the step, the tokens in it, a cell they don't see,
+        // and the streams (layer_inputs)
         struct step
         {
             int length, tokens, hidden;
+            int cache_streams = 1, streams = 1, first_stream = 0;
         };
         std::vector<step> steps;
         // a batch that fits into no length would not be tested at all
@@ -864,10 +970,17 @@ namespace {
                     steps.push_back({length, tokens, -1});
             }
         }
-        // a mask as with a second sequence in the cache, which the recorded
+        // a mask as with a second sequence in the same stream, which the recorded
         // attention can't take: that runs on the CPU, inside the backend
         steps.push_back({33, 7, 5});
         steps.push_back({33, 1, 5});
+        // sequences in streams of their own: one that isn't in the first
+        // stream, several in one step, as many tokens as a step can have, and
+        // several with a hidden cell, on the CPU again
+        steps.push_back({33, 1, -1, 3, 1, 2});
+        steps.push_back({35, 6, -1, 4, 3, 1});
+        steps.push_back({45, 32, -1, 4, 4, 0});
+        steps.push_back({35, 6, 5, 4, 3, 1});
 
         ggml_context* meta = nullptr;
         gguf_init_params const gip = {true, &meta};
@@ -877,6 +990,9 @@ namespace {
         layer_params const p = read_layer_params(g);
         int const n_layer = int(gguf_get_val_u32(g, gguf_find_key(g, "qwen3.block_count")));
 
+        show_times = std::getenv("GGML_TENSIX_TIMES") != nullptr;
+        setenv("GGML_TENSIX_TIMES", "1", 1);    // the engine logs what it does
+        ggml_log_set(count_on_the_host, nullptr);
         ggml_backend_t const tensix = ggml_backend_tensix_init();
         ggml_backend_t const cpu = cpu_backend();
         if (tensix == nullptr || cpu == nullptr)
@@ -899,31 +1015,50 @@ namespace {
             std::vector<weight> weights;
             for (char const* name : names)
                 weights.push_back(read_weight(g, meta, file, "blk." + std::to_string(layer) + "." + name + ".weight"));
-            for (auto const& [length, tokens, hidden] : steps)
+            for (auto const& [length, tokens, hidden, cache_streams, streams, first_stream] : steps)
             {
                 layer_inputs in;
                 in.length = length;
                 in.tokens = tokens;
                 in.hidden = hidden;
+                in.cache_streams = cache_streams;
+                in.streams = streams;
+                in.first_stream = first_stream;
+                if (cache_streams > 1)
+                    in.n_kv = 256;    // as llama.cpp rounds up a short sequence
                 in.x.resize(weights[0].k * tokens);
                 for (auto& v : in.x)
                     v = normal(gen);
-                in.k_cache.assign(kv_width * kv_size, ggml_fp32_to_fp16(0.0f));
+                in.k_cache.assign(kv_width * kv_size * cache_streams, ggml_fp32_to_fp16(0.0f));
                 in.v_cache = in.k_cache;
-                for (std::int64_t i = 0; i != (length - tokens) * kv_width; ++i)
+                for (int stream = 0; stream != cache_streams; ++stream)
                 {
-                    in.k_cache[i] = history();
-                    in.v_cache[i] = history();
+                    // streams without tokens in this step have cells, too
+                    int const s = stream - first_stream;
+                    int const earlier = s >= 0 && s < streams ? in.length_of(s) - in.per_stream() : length;
+                    std::int64_t const at = stream * kv_size * kv_width;
+                    for (std::int64_t i = at; i != at + earlier * kv_width; ++i)
+                    {
+                        in.k_cache[i] = history();
+                        in.v_cache[i] = history();
+                    }
                 }
                 // the last layer's GET_ROWS, which the backend takes for one
                 // token only
                 bool const last = layer == n_layer - 1 && tokens == 1;
                 layer_outputs const ref = run_layer(cpu, weights, p, in, last);
+                on_the_host = 0;
                 layer_outputs const out = run_layer(tensix, weights, p, in, last);
-                std::printf("\n== layer %d, %d tokens, %d cells%s: %d operations in one graph on the Tensix backend, "
-                            "%.1f s (CPU %.3f s)\n",
-                    layer, tokens, length, hidden < 0 ? "" : ", one of them hidden", out.nodes, out.seconds,
-                    ref.seconds);
+                // only attention with a hidden cell, and always that one
+                bool const placed = on_the_host == (hidden < 0 ? 0 : 1);
+                ok = ok && placed;
+                std::printf("\n== layer %d, %d tokens, %d cells%s", layer, tokens, length,
+                    hidden < 0 ? "" : ", one of them hidden");
+                if (cache_streams > 1)
+                    std::printf(", %d of %d streams from %d on", streams, cache_streams, first_stream);
+                std::printf(": %d operations in one graph on the Tensix backend, %.1f s (CPU %.3f s)\n", out.nodes,
+                    out.seconds, ref.seconds);
+                std::printf("  %d of them on the host: %s\n", on_the_host, placed ? "pass" : "FAIL");
                 for (std::size_t i = 0; i != std::size(layer_results); ++i)
                 {
                     // of the whole step, and of the token with the largest
@@ -967,14 +1102,25 @@ namespace {
                     ok = ok && same;
                 }
                 // the tokens' cells against the CPU's, every other cell as written
-                std::size_t const first = std::size_t(length - tokens) * kv_width, n = tokens * kv_width;
+                std::vector<char> written_now(in.k_cache.size(), 0);
+                for (int t = 0; t != in.tokens; ++t)
+                    std::fill_n(written_now.begin() + in.index_of(t) * kv_width, kv_width, char(1));
+                auto const of_the_tokens = [&](std::vector<ggml_fp16_t> const& cache) {
+                    std::vector<float> values;
+                    for (int t = 0; t != in.tokens; ++t)
+                    {
+                        auto const row = to_float(cache, in.index_of(t) * kv_width, kv_width);
+                        values.insert(values.end(), row.begin(), row.end());
+                    }
+                    return values;
+                };
                 for (auto [name, o, r, written] : {std::tuple{"K", &out.k_cache, &ref.k_cache, &in.k_cache},
                          std::tuple{"V", &out.v_cache, &ref.v_cache, &in.v_cache}})
                 {
-                    error const e = error_of(to_float(*o, first, n), to_float(*r, first, n));
+                    error const e = error_of(of_the_tokens(*o), of_the_tokens(*r));
                     std::size_t changed = 0;
                     for (std::size_t i = 0; i != o->size(); ++i)
-                        changed += (i < first || i >= first + n) && (*o)[i] != (*written)[i];
+                        changed += !written_now[i] && (*o)[i] != (*written)[i];
                     // K is Kcur; V is the product alone (10a), both stored in bfloat16
                     bool const pass = e.norm <= (*name == 'K' ? 0.045 : 0.0145) && changed == 0;
                     ok = ok && pass;
@@ -984,6 +1130,7 @@ namespace {
             }
         }
         ok = test_views(tensix) && ok;
+        ok = test_cache_parts(tensix) && ok;
         ok = test_greedy(tensix, greedy) && ok;
         ggml_backend_free(tensix);
         gguf_free(g);
