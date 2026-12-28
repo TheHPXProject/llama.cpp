@@ -94,7 +94,11 @@ bool do_start(int32_t os_threads, runtime_config cfg) noexcept {
         if (cfg.enable_engine_pool) {
             install_rp_callback(init_args);
         }
-        if (!hpx::start(nullptr, 0, nullptr, init_args)) {
+        static char   program[] = "llama-hpx-engine";
+        static char   option[]  = "--hpx:ignore-batch-env";
+        static char * argv[]    = {program, option, nullptr};
+        const int     argc      = cfg.ignore_batch_env ? 2 : 1;
+        if (!hpx::start(nullptr, argc, argv, init_args)) {
             fprintf(stderr,
                 "[hpx-cb-gate] hpx::start returned false\n");
             return false;

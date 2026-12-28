@@ -903,6 +903,10 @@ struct engine_result {
     int32_t        lcp_reuse_admitted_count              = 0;
     int64_t        lcp_reuse_matched_tokens              = 0;
     int64_t        lcp_reuse_trimmed_tokens              = 0;
+    // Tokens picked by the device that computed the logits
+    // (library_options::sample_on_device), end-of-generation tokens
+    // included. 0 without that option.
+    int64_t        device_sampled_tokens                 = 0;
     // Live Admission Slice 4: structural counter incremented next to
     // the admitted_prefilled trace site (unconditionally, regardless
     // of trace gating). Main asserts admitted_prefill_events ==

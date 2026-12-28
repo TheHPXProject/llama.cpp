@@ -9,6 +9,7 @@ find_package(HPX REQUIRED)
 # Only the engine task touches llama_context mutable state; this library
 # owns engine.cpp, the process-level HPX runtime, and trace helpers.
 add_library(llama-hpx-engine STATIC
+    device_sampler.cpp
     engine.cpp
     hpx_runtime.cpp
     session_parts.cpp
@@ -72,6 +73,7 @@ if(LLAMA_TOOLS_INSTALL AND LLAMA_BUILD_COMMON)
 
     # the public headers of the engine and those they include
     install(FILES
+            device_sampler.h
             engine.h
             hpx_runtime.h
             session_parts.h
@@ -459,3 +461,12 @@ target_link_libraries(llama-hpx-continuous-batch-responsiveness-bench
 add_executable(llama-hpx-engine-sampling-independence-smoke engine_sampling_independence_smoke.cpp)
 target_compile_features(llama-hpx-engine-sampling-independence-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-sampling-independence-smoke PRIVATE llama-hpx-engine)
+
+# Greedy sampling on the device (library_options::sample_on_device): the same
+# tokens as with sampling in the engine, together with requests that have a
+# grammar or sample with a seed. With --on-device it fails if no device picked
+# tokens; --rpc HOST:PORT adds a device of llama.cpp's rpc-server. Built by
+# default; intentionally not installed.
+add_executable(llama-hpx-engine-device-sampling-smoke engine_device_sampling_smoke.cpp)
+target_compile_features(llama-hpx-engine-device-sampling-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-device-sampling-smoke PRIVATE llama-hpx-engine)
