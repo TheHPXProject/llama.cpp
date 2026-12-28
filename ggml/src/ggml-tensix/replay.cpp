@@ -1710,11 +1710,13 @@ namespace ggml_tensix {
                     (streams == 1 || q->nb[3] == q->nb[1] * std::size_t(q->ne[1]));    // and streams
                 auto const cache_view = [&](ggml_tensor const* c) {
                     // [head, cells, kv heads, streams] over a cache of rows
-                    // of kv heads * head: llama.cpp's get_k/get_v, permuted
+                    // of kv heads * head: llama.cpp's get_k/get_v, permuted.
+                    // Not more cells than a stream has: the next stream's
+                    // aren't behind them on the device.
                     std::size_t const value = ggml_type_size(GGML_TYPE_F16);
                     ggml_tensor const* const root = root_of(c);
                     return c->type == GGML_TYPE_F16 && c->ne[0] == std::int64_t(head_size_) &&
-                        c->ne[2] == std::int64_t(kv_heads_) && c->ne[3] == streams &&
+                        c->ne[2] == std::int64_t(kv_heads_) && c->ne[3] == streams && c->ne[1] <= root->ne[1] &&
                         c->nb[0] == value && c->nb[1] == value * kv_heads_ * head_size_ &&
                         c->nb[2] == value * head_size_ &&
                         layout_of(root) == kind::cache && offset_in_root(c) % root->nb[2] == 0 &&
