@@ -1499,7 +1499,7 @@ namespace {
         // to compare: a line with the times for each
         std::vector<std::vector<llama_token>> const parts = parts_of(ref.prompt);
         double t_parts = 0;
-        bool weights_read = false;
+        bool read_back = false;
         for (std::size_t i = 0; i + 1 != parts.size(); ++i)
         {
             double t = 0;
@@ -1510,15 +1510,14 @@ namespace {
             t_parts += t;
             std::printf("part %d, up to cell %d: %d splits, ", int(i + 1), int((i + 1) * max_batch), splits.splits);
             times.print_line(t * 1000);
-            // Nothing is asked for, so nothing as large as a layer's weights
-            // may come back from the card: Qwen3-4B's smallest matrices, K's
-            // and V's, have 2.7 MiB. (Activations may, for layers on the CPU:
-            // 32 rows of the widest ones have 1.2 MiB.)
-            if (times.reads.largest >= 2.0 * (1 << 20))
+            // Nothing is asked for, so nothing may come back from the card:
+            // layers on the CPU are the first ones, the card's come after
+            // them. An operation with rows that the backend declines shows
+            // here, as its inputs are copied to the CPU, its weights too.
+            if (times.reads.bytes > 0)
             {
-                std::printf("a part without results read %.0f bytes at once from the backend: FAIL\n",
-                    times.reads.largest);
-                weights_read = true;
+                std::printf("a part without results read %.0f bytes from the backend: FAIL\n", times.reads.bytes);
+                read_back = true;
             }
         }
         std::vector<llama_token> in = parts.back();
@@ -1587,7 +1586,7 @@ namespace {
         }
         std::printf("\nCPU:    %s%s\nTensix: %s%s\n", prompt.c_str(), text_cpu.c_str(), prompt.c_str(),
             text_tensix.c_str());
-        return same_tokens && one_split && !logits_read && !weights_read;
+        return same_tokens && one_split && !logits_read && !read_back;
     }
 
     // written: only write the CPU's results there. given: take them from there
