@@ -221,6 +221,9 @@ namespace {
             ggml_set_name(ws.back(), w.name.c_str());
         }
         ggml_backend_buffer_t const wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+        // ggml would abort, and the card's command queue not be given back
+        if (wbuf == nullptr)
+            throw std::runtime_error("the backend has no memory for the weights");
         ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         for (std::size_t i = 0; i != n; ++i)
             ggml_backend_tensor_set(ws[i], weights[i].bytes.data(), 0, weights[i].bytes.size());
@@ -251,7 +254,11 @@ namespace {
                 throw std::runtime_error("the scheduler can't allocate the graph");
         }
         else
+        {
             gbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
+            if (gbuf == nullptr)
+                throw std::runtime_error("the backend has no memory for the inputs and outputs");
+        }
         for (std::size_t i = 0; i != n; ++i)
         {
             if (!scheduled && !ggml_backend_supports_op(backend, ys[i]))
@@ -310,6 +317,8 @@ namespace {
         gguf_context* const g = gguf_init_from_file(file.c_str(), gp);
         if (g == nullptr)
             throw std::runtime_error("can't read " + file);
+        if (std::any_of(row_counts.begin(), row_counts.end(), [](int rows) { return rows < 1; }))
+            throw std::runtime_error("--rows takes numbers of at least 1");
 
         // Before the backend is used: a program that is killed for want of
         // memory doesn't give the card's command queue back. Of a weight, at
@@ -326,6 +335,11 @@ namespace {
             ggml_tensor const* const t = ggml_get_tensor(meta, name.c_str());
             if (t == nullptr)
                 throw std::runtime_error("no tensor " + name);
+            // what the references are computed from, see dequantized(), and
+            // what ggml_mul_mat() takes without a scale
+            if (t->ne[2] != 1 || t->ne[3] != 1 || ggml_nelements(t) == 0 || ggml_needs_scale(t->type) ||
+                (t->type != GGML_TYPE_F32 && ggml_get_type_traits(t->type)->to_float == nullptr))
+                throw std::runtime_error(name + " isn't a matrix the test can compute references for");
             bool const read_back = most_rows > 32;
             double const needed = (read_back ? 4.0 : 2.0) * double(ggml_nbytes(t)) +
                 sizeof(float) *
