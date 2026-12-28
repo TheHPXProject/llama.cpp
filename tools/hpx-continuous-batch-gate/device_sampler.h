@@ -22,7 +22,9 @@
 // has to be destroyed before it.
 class device_samplers {
 public:
-    explicit device_samplers(llama_context * ctx) : ctx_(ctx) {}
+    // outputs: the most tokens of one sequence that a batch asks for
+    device_samplers(llama_context * ctx, uint32_t outputs)
+        : ctx_(ctx), outputs_(outputs) {}
     ~device_samplers();
 
     device_samplers(const device_samplers &)             = delete;
@@ -31,9 +33,9 @@ public:
     // Lets the device pick the tokens of the sequence from the next batch on.
     // False if it can't: the output layer is on the CPU, where nothing would be
     // gained, or the device doesn't have the operations. Throws
-    // std::invalid_argument if the context allows more than one output for
-    // each sequence (llama_context_params::n_outputs_max_per_seq), as
-    // llama.cpp would then add a sampler for each of them to every graph.
+    // std::invalid_argument if the context doesn't allow exactly `outputs`
+    // outputs for each sequence (llama_context_params::n_outputs_max_per_seq):
+    // llama.cpp adds a sampler for each of them to every graph.
     // llama.cpp plans its graphs again after a sequence was added or removed.
     bool add(int32_t seq_id);
 
@@ -44,6 +46,7 @@ public:
 
 private:
     llama_context *                ctx_;
+    uint32_t                       outputs_;
     std::vector<llama_sampler_ptr> samplers_;       // by sequence, or null
     bool                           unsupported_ = false;
 };
