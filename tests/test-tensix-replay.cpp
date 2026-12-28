@@ -1229,8 +1229,9 @@ namespace {
         void print_line(double total) const
         {
             std::printf("%.1f ms: %.1f before the first graph, %.1f in %d graphs (waits for the card %.1f), %.1f "
-                        "for the rest\n",
-                total, before, graphs.ms, graphs.n, waits.ms, total - before - graphs.ms);
+                        "for the rest; %d tensors read %.1f (%.0f bytes)\n",
+                total, before, graphs.ms, graphs.n, waits.ms, total - before - graphs.ms, reads.n, reads.ms,
+                reads.bytes);
         }
 
         // total: of the whole step, which has just ended
@@ -1491,6 +1492,7 @@ namespace {
         // to compare: a line with the times for each
         std::vector<std::vector<llama_token>> const parts = parts_of(ref.prompt);
         double t_parts = 0;
+        bool weights_read = false;
         for (std::size_t i = 0; i + 1 != parts.size(); ++i)
         {
             double t = 0;
@@ -1501,6 +1503,15 @@ namespace {
             t_parts += t;
             std::printf("part %d, up to cell %d: %d splits, ", int(i + 1), int((i + 1) * max_batch), splits.splits);
             times.print_line(t * 1000);
+            // Nothing is asked for, so nothing as large as a layer's weights
+            // may come back from the card. (Activations may, for layers on
+            // the CPU.)
+            if (times.reads.largest >= 4.0 * (1 << 20))
+            {
+                std::printf("a part without results read %.0f bytes at once from the backend: FAIL\n",
+                    times.reads.largest);
+                weights_read = true;
+            }
         }
         std::vector<llama_token> in = parts.back();
 
@@ -1568,7 +1579,7 @@ namespace {
         }
         std::printf("\nCPU:    %s%s\nTensix: %s%s\n", prompt.c_str(), text_cpu.c_str(), prompt.c_str(),
             text_tensix.c_str());
-        return same_tokens && one_split && !logits_read;
+        return same_tokens && one_split && !logits_read && !weights_read;
     }
 
     // written: only write the CPU's results there. given: take them from there
