@@ -238,6 +238,19 @@ int main(int argc, char ** argv) {
         }
         hpx::future<void> run_a = hpx::async([&] { a.run(); });
         hpx::future<void> run_b = hpx::async([&] { b.run(); });
+        // A failure from here on is an exception, so that both engines have
+        // stopped before their contexts are freed
+        struct stop_engine {
+            engine &            e;
+            hpx::future<void> & run;
+            ~stop_engine() {
+                if (!run.valid()) return;  // the end of the test has stopped it
+                e.request_shutdown();
+                run.wait();
+            }
+        };
+        const stop_engine stop_a{a, run_a};
+        const stop_engine stop_b{b, run_b};
 
         auto ask = [](engine & e, int32_t rid, const std::vector<llama_token> & p) {
             request_result r = e.submit_request(build(rid, p)).result.get();
@@ -262,7 +275,7 @@ int main(int argc, char ** argv) {
         const std::vector<llama_token> p2 = concat(
             concat(p1, r1.generated_tokens), tokens(" Tell me more.", false));
         const request_result r2 = ask(a, 2, p2);
-        if (!wait_parts(2)) return fail("the parts of r1 and r2 did not arrive");
+        if (!wait_parts(2)) throw std::runtime_error("the parts of r1 and r2 did not arrive");
 
         std::vector<session_part> first_two;
         {
@@ -272,7 +285,7 @@ int main(int argc, char ** argv) {
         const session_part_header & h1 = first_two[0].header;
         const session_part_header & h2 = first_two[1].header;
         if (h1.from != 0 || h2.from != h1.to || h2.to <= h2.from)
-            return fail("parts of r1 and r2 are not [0, n1) and [n1, n2): [" +
+            throw std::runtime_error("parts of r1 and r2 are not [0, n1) and [n1, n2): [" +
                         std::to_string(h1.from) + ", " + std::to_string(h1.to) + ") [" +
                         std::to_string(h2.from) + ", " + std::to_string(h2.to) + ")");
         const std::vector<llama_token> session2 =
@@ -280,11 +293,11 @@ int main(int argc, char ** argv) {
         std::vector<llama_token> expected2 = concat(p2, r2.generated_tokens);
         expected2.resize(std::min<size_t>(expected2.size(), h2.to));
         if (session2 != expected2)
-            return fail("the parts' tokens are not the session's");
+            throw std::runtime_error("the parts' tokens are not the session's");
 
         for (const session_part & p : first_two) {
             if (p.header.layout != *a.kv_layout())
-                return fail("a part has another layout than the engine");
+                throw std::runtime_error("a part has another layout than the engine");
         }
         if (tiles) {
             const session_kv_layout rows = session_layout_with_rows(*a.kv_layout());
@@ -294,12 +307,12 @@ int main(int argc, char ** argv) {
             } catch (const std::exception &) {
                 refused = true;
             }
-            if (!refused) return fail("an engine with tiles took parts with rows");
+            if (!refused) throw std::runtime_error("an engine with tiles took parts with rows");
 
             const session_snapshot snapshot = a.export_session("sA").get();
             for (const session_part & p : first_two) {
                 if (!same_values(p, snapshot, a.kv_layout()->n_head_kv))
-                    return fail("the tiles of a part have other values than the session's rows");
+                    throw std::runtime_error("the tiles of a part have other values than the session's rows");
             }
         }
 
@@ -307,7 +320,7 @@ int main(int argc, char ** argv) {
         if (tiles) {
             // one by one: the second is appended to a session that ends inside
             // a row of tiles
-            if (h2.from % session_tile == 0) return fail("r2's part begins with a row of tiles");
+            if (h2.from % session_tile == 0) throw std::runtime_error("r2's part begins with a row of tiles");
             b.begin_import("sA", h1).get();
             for (const session_part & p : first_two) b.import_part("sA", session_part_copy(p)).get();
         } else {
@@ -318,15 +331,15 @@ int main(int argc, char ** argv) {
         const request_result r3a = ask(a, 3, p3);
         const request_result r3b = ask(b, 3, p3);
         if (r3a.hash != r3b.hash || r3a.n_decoded != r3b.n_decoded)
-            return fail("r3 differs between the engine that kept the session "
+            throw std::runtime_error("r3 differs between the engine that kept the session "
                         "and the one that imported its parts");
-        if (!wait_parts(3)) return fail("the part of r3 did not arrive");
+        if (!wait_parts(3)) throw std::runtime_error("the part of r3 did not arrive");
 
         // trimmed reuse: shares only SHARED with the session
         const std::vector<llama_token> p4 =
             tokens(std::string(SHARED) + " The topic is beta, not alpha.", true);
         ask(a, 4, p4);
-        if (!wait_parts(4)) return fail("the part of r4 did not arrive");
+        if (!wait_parts(4)) throw std::runtime_error("the part of r4 did not arrive");
 
         a.request_shutdown();
         b.request_shutdown();
@@ -337,24 +350,24 @@ int main(int argc, char ** argv) {
         const session_part_header & h3 = parts[2].header;
         const session_part_header & h4 = parts[3].header;
         if (h3.from != h2.to)
-            return fail("r3's part does not start where r2's ended");
+            throw std::runtime_error("r3's part does not start where r2's ended");
         if (ea.lcp_reuse_admitted_count != 1)
-            return fail("r4 was not a trimmed reuse");
+            throw std::runtime_error("r4 was not a trimmed reuse");
         const auto matched = static_cast<uint32_t>(ea.lcp_reuse_matched_tokens);
         if (h4.from != matched)
-            return fail("r4's part starts at " + std::to_string(h4.from) +
+            throw std::runtime_error("r4's part starts at " + std::to_string(h4.from) +
                         ", not at the matched " + std::to_string(matched));
         if (h4.prefix_hash != session_tokens_hash(p4.data(), matched))
-            return fail("r4's part has the wrong prefix hash");
+            throw std::runtime_error("r4's part has the wrong prefix hash");
         if (parts.size() != 4 || ea.session_parts_sent_count != 4 ||
             ea.session_parts_send_failed_count != 0)
-            return fail("parts sent " + std::to_string(ea.session_parts_sent_count) +
+            throw std::runtime_error("parts sent " + std::to_string(ea.session_parts_sent_count) +
                         ", failed " + std::to_string(ea.session_parts_send_failed_count) +
                         ", received " + std::to_string(parts.size()));
         if (b.result().session_parts_sent_count != 0)
-            return fail("the engine without a part_sink sent parts");
+            throw std::runtime_error("the engine without a part_sink sent parts");
         if (!ea.residual_kv_ok || !b.result().residual_kv_ok)
-            return fail("residual KV after teardown");
+            throw std::runtime_error("residual KV after teardown");
 
         std::fprintf(stdout,
             "parts [%u,%u) [%u,%u) [%u,%u) [%u,%u) matched=%u engine_us=%lld,%lld,%lld,%lld\n"

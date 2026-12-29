@@ -2507,7 +2507,8 @@ int32_t llama_kv_cache::seq_stream(llama_seq_id seq_id) const {
     }
 
     for (uint32_t i = 0; i < n; ++i) {
-        if (cells.pos_get(i) != (llama_pos) i || !cells.seq_has(i, seq_id)) {
+        // seq_cp() within a stream lets sequences share cells
+        if (cells.pos_get(i) != (llama_pos) i || !cells.seq_has(i, seq_id) || cells.seq_count(i) != 1) {
             return -1;
         }
     }
