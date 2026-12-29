@@ -112,6 +112,8 @@
 // positions change (rope's rows and cur_pos are data the queued replays may
 // still read, written directly).
 
+#include "locks.hpp"    // first, see there
+
 #include "bundle.hpp"
 #include "chip.hpp"
 #include "layout.hpp"
@@ -269,14 +271,14 @@ namespace ggml_tensix {
             }
             std::size_t memory_free() const noexcept override
             {
-                std::lock_guard<std::mutex> l(mutex_);
+                std::lock_guard<mutex> l(mutex_);
                 return total_ - used_;
             }
 
             // First fit over the free blocks of ggml's linear view
             device_address allocate(std::size_t size) override
             {
-                std::lock_guard<std::mutex> l(mutex_);
+                std::lock_guard<mutex> l(mutex_);
                 std::size_t const rounded = round_up(size, alignment());
                 for (auto it = free_.begin(); it != free_.end(); ++it)
                 {
@@ -296,7 +298,7 @@ namespace ggml_tensix {
 
             void deallocate(device_address address) noexcept override
             {
-                std::lock_guard<std::mutex> l(mutex_);
+                std::lock_guard<mutex> l(mutex_);
                 auto const it = allocated_.find(address);
                 if (it == allocated_.end())
                     return;
@@ -2004,7 +2006,7 @@ namespace ggml_tensix {
 
             ggml_backend_t cpu_ = nullptr;    // for run_on_host()
 
-            mutable std::mutex mutex_;
+            mutable mutex mutex_;
             std::size_t total_ = 0;
             std::size_t used_ = 0;
             std::map<device_address, std::size_t> free_;

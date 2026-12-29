@@ -13,6 +13,8 @@
 // operations it doesn't support run on the CPU, with ggml copying their
 // inputs and outputs.
 
+#include "locks.hpp"    // first, see there
+
 #include "ggml-tensix.h"
 
 #include "ggml-backend-impl.h"
@@ -23,7 +25,6 @@
 #include <cstdlib>
 #include <exception>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -40,14 +41,14 @@ namespace {
     // process (the card's memory and command queue are the process's).
     struct device_context
     {
-        std::once_flag once;
+        ggml_tensix::once_flag once;
         std::unique_ptr<ggml_tensix::engine> engine;
         std::string error;
         std::string description;
 
         ggml_tensix::engine* get()
         {
-            std::call_once(once, [this] {
+            ggml_tensix::call_once(once, [this] {
                 engine = ggml_tensix::make_engine(error);
                 description = engine ?
                     std::string("Tensix cores (") + engine->name() + ")" :

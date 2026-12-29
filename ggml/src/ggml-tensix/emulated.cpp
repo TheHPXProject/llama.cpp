@@ -20,6 +20,8 @@
 // is found through ggml's registry, not linked, so this works when backends
 // are loaded dynamically too.
 
+#include "locks.hpp"    // first, see there
+
 #include "memory.hpp"
 
 #include "ggml.h"
@@ -29,6 +31,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace ggml_tensix {
@@ -83,30 +86,37 @@ namespace ggml_tensix {
             }
             std::size_t memory_free() const noexcept override
             {
-                std::lock_guard<std::mutex> l(mutex_);
+                std::lock_guard<mutex> l(mutex_);
                 return emulated_total - used_;
             }
 
             device_address allocate(std::size_t size) override
             {
-                std::lock_guard<std::mutex> l(mutex_);
-                if (size > emulated_total - used_)
+                if (size > memory_free())
                     return 0;
+
+                // filled with zeros before the lock is taken: a KV cache is
+                // large, and others would have to wait
+                std::size_t const rounded = (size + emulated_alignment - 1) /
+                    emulated_alignment * emulated_alignment;
+                std::vector<std::uint8_t> block(rounded);
+
+                std::lock_guard<mutex> l(mutex_);
+                if (size > emulated_total - used_)
+                    return 0;    // others took it meanwhile
 
                 // Addresses aren't reused: 64 bits are plenty, and a stale
                 // pointer into a freed buffer then fails loudly in host().
                 device_address const a = next_;
-                std::size_t const rounded = (size + emulated_alignment - 1) /
-                    emulated_alignment * emulated_alignment;
                 next_ += rounded + emulated_alignment;    // a gap between
-                blocks_.emplace(a, std::vector<std::uint8_t>(rounded));
+                blocks_.emplace(a, std::move(block));
                 used_ += rounded;
                 return a;
             }
 
             void deallocate(device_address address) noexcept override
             {
-                std::lock_guard<std::mutex> l(mutex_);
+                std::lock_guard<mutex> l(mutex_);
                 auto const it = blocks_.find(address);
                 if (it != blocks_.end())
                 {
@@ -240,7 +250,7 @@ namespace ggml_tensix {
             // one block.
             std::uint8_t* host(device_address a, std::size_t size) const
             {
-                std::lock_guard<std::mutex> l(mutex_);
+                std::lock_guard<mutex> l(mutex_);
                 auto it = blocks_.upper_bound(a);
                 if (it == blocks_.begin())
                     throw std::out_of_range("ggml-tensix: bad device address");
@@ -309,7 +319,7 @@ namespace ggml_tensix {
 
             ggml_backend_t cpu_;
 
-            mutable std::mutex mutex_;
+            mutable mutex mutex_;
             std::map<device_address, std::vector<std::uint8_t>> blocks_;
             device_address next_ = first_address;
             std::size_t used_ = 0;
