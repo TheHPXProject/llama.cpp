@@ -1,3 +1,9 @@
+// HPX's headers have to come before all others: on Windows they include
+// winsock2.h, which has to be before windows.h
+#if defined(GGML_USE_HPX)
+#include <hpx/modules/synchronization.hpp>
+#endif
+
 #include "common.h"
 #include "log.h"
 #include "json.h"
@@ -158,6 +164,21 @@ struct common_log_entry {
     }
 };
 
+// HPX threads log, too. One that waits for a std::mutex or for a
+// std::condition_variable (the queue is full) stops its worker thread, and HPX
+// can't run anything else on that core. HPX's let other HPX threads run, and
+// work for other threads and without a running runtime as well. The thread that
+// writes the messages stays a std::thread: writing does block.
+#if defined(GGML_USE_HPX)
+using log_mutex              = hpx::spinlock;
+using log_condition_variable = hpx::condition_variable_any;
+namespace log_once           = hpx;    // for call_once and once_flag
+#else
+using log_mutex              = std::mutex;
+using log_condition_variable = std::condition_variable;
+namespace log_once           = std;    // for call_once and once_flag
+#endif
+
 struct common_log {
     // default capacity
     common_log(size_t capacity = 512) {
@@ -184,10 +205,10 @@ struct common_log {
     }
 
 private:
-    std::mutex              mtx;
-    std::thread             thrd;
-    std::condition_variable cv_new;  // new entry
-    std::condition_variable cv_full; // wait on full
+    log_mutex              mtx;
+    std::thread            thrd;
+    log_condition_variable cv_new;  // new entry
+    log_condition_variable cv_full; // wait on full
 
     FILE * file;
 
@@ -237,7 +258,7 @@ public:
     }
 
     void add(enum ggml_log_level level, const char * fmt, va_list args) {
-        std::unique_lock<std::mutex> lock(mtx);
+        std::unique_lock<log_mutex> lock(mtx);
 
         // block if the queue is full
         cv_full.wait(lock, [this]() { return !running || !is_full(); });
@@ -293,6 +314,9 @@ public:
         }
 
         tail = (tail + 1) % queue.size();
+
+        // not with the lock held: HPX threads may yield in there
+        lock.unlock();
         cv_new.notify_one();
     }
 
@@ -304,7 +328,7 @@ public:
 
         const std::string text = full.dump_safe();
 
-        std::unique_lock<std::mutex> lock(mtx);
+        std::unique_lock<log_mutex> lock(mtx);
 
         // block if the queue is full
         cv_full.wait(lock, [this]() { return !running || !is_full(); });
@@ -329,11 +353,14 @@ public:
         entry.timestamp = 0;
 
         tail = (tail + 1) % queue.size();
+
+        // not with the lock held: HPX threads may yield in there
+        lock.unlock();
         cv_new.notify_one();
     }
 
     void resume() {
-        std::lock_guard<std::mutex> lock(mtx);
+        std::lock_guard<log_mutex> lock(mtx);
 
         if (running) {
             return;
@@ -343,7 +370,7 @@ public:
 
         thrd = std::thread([this]() {
             while (true) {
-                std::unique_lock<std::mutex> lock(mtx);
+                std::unique_lock<log_mutex> lock(mtx);
                 cv_new.wait(lock, [this]() { return !is_empty(); });
 
                 size_t cached_head = head;
@@ -356,6 +383,8 @@ public:
 
                 lock.lock();
                 head = next_head;
+                lock.unlock();
+
                 cv_full.notify_all();
 
                 if (stop) {
@@ -367,7 +396,7 @@ public:
 
     void pause() {
         {
-            std::lock_guard<std::mutex> lock(mtx);
+            std::lock_guard<log_mutex> lock(mtx);
 
             if (!running) {
                 return;
@@ -379,11 +408,11 @@ public:
             auto & entry = queue[tail];
             entry.is_end = true;
             tail = (tail + 1) % queue.size();
-
-            // wakeup everyone
-            cv_new.notify_one();
-            cv_full.notify_all();
         }
+
+        // wakeup everyone
+        cv_new.notify_one();
+        cv_full.notify_all();
 
         thrd.join();
     }
@@ -441,13 +470,13 @@ public:
     }
 
     void set_prefix(bool prefix) {
-        std::lock_guard<std::mutex> lock(mtx);
+        std::lock_guard<log_mutex> lock(mtx);
 
         this->prefix = prefix;
     }
 
     void set_timestamps(bool timestamps) {
-        std::lock_guard<std::mutex> lock(mtx);
+        std::lock_guard<log_mutex> lock(mtx);
 
         this->timestamps = timestamps;
     }
@@ -468,8 +497,8 @@ struct common_log * common_log_main() {
     // though this design may cause logs to be lost if not flushed before the program exits.
     // Refer to https://github.com/ggml-org/llama.cpp/issues/22142 for details.
     static struct common_log * log;
-    static std::once_flag    init_flag;
-    std::call_once(init_flag, [&]() {
+    static log_once::once_flag init_flag;
+    log_once::call_once(init_flag, [&]() {
         log = new common_log;
         // Set default to auto-detect colors
         log->set_colors(tty_can_use_colors());
