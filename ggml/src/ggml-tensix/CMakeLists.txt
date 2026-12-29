@@ -13,7 +13,9 @@
 #
 # With GGML_TENSIX_NODE also that library for programs on the card's own CPUs,
 # ggml-tensix-node. It needs HPX built with TheHPXProject/hpx-blackhole-modules
-# and HPX_TENSIX_WITH_REPLAY=ON, and the same tt_metal_replay.
+# and HPX_TENSIX_WITH_REPLAY=ON, and the same tt_metal_replay. Programs that run
+# on HPX need GGML_HPX, too: without it the backend converts the weights with
+# threads of its own, which share one core if an HPX thread starts them.
 
 ggml_add_backend_library(ggml-tensix
                          ggml-tensix.cpp
@@ -32,7 +34,19 @@ if (GGML_TENSIX_REPLAY)
                    bundle.hpp
                    chip.hpp
                    layout.hpp
+                   parallel.cpp
+                   parallel.hpp
                   )
+
+    # its loops on HPX's threads, as those of the CPU backend
+    if (GGML_HPX)
+        if (NOT TARGET HPX::hpx)
+            find_package(HPX REQUIRED)
+        endif()
+
+        target_compile_definitions(ggml-tensix PRIVATE GGML_TENSIX_HPX)
+        target_link_libraries(ggml-tensix PRIVATE HPX::hpx)
+    endif()
 
     # tt_metal_replay's headers are C++20
     target_compile_features(ggml-tensix PRIVATE cxx_std_20)

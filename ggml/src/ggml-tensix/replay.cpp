@@ -116,6 +116,7 @@
 #include "chip.hpp"
 #include "layout.hpp"
 #include "memory.hpp"
+#include "parallel.hpp"
 #include "times.hpp"
 
 #include "command_list.hpp"    // tt_metal_replay
@@ -138,7 +139,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -939,8 +939,6 @@ namespace ggml_tensix {
             {
                 std::size_t const k = t->ne[0], n = t->ne[1];
                 std::size_t const tile_rows = k / layout::tile, tile_columns = n / layout::tile;
-                std::size_t const threads =
-                    std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 16);
                 std::vector<float> values;
                 std::vector<std::uint8_t> tiles;
                 for (std::size_t first = 0; first < n; first += weights_block)
@@ -958,22 +956,13 @@ namespace ggml_tensix {
                     // the block's tiles in one of the matrix's tile rows
                     std::size_t const row_bytes = columns / layout::tile * layout::bfp8_tile_bytes;
                     tiles.resize(tile_rows * row_bytes);
-                    std::vector<std::thread> workers;
-                    for (std::size_t w = 0; w != threads; ++w)
-                    {
-                        std::size_t const lo = tile_rows * w / threads, hi = tile_rows * (w + 1) / threads;
-                        workers.emplace_back([&, lo, hi] {
-                            // value (r, c) of the K x N matrix is ggml's row
-                            // c, column r
-                            layout::pack_bfp8((hi - lo) * layout::tile, columns,
-                                [&](std::size_t r, std::size_t c) {
-                                    return rows[c * k + lo * layout::tile + r];
-                                },
-                                tiles.data() + lo * row_bytes);
-                        });
-                    }
-                    for (auto& w : workers)
-                        w.join();
+                    parallel_for(tile_rows, [&](std::size_t tr) {
+                        // value (r, c) of the K x N matrix is ggml's row c,
+                        // column r
+                        layout::pack_bfp8(layout::tile, columns,
+                            [&](std::size_t r, std::size_t c) { return rows[c * k + tr * layout::tile + r]; },
+                            tiles.data() + tr * row_bytes);
+                    });
                     if (columns == n)
                     {
                         transfer(bank_address_of_root(t), layout::bfp8_tile_bytes, 0, tiles.size(), tiles.data(), true);
