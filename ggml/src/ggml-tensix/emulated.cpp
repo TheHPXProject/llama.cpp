@@ -167,7 +167,7 @@ namespace ggml_tensix {
             {
                 std::size_t const heads = cache_heads();
                 bool const tiles = heads != 0 && t->type == GGML_TYPE_BF16 && t->view_src == nullptr &&
-                    ggml_is_contiguous(t) && t->ne[3] == 1 && t->ne[0] % (heads * tile) == 0;
+                    ggml_is_contiguous(t) && t->ne[3] == 1 && t->ne[0] % heads == 0 && t->ne[0] / heads % tile == 0;
                 return tiles ? tile * t->ne[0] * sizeof(ggml_bf16_t) : 0;
             }
             void read_cache_tiles(ggml_tensor const* t, std::size_t stream, std::size_t first, std::size_t cells,
