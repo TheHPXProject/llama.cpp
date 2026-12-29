@@ -1,22 +1,23 @@
+#include <hpx/hpx.hpp>
+
 #include "trace.h"
 
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
-#include <mutex>
 
 namespace trace {
 
 namespace {
 
 std::atomic<bool> g_enabled{false};
-std::once_flag    g_init_flag;
+hpx::once_flag    g_init_flag;
 
 }  // namespace
 
 void init() noexcept {
-    std::call_once(g_init_flag, []() {
+    hpx::call_once(g_init_flag, []() {
         const char * v = std::getenv("LLAMA_HPX_CB_TRACE");
         const bool on = v != nullptr && v[0] == '1' && v[1] == '\0';
         g_enabled.store(on, std::memory_order_release);
