@@ -11,6 +11,7 @@
 #include "handover_file.hpp"
 #include "journal.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -93,6 +96,13 @@ class running_chip final : public replay::DeviceMemory {
     explicit running_chip(replay::CommandQueueSettings const & cq) : cq_(cq) {}
 
     void write(uint32_t x, uint32_t y, uint64_t address, void const * src, size_t size) override {
+        if (address == stuck_at) {
+            stuck.store(true, std::memory_order_release);
+            while (stuck.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            return;
+        }
         // all that a program may write before everything has run that was queued:
         // the queue with its notes, and the prefetcher's entries
         auto const [begin, end] = replay::queue_region(cq_);
@@ -129,6 +139,10 @@ class running_chip final : public replay::DeviceMemory {
 
     bool hangs        = false;
     int  other_writes = 0;
+
+    // a write to this address doesn't end until somebody clears stuck
+    std::uint64_t     stuck_at = ~std::uint64_t(0);
+    std::atomic<bool> stuck{ false };
 
   private:
     replay::CommandQueueSettings cq_;
@@ -389,6 +403,23 @@ int main() {
             f.save_at_exit();
             check(!fs::exists(out), "the file can't be written");
             fs::remove(out + ".part");
+        }
+        {
+            // at exit another thread is in the middle of a tensor, and its write doesn't end: takes 10 s
+            handover_file f(in, out, true);
+            f.start(chip);
+            std::uint64_t const        tensor = std::uint64_t(1) << 40, piece = std::uint64_t(1) << 20;
+            std::vector<std::uint32_t> data(2 * piece / 4, 1);
+            chip.stuck_at = tensor;
+            std::thread copying([&] { f.memory().write(cq.dram_noc_x, cq.dram_noc_y, tensor, data.data(), 2 * piece); });
+            while (!chip.stuck.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            f.save_at_exit();
+            check(!fs::exists(out), "the queue isn't given back while another thread is stuck in a write");
+            chip.stuck.store(false, std::memory_order_release);
+            copying.join();
+            check(chip.get(tensor + piece) == 0, "and that thread writes nothing more");
         }
         {
             handover_file f(in, out, true);

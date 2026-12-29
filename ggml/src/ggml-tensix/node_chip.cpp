@@ -18,8 +18,9 @@
 //                 takes the queue back with it (tt-metal's take_back(); see
 //                 handover_file.hpp for what it has to do). There is none
 //                 if the handover was refused (it is used up then as well),
-//                 if a replay failed, or if the program ended without its
-//                 exit handlers (a crash, a signal, _exit())
+//                 if a replay failed, if another thread is stuck in an access
+//                 to the chip's memory at exit, or if the program ended
+//                 without its exit handlers (a crash, a signal, _exit())
 //   take-over     go on with the queue of an earlier program that ended in this
 //                 way, on the same node: from FILE.used, and the notes that
 //                 program kept next to the queue (tt_metal_replay's

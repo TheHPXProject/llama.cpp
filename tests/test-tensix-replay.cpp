@@ -2103,7 +2103,12 @@ namespace {
         ggml_backend_dev_memory(dev, &free, &total);
         std::printf("Tensix memory in use: %.2f GiB of %.2f GiB\n", double(total - free) / double(1ull << 30),
             double(total) / double(1ull << 30));
-        if (total - free < std::filesystem::file_size(file) / 4)
+        // of the parts asked for: all layers, and the output layer as one more.
+        // An eighth, as a file with floats is up to four times as large as the
+        // tiles, and the embeddings stay on the CPU
+        int const most = llama_model_n_layer(tensix.model) + 1;
+        int const asked = layers_on_device < 0 ? most : std::min(layers_on_device, most);
+        if (total - free < std::filesystem::file_size(file) / 8 * asked / most)
             throw std::runtime_error("the model's weights aren't on the Tensix backend");
 
         std::printf("prompt \"%s\": %d tokens\n", prompt.c_str(), int(ref.prompt.size()));

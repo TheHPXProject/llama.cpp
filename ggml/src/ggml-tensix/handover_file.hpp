@@ -14,7 +14,8 @@
 // * give each handover to one program: a copy on another node could be used
 //   there as well, and two writers hang the chip;
 // * wait until the program has ended, not only for the second file: until then
-//   other threads of it may still write tensors into the card's memory;
+//   it has the card's memory open, and other threads of it may still read
+//   there;
 // * check_given_back() (tt_metal_replay) on what it gets back, before it takes
 //   the queue back;
 // * if there is no file then, or check_given_back() refuses it, leave the queue
@@ -39,6 +40,7 @@
 #include "journal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -140,17 +142,13 @@ namespace ggml_tensix {
     public:
         explicit one_at_a_time(tt::tt_metal::replay::DeviceMemory& memory)
           : memory_(memory)
+          , for_queue_(*this)
         {
         }
 
         void write(std::uint32_t x, std::uint32_t y, std::uint64_t address, void const* src, std::size_t size) override
         {
-            in_pieces(size, [&](std::size_t const at, std::size_t const n) {
-                // The process is ending, and the memory may be another one's
-                if (given_back_)
-                    return;
-                memory_.write(x, y, address + at, static_cast<char const*>(src) + at, n);
-            });
+            write(x, y, address, src, size, false);
         }
         void read(std::uint32_t x, std::uint32_t y, std::uint64_t address, void* dst, std::size_t size) override
         {
@@ -168,15 +166,65 @@ namespace ggml_tensix {
             memory_.yield();
         }
 
-        // From now on nothing is written any more, also not by a thread that is
-        // in the middle of a tensor
-        void give_back()
+        // The same memory for the command queue, which still has to write its
+        // last notes after stop_writes()
+        tt::tt_metal::replay::DeviceMemory& for_queue() noexcept
         {
+            return for_queue_;
+        }
+
+        // From now on nothing is written any more but by the queue, also not by
+        // a thread that is in the middle of a tensor: the process is ending,
+        // and the memory may be another one's. Waits for the piece that thread
+        // is writing. Throws if that takes too long; no other piece follows
+        // then either.
+        void stop_writes()
+        {
+            // before the lock, for that case
+            stopped_.store(true, std::memory_order_relaxed);
             auto const l = lock();
-            given_back_ = true;
         }
 
     private:
+        class queue_memory final : public tt::tt_metal::replay::DeviceMemory
+        {
+        public:
+            explicit queue_memory(one_at_a_time& all)
+              : all_(all)
+            {
+            }
+            void write(
+                std::uint32_t x, std::uint32_t y, std::uint64_t address, void const* src, std::size_t size) override
+            {
+                all_.write(x, y, address, src, size, true);
+            }
+            void read(std::uint32_t x, std::uint32_t y, std::uint64_t address, void* dst, std::size_t size) override
+            {
+                all_.read(x, y, address, dst, size);
+            }
+            void fence() override
+            {
+                all_.fence();
+            }
+            void yield() override
+            {
+                all_.yield();
+            }
+
+        private:
+            one_at_a_time& all_;
+        };
+
+        void write(std::uint32_t x, std::uint32_t y, std::uint64_t address, void const* src, std::size_t size,
+            bool const of_queue)
+        {
+            in_pieces(size, [&](std::size_t const at, std::size_t const n) {
+                // the lock orders the pieces, so this needs no order of its own
+                if (of_queue || !stopped_.load(std::memory_order_relaxed))
+                    memory_.write(x, y, address + at, static_cast<char const*>(src) + at, n);
+            });
+        }
+
         // Giving the queue back must not have to wait for all of a tensor: a
         // node reads about 12 MB/s
         template <typename F>
@@ -205,8 +253,9 @@ namespace ggml_tensix {
         }
 
         tt::tt_metal::replay::DeviceMemory& memory_;
+        queue_memory for_queue_;
         mutex mutex_;
-        bool given_back_ = false;    // under mutex_
+        std::atomic<bool> stopped_{false};
     };
 
     class handover_file
@@ -264,7 +313,7 @@ namespace ggml_tensix {
                 known_ = false;
             }
             memory_ = std::make_unique<one_at_a_time>(memory);
-            queue_ = start_queue(*memory_, current_, take_over_, time_limit);
+            queue_ = start_queue(memory_->for_queue(), current_, take_over_, time_limit);
             std::lock_guard<mutex> lock(mutex_);
             known_ = true;
         }
@@ -314,7 +363,9 @@ namespace ggml_tensix {
 
         // Gives the queue back: writes the handover with the state noted last.
         // Nothing can be replayed afterwards. The file appears under its name
-        // only once it is complete. Throws, and writes none, if there are commands nobody waited for.
+        // only once it is complete. Throws, and writes none, if there are
+        // commands nobody waited for, or if another thread is stuck in an
+        // access to the chip's memory.
         void save()
         {
             // a forked child must not give back its parent's queue
@@ -340,23 +391,17 @@ namespace ggml_tensix {
                 if (!file)
                     throw std::runtime_error("can't write " + part);
             }
+            // No tensor any more. If that fails, because another thread is stuck
+            // in an access, the queue isn't given back, and the next program can
+            // still take it over
+            if (memory_)
+                memory_->stop_writes();
             // Before the host can go on with the queue: from here on nobody can
             // take it over. Not earlier: without the file, that is all that is
             // left
             if (queue_)
                 queue_->close_journal();
             std::filesystem::rename(part, out_);
-            // Last, and it doesn't matter if it fails, because another thread
-            // is stuck in an access: the queue is given back already, and the
-            // host waits for this process to end before it uses the memory
-            try
-            {
-                if (memory_)
-                    memory_->give_back();
-            }
-            catch (std::exception const&)
-            {
-            }
         }
 
         // For exit handlers, which mustn't throw
