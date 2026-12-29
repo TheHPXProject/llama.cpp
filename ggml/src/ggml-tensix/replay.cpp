@@ -118,8 +118,8 @@
 #include "chip.hpp"
 #include "layout.hpp"
 #include "memory.hpp"
-#include "parallel.hpp"
 #include "times.hpp"
+#include "weights.hpp"
 
 #include "command_list.hpp"    // tt_metal_replay
 
@@ -960,43 +960,23 @@ namespace ggml_tensix {
             ///////////////////////////////////////////////////////////////////
             // Conversions on the host
 
-            // ggml's rows of a weight matrix that are converted at a time
-            static constexpr std::size_t weights_block = 512 * layout::tile;
-
             // Weights: ggml's N rows of K values, any of the types, into the
             // bfloat8_b tiles of the K x N matrix. A block of tile columns
-            // (ggml's rows) at a time: as floats, the output layer's weights
-            // take 1.5 GB, and a node of the card has 4 GB of memory. The
-            // tile rows of a block are packed in parallel, since a model has
-            // gigabytes of them.
+            // (ggml's rows) at a time, see weights_block
             void write_weights(ggml_tensor const* t, void const* from)
             {
                 std::size_t const k = t->ne[0], n = t->ne[1];
                 std::size_t const tile_rows = k / layout::tile, tile_columns = n / layout::tile;
-                std::vector<float> values;
                 std::vector<std::uint8_t> tiles;
                 for (std::size_t first = 0; first < n; first += weights_block)
                 {
                     std::size_t const columns = std::min(weights_block, n - first);
-                    void const* const source =
-                        static_cast<std::uint8_t const*>(from) + first * ggml_row_size(t->type, std::int64_t(k));
-                    float const* rows = static_cast<float const*>(source);
-                    if (t->type != GGML_TYPE_F32)
-                    {
-                        values.resize(k * columns);
-                        ggml_get_type_traits(t->type)->to_float(source, values.data(), std::int64_t(k * columns));
-                        rows = values.data();
-                    }
                     // the block's tiles in one of the matrix's tile rows
                     std::size_t const row_bytes = columns / layout::tile * layout::bfp8_tile_bytes;
                     tiles.resize(tile_rows * row_bytes);
-                    parallel_for(tile_rows, [&](std::size_t tr) {
-                        // value (r, c) of the K x N matrix is ggml's row c,
-                        // column r
-                        layout::pack_bfp8(layout::tile, columns,
-                            [&](std::size_t r, std::size_t c) { return rows[c * k + tr * layout::tile + r]; },
-                            tiles.data() + tr * row_bytes);
-                    });
+                    convert_weights(t->type,
+                        static_cast<std::uint8_t const*>(from) + first * ggml_row_size(t->type, std::int64_t(k)), k,
+                        columns, tiles.data());
                     if (columns == n)
                     {
                         transfer(bank_address_of_root(t), layout::bfp8_tile_bytes, 0, tiles.size(), tiles.data(), true);

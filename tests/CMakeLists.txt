@@ -231,6 +231,13 @@ endif()
 
 llama_build(test-llama-archs.cpp)
 
+# weights in the layout of the Tensix cores (needs no chip)
+if (GGML_TENSIX)
+    set(TENSIX_DIR ${PROJECT_SOURCE_DIR}/ggml/src/ggml-tensix)
+    llama_build_and_test(test-tensix-weights.cpp ${TENSIX_DIR}/weights.cpp ${TENSIX_DIR}/parallel.cpp)
+    target_include_directories(test-tensix-weights PRIVATE ${TENSIX_DIR})
+endif()
+
 # the Tensix backend's replay engine against the CPU backend (needs a chip: ttsim or the card)
 if (GGML_TENSIX_REPLAY)
     llama_build(test-tensix-replay.cpp)
