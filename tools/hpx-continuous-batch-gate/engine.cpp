@@ -2917,6 +2917,7 @@ std::string engine::layout_mismatch(const session_kv_layout & layout) const {
         return "n_head_kv " + std::to_string(layout.n_head_kv) + " differs "
                "from the engine's " + std::to_string(llama_model_n_head_kv(model));
     }
+    if (layout.tile != 0) return "the engine's KV cache has no tiles";
     if (kv_layout_ && *kv_layout_ != layout) {
         return "the KV layout (head dimensions, K/V types or V transposition) "
                "differs from the engine's";
