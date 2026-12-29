@@ -12,6 +12,7 @@ add_library(llama-hpx-engine STATIC
     device_sampler.cpp
     engine.cpp
     hpx_runtime.cpp
+    kv_cache_access.cpp
     session_parts.cpp
     token_guesser.cpp
     trace.cpp)
@@ -83,6 +84,7 @@ if(LLAMA_TOOLS_INSTALL AND LLAMA_BUILD_COMMON)
             device_sampler.h
             engine.h
             hpx_runtime.h
+            kv_cache_access.h
             session_parts.h
             token_guesser.h
             token_hash.h

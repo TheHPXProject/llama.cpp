@@ -17,6 +17,11 @@
 // --unified-a 1 and --unified-b 1 give A or B a unified KV cache (one
 // stream that both sequences share) instead of a stream for each sequence,
 // so that parts can be checked between all four combinations.
+//
+// --tiles 1 needs a device that keeps the KV cache in tiles, and asks for a
+// cache of bfloat16, which the tiles have: the parts must then have tiles, and
+// a part with rows must be refused. Emulated Tensix cores offer tiles with
+// GGML_TENSIX_CACHE_HEADS set to the model's number of K/V heads.
 
 #include "common.h"
 #include "llama.h"
@@ -33,6 +38,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -101,12 +107,38 @@ std::vector<llama_token> concat(std::vector<llama_token> a,
     return a;
 }
 
+// Whether parts with tiles have the values of the session's state, which
+// llama.cpp gives as rows of bfloat16. Both are compared as F16.
+bool same_values(const session_part & with_tiles, const session_snapshot & snapshot, uint32_t n_head_kv) {
+    const session_seq_state st = session_seq_state_parse(snapshot.kv.data(), snapshot.kv.size(), n_head_kv);
+    const session_part_header & h = with_tiles.header;
+    const session_part rows = session_part_from_state(st, snapshot.tokens, h.session_id, h.model_id, h.from, h.to);
+    const session_part f16 =
+        session_parts_with_layout({&with_tiles}, session_layout_with_rows(h.layout)).front();
+    const size_t ids = 4 * size_t(h.to - h.from);
+    if (rows.payload.size() != f16.payload.size() ||
+        !std::equal(rows.payload.begin(), rows.payload.begin() + ids, f16.payload.begin())) {
+        return false;
+    }
+    bool any = false;  // not all of them zero
+    for (size_t at = ids; at < rows.payload.size(); at += sizeof(ggml_bf16_t)) {
+        ggml_bf16_t b;
+        ggml_fp16_t f;
+        std::memcpy(&b, rows.payload.data() + at, sizeof(b));
+        std::memcpy(&f, f16.payload.data() + at, sizeof(f));
+        if (ggml_fp32_to_fp16(ggml_bf16_to_fp32(b)) != f) return false;
+        any = any || f != 0;
+    }
+    return any;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
     std::string model_path;
     bool        unified_a = false;
     bool        unified_b = false;
+    bool        tiles     = false;
     // every option has a value; a cache mode is 0 or 1
     bool usage_error = false;
     for (int i = 1; i < argc; i += 2) {
@@ -117,12 +149,14 @@ int main(int argc, char ** argv) {
         } else if ((arg == "--unified-a" || arg == "--unified-b") &&
                    (value == "0" || value == "1")) {
             (arg == "--unified-a" ? unified_a : unified_b) = value == "1";
+        } else if (arg == "--tiles" && (value == "0" || value == "1")) {
+            tiles = value == "1";
         } else {
             usage_error = true;
         }
     }
     if (usage_error || model_path.empty()) {
-        std::fprintf(stderr, "usage: %s --model <path> [--unified-a 0|1] [--unified-b 0|1]\n",
+        std::fprintf(stderr, "usage: %s --model <path> [--unified-a 0|1] [--unified-b 0|1] [--tiles 0|1]\n",
                      argv[0]);
         return 2;
     }
@@ -160,6 +194,11 @@ int main(int argc, char ** argv) {
     cp.n_seq_max       = 2;
     cp.n_threads       = 2;
     cp.n_threads_batch = 2;
+    if (tiles) {
+        cp.type_k          = GGML_TYPE_BF16;
+        cp.type_v          = GGML_TYPE_BF16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;  // V isn't transposed
+    }
     cp.kv_unified      = unified_a;
     ctx_a = llama_init_from_model(model, cp);
     cp.kv_unified      = unified_b;
@@ -192,6 +231,11 @@ int main(int argc, char ** argv) {
     try {
         engine a(std::move(opts_a));
         engine b(options(ctx_b, vocab, &empty_b));
+        const uint32_t wanted_tile = tiles ? session_tile : 0;
+        for (const engine * e : {&a, &b}) {
+            if (!e->kv_layout() || e->kv_layout()->tile != wanted_tile)
+                return fail(tiles ? "the KV cache isn't in tiles" : "the KV cache isn't in rows");
+        }
         hpx::future<void> run_a = hpx::async([&] { a.run(); });
         hpx::future<void> run_b = hpx::async([&] { b.run(); });
 
@@ -238,8 +282,37 @@ int main(int argc, char ** argv) {
         if (session2 != expected2)
             return fail("the parts' tokens are not the session's");
 
+        for (const session_part & p : first_two) {
+            if (p.header.layout != *a.kv_layout())
+                return fail("a part has another layout than the engine");
+        }
+        if (tiles) {
+            const session_kv_layout rows = session_layout_with_rows(*a.kv_layout());
+            bool refused = false;
+            try {
+                b.import_parts("sA", session_parts_with_layout({&first_two[0], &first_two[1]}, rows)).get();
+            } catch (const std::exception &) {
+                refused = true;
+            }
+            if (!refused) return fail("an engine with tiles took parts with rows");
+
+            const session_snapshot snapshot = a.export_session("sA").get();
+            for (const session_part & p : first_two) {
+                if (!same_values(p, snapshot, a.kv_layout()->n_head_kv))
+                    return fail("the tiles of a part have other values than the session's rows");
+            }
+        }
+
         // B continues from the imported parts as A does from its own KV
-        b.import_parts("sA", first_two).get();
+        if (tiles) {
+            // one by one: the second is appended to a session that ends inside
+            // a row of tiles
+            if (h2.from % session_tile == 0) return fail("r2's part begins with a row of tiles");
+            b.begin_import("sA", h1).get();
+            for (const session_part & p : first_two) b.import_part("sA", session_part_copy(p)).get();
+        } else {
+            b.import_parts("sA", first_two).get();
+        }
         const std::vector<llama_token> p3 = concat(
             concat(p2, r2.generated_tokens), tokens(" And then?", false));
         const request_result r3a = ask(a, 3, p3);

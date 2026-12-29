@@ -34,6 +34,7 @@
 #pragma once
 
 #include "device_sampler.h"
+#include "kv_cache_access.h"
 #include "session_parts.h"
 #include "token_guesser.h"
 #include "types.h"
@@ -479,6 +480,12 @@ public:
     // through initial_idle_slots.
     hpx::future<void> import_session(session_snapshot snapshot);
 
+    // The layout of this engine's KV cache, which the parts it exports have
+    // and those it imports must have; none if it can't make parts. It doesn't
+    // change, and any thread may ask. A store that has a session with another
+    // layout can convert it (session_parts_with_layout).
+    std::optional<session_kv_layout> kv_layout() const;
+
     // Session ranges (session_parts.h has the part format). Like the
     // calls above, these are safe from any thread and run on the engine
     // task between iterations.
@@ -837,6 +844,7 @@ private:
         std::string              session_id;
         std::vector<llama_token> tokens;  // the whole session's
         session_bytes            bytes;   // llama_state_seq_get_data_range
+        session_part             tiles;   // instead of bytes, if the cache has tiles
         uint32_t                 from      = 0;
         uint32_t                 to        = 0;
         uint32_t                 n_head_kv = 0;
@@ -961,7 +969,6 @@ private:
                                const char * what) const;
     session_bytes        seq_state_bytes(int32_t seq_id);
     session_seq_state    parse_own_state(const session_bytes & bytes);
-    void                 learn_kv_layout();
     std::string          layout_mismatch(const session_kv_layout & layout) const;
     uint64_t             model_id();
 
@@ -1075,9 +1082,7 @@ private:
     std::deque<cancel_token>                        staged_cancel_tokens_;
     bool                                            staged_shutdown_ = false;
     std::deque<session_op_msg>                      staged_session_ops_;
-    // Session ranges, engine-task-only. kv_layout_ is learned from this
-    // engine's own KV state the first time it is read; model_id_ is
-    // computed on first use.
+    // Session ranges, engine-task-only. model_id_ is computed on first use.
     std::unordered_map<std::string, pending_import> pending_imports_;
 
     // Set when run() ends; session operations sent later fail at once.
@@ -1105,7 +1110,10 @@ private:
     void export_after_step(const seq_state & seq, llama_memory_t mem);
     // Wait until every part has been sent; at the end of run().
     void wait_for_parts();
-    std::optional<session_kv_layout>                kv_layout_;
+    // Empty, with the reason in kv_cache_problem_, for a cache that parts
+    // can't be made of. Set by the constructor.
+    std::optional<kv_cache_access>                  kv_cache_;
+    std::string                                     kv_cache_problem_;
     std::optional<uint64_t>                         model_id_;
     hpx::spinlock                                   submit_publish_mtx_;
     // M3a: keep-alive latch, copied once from engine_options::
