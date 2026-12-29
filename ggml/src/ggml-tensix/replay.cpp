@@ -380,12 +380,14 @@ namespace ggml_tensix {
                     auto* const bytes = reinterpret_cast<std::uint8_t*>(values.data());
                     // The rest of the first and of the last row of tiles
                     // stays. Those between are replaced whole: reading them,
-                    // too, would take most of the time. (A part within one
-                    // row reads it twice.)
+                    // too, would take most of the time
                     std::size_t const row = layout::tile * kv_heads_ * head_size_;    // values
-                    if (part.skipped != 0)
+                    bool const rest_before = part.skipped != 0;
+                    bool const rest_after = (part.skipped + size) % (row * sizeof(ggml_fp16_t)) != 0;
+                    if (rest_before)
                         read_cache(root, {part.first, part.first + layout::tile, 0}, values.data());
-                    if ((part.skipped + size) % (row * sizeof(ggml_fp16_t)) != 0)
+                    // unless it is the first row, too, and was read already
+                    if (rest_after && (!rest_before || values.size() != row))
                         read_cache(
                             root, {part.last - layout::tile, part.last, 0}, values.data() + values.size() - row);
                     std::memcpy(bytes + part.skipped, from, size);
