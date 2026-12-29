@@ -850,6 +850,132 @@ namespace {
         return same && written && refused;
     }
 
+    // Weights that are tiles already: what the backend converts has to be the
+    // tiles that ggml-tensix.h describes, and tiles written in pieces have to
+    // give the same weight as the conversion
+    bool test_weight_tiles(ggml_backend_t tensix)
+    {
+        ggml_backend_reg_t const reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(tensix));
+        auto const size_of = reinterpret_cast<ggml_backend_tensix_weight_tiles_size_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensix_weight_tiles_size"));
+        auto const get = reinterpret_cast<ggml_backend_tensix_get_weight_tiles_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensix_get_weight_tiles"));
+        auto const set = reinterpret_cast<ggml_backend_tensix_set_weight_tiles_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensix_set_weight_tiles"));
+        if (!size_of || !get || !set)
+        {
+            std::printf("weight tiles: no functions: FAIL\n");
+            return false;
+        }
+        // the shape of the K and V products of Qwen3-4B, and of its norms
+        constexpr std::int64_t width = 2560;
+        ggml_init_params const ip = {8 * ggml_tensor_overhead(), nullptr, true};
+        ggml_context* const ctx = ggml_init(ip);
+        ggml_tensor* const matrices[] = {ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, kv_width),
+            ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, kv_width)};
+        ggml_tensor* const vectors[] = {
+            ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width)};
+        ggml_backend_buffer_t const buf = ggml_backend_alloc_ctx_tensors(ctx, tensix);
+        if (buf == nullptr)
+            throw std::runtime_error("the backend has no memory for the weights");
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);    // as llama.cpp's
+        std::mt19937 gen(7);
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        bool ok = true;
+        for (bool const matrix : {true, false})
+        {
+            ggml_tensor* const from = matrix ? matrices[0] : vectors[0];
+            ggml_tensor* const to = matrix ? matrices[1] : vectors[1];
+            std::vector<float> values(ggml_nelements(from));
+            for (float& v : values)
+                v = normal(gen);
+            std::vector<std::uint8_t> expected;
+            if (matrix)
+            {
+                expected.resize(values.size() / layout::tile_values * layout::bfp8_tile_bytes);
+                layout::pack_bfp8(width, kv_width,
+                    [&](std::size_t r, std::size_t c) { return values[c * width + r]; }, expected.data());
+            }
+            else
+            {
+                std::vector<std::uint16_t> tiles(32 * width);
+                for (std::size_t i = 0; i != values.size(); ++i)
+                    tiles[i / 32 * 1024 + i % 32 / 16 * 256 + i % 16] = layout::to_bf16(values[i]);
+                expected.resize(tiles.size() * 2);
+                std::memcpy(expected.data(), tiles.data(), expected.size());
+            }
+            std::size_t page = 0;
+            std::size_t const size = size_of(from, &page);
+            bool const sized = size == expected.size() && page == (matrix ? 1088u : 2048u);
+            ggml_backend_tensor_set(from, values.data(), 0, ggml_nbytes(from));
+            std::vector<std::uint8_t> tiles(expected.size());
+            bool read = sized && get(from, 0, size, tiles.data()) && tiles == expected;
+            // pack_bfp8 is the backend's own: decode a matrix by what the
+            // header says, rounded to nearest after the last bits are
+            // cut off, unless m is at its limit
+            for (std::size_t i = 0; matrix && read && i != values.size(); ++i)
+            {
+                std::size_t const r = i % width, c = i / width;
+                std::uint8_t const* const tile = tiles.data() + (r / 32 * (kv_width / 32) + c / 32) * 1088;
+                std::size_t const row = (r % 32 / 16 * 2 + c % 32 / 16) * 16 + r % 16;
+                std::uint8_t const code = tile[64 + row * 16 + c % 16];
+                float const step = std::ldexp(1.0f, tile[row] - 127 - 6);
+                float const value = (code & 0x80 ? -step : step) * float(code & 0x7f);
+                float largest = 0.0f;    // of the 16 values with this exponent
+                for (std::size_t k = c / 16 * 16; k != c / 16 * 16 + 16; ++k)
+                    largest = std::max(largest, std::fabs(values[k * width + r]));
+                read = tile[row] == std::ilogb(largest) + 127 &&
+                    std::fabs(value - values[i]) <= ((code & 0x7f) == 127 ? step : step / 2 + step / (1 << 17));
+            }
+
+            // in pieces that start and end in any bank, the last one first
+            bool written = sized;
+            std::size_t const cuts[] = {0, page, 6 * page, 13 * page, size};
+            for (std::size_t i = std::size(cuts) - 1; written && i != 0; --i)
+                written = set(to, cuts[i - 1], cuts[i] - cuts[i - 1], expected.data() + cuts[i - 1]);
+            std::vector<float> a(values.size()), b(values.size());
+            ggml_backend_tensor_get(from, a.data(), 0, ggml_nbytes(from));
+            ggml_backend_tensor_get(to, b.data(), 0, ggml_nbytes(to));
+            std::vector<std::uint8_t> piece(3 * page);
+            written = written && a == b && get(to, 5 * page, piece.size(), piece.data()) &&
+                std::equal(piece.begin(), piece.end(), expected.begin() + 5 * page);
+            std::vector<std::uint8_t> const wrong(size, 0xa5);
+            bool const refused = sized && !set(to, 5, page, wrong.data()) && !set(to, 0, page - 1, wrong.data()) &&
+                !set(to, size, page, wrong.data()) && !get(to, page, size, tiles.data()) &&
+                !get(to, size + page, page, tiles.data()) &&
+                // offset + size is a small number again
+                !set(to, page, SIZE_MAX / page * page, wrong.data()) &&
+                // and nothing was written
+                get(to, 0, size, tiles.data()) && tiles == expected;
+            std::printf("weight tiles, a %s: read %s, written %s, wrong ranges %s\n", matrix ? "matrix" : "vector",
+                read ? "pass" : "FAIL", written ? "pass" : "FAIL", refused ? "refused: pass" : "accepted: FAIL");
+            ok = ok && read && written && refused;
+        }
+        // no weights in tiles: a view, a KV cache, an activation of two tokens,
+        // and a tensor without memory
+        ggml_context* const other = ggml_init(ip);
+        ggml_tensor* const none[] = {ggml_view_1d(other, vectors[1], width, 0),
+            ggml_new_tensor_3d(other, GGML_TYPE_F16, kv_width, 96, 3),
+            ggml_new_tensor_2d(other, GGML_TYPE_F32, width, 2), ggml_new_tensor_1d(other, GGML_TYPE_F32, width)};
+        bool others = size_of(none[3], nullptr) == 0;
+        ggml_backend_buffer_t const other_buf = ggml_backend_alloc_ctx_tensors(other, tensix);
+        if (other_buf == nullptr)
+            throw std::runtime_error("the backend has no memory for the other tensors");
+        std::vector<std::uint8_t> some(2048);
+        for (int i = 0; i != 3; ++i)
+        {
+            others = others && size_of(none[i], nullptr) == 0 && !get(none[i], 0, some.size(), some.data()) &&
+                !set(none[i], 0, some.size(), some.data());
+        }
+        std::printf("weight tiles: other tensors %s\n", others ? "refused: pass" : "accepted: FAIL");
+        ok = ok && others;
+        ggml_backend_buffer_free(other_buf);
+        ggml_free(other);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return ok;
+    }
+
     // Parts of a KV cache with streams, as llama.cpp saves and restores a
     // sequence: any cells of a stream through a view of it, and bytes that
     // don't start with a cell or go on into the next stream. The engine
@@ -1378,6 +1504,7 @@ namespace {
         }
         ok = test_views(tensix) && ok;
         ok = test_cache_parts(tensix) && ok;
+        ok = test_weight_tiles(tensix) && ok;
         ok = test_greedy(tensix, greedy) && ok;
         ok = test_greedy_rows(tensix, greedy) && ok;
         ok = test_greedy_changed(tensix, greedy) && ok;

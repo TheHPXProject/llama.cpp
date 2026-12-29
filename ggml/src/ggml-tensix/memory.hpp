@@ -107,6 +107,27 @@ namespace ggml_tensix {
             throw std::runtime_error("this engine keeps no tiles");
         }
 
+        // The tiles of a weight as they are, see ggml-tensix.h: their size and
+        // that of a page (0: this engine has no tiles for t), and copies of the
+        // bytes [offset, offset + size), whole pages
+        struct tiles_size
+        {
+            std::size_t all = 0;
+            std::size_t page = 0;
+        };
+        virtual tiles_size weight_tiles_size(ggml_tensor const*) const
+        {
+            return {};
+        }
+        virtual void read_weight_tiles(ggml_tensor const*, std::size_t, std::size_t, void*) const
+        {
+            throw std::runtime_error("this engine keeps no tiles");
+        }
+        virtual void write_weight_tiles(ggml_tensor const*, std::size_t, std::size_t, void const*)
+        {
+            throw std::runtime_error("this engine keeps no tiles");
+        }
+
         // The bytes tensor t takes in the card's memory: more than ggml's
         // when the engine's layout needs more (padding to whole tiles)
         virtual std::size_t alloc_size(ggml_tensor const* t) const
