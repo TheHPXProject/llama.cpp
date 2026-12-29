@@ -104,6 +104,11 @@ namespace ggml_tensix {
             // the host's program may be older, and have no place for notes
             if (handover.cq.journal_addr == 0)
                 return std::make_unique<replay::CommandQueue>(memory, handover.cq, handover.cq_state);
+            // Another copy of a handover that somebody has used already, even
+            // if that one queued nothing: the host may be about to close it
+            if (!replay::is_unused(memory, handover))
+                throw std::runtime_error("an earlier program has used this queue: take it over (take-over=yes), or "
+                                         "have the host hand it over again");
             replay::JournalRecord first;
             first.state = handover.cq_state;
             first.workers = handover.workers;
@@ -341,10 +346,17 @@ namespace ggml_tensix {
             if (queue_)
                 queue_->close_journal();
             std::filesystem::rename(part, out_);
-            // last, as it can fail: the host waits for this process to end
-            // before it uses the memory
-            if (memory_)
-                memory_->give_back();
+            // Last, and it doesn't matter if it fails, because another thread
+            // is stuck in an access: the queue is given back already, and the
+            // host waits for this process to end before it uses the memory
+            try
+            {
+                if (memory_)
+                    memory_->give_back();
+            }
+            catch (std::exception const&)
+            {
+            }
         }
 
         // For exit handlers, which mustn't throw

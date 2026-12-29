@@ -854,9 +854,8 @@ namespace {
     // The note for whoever takes the queue over: how many programs have used it
     // since the host handed it over. Not cleared at the end, so that a program
     // that takes over (take-over=yes) finds it
-    bool test_note(ggml_backend_t tensix)
+    bool test_note(ggml_backend_dev_t device)
     {
-        ggml_backend_dev_t const device = ggml_backend_get_device(tensix);
         ggml_backend_reg_t const reg = ggml_backend_dev_backend_reg(device);
         auto const get = reinterpret_cast<ggml_backend_tensix_get_note_t>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensix_get_note"));
@@ -1439,7 +1438,7 @@ namespace {
 
         char const* const names[] = {"attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm",
             "attn_k_norm", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down"};
-        bool ok = test_note(tensix);
+        bool ok = test_note(ggml_backend_get_device(tensix));
         std::mt19937 gen(2);
         std::normal_distribution<float> normal(0.0f, 1.0f);
         // the cache holds bfloat16 values on the card: a history that
@@ -2093,6 +2092,8 @@ namespace {
     {
         ggml_backend_dev_t const dev = tensix_device();
         std::size_t free = 0, total = 0;
+        // before the weights, as a loader does that asks what is there already
+        bool const note = test_note(dev);
 
         model_run tensix;
         auto const t_load = std::chrono::steady_clock::now();
@@ -2198,7 +2199,7 @@ namespace {
         }
         std::printf("\nCPU:    %s%s\nTensix: %s%s\n", prompt.c_str(), text_cpu.c_str(), prompt.c_str(),
             text_tensix.c_str());
-        return same_tokens && one_split && !logits_read && !read_back;
+        return note && same_tokens && one_split && !logits_read && !read_back;
     }
 
     // One step for several conversations: tokens[i] are the next ones of the

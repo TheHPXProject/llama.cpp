@@ -411,6 +411,15 @@ int main() {
               "also if the file is gone");
         check(!fs::exists(out), "and what was refused isn't given back");
 
+        // the write pointer where the host left it, as if the earlier program had queued nothing: only its notes tell
+        chip.set(cq.dram_base + cq.issue_q_wr_addr, host.cq_state.issue_fifo_wr_ptr);
+        hand_over();
+        check(throws([&] {
+                  handover_file f(in, out);
+                  f.start(chip);
+              }),
+              "a queue that somebody has used isn't started as a new one");
+
         // the same without a place for notes, as from an older host's program
         cq.journal_addr = 0;
         chip.set(cq.dram_base + cq.issue_q_wr_addr, host.cq_state.issue_fifo_wr_ptr);
