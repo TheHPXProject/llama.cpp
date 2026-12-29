@@ -13,7 +13,6 @@
 #include <cstdlib>
 #include <exception>
 #include <functional>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -24,7 +23,7 @@ namespace {
 
 constexpr const char * kEnginePoolName = "engine";
 
-std::once_flag    g_start_flag;
+hpx::once_flag    g_start_flag;
 std::atomic<bool> g_running{false};
 // Latched in start_once BEFORE call_once when cfg.enable_engine_pool
 // is true. Sticky across calls; the first successful start_once with
@@ -154,7 +153,7 @@ bool start_once(int32_t os_threads, runtime_config cfg) {
         g_engine_pool_requested.store(true);
     }
 
-    std::call_once(g_start_flag, [&]() {
+    hpx::call_once(g_start_flag, [&]() {
         if (trace_enabled()) {
             fprintf(stderr,
                 "[hpx-cb-gate] hpx_runtime_start_once: starting "

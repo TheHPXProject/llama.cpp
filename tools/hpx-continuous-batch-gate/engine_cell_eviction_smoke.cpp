@@ -50,7 +50,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -151,7 +150,7 @@ int main(int argc, char ** argv) {
     const size_t L  = pool * 2 / 5;
     const size_t L2 = pool * 3 / 5 + 16;
 
-    std::mutex                lock;
+    hpx::spinlock                lock;
     std::vector<session_part> parts;       // the parts the sink kept
     std::vector<std::string>  evicted;      // the sessions evict_sink got
     std::map<std::string, uint32_t> evicted_end;  // the store's end then
@@ -172,7 +171,7 @@ int main(int argc, char ** argv) {
     opts.gate_test.max_decode_iters = 0;
     opts.gate_test.fail_resident_save = 3;
     opts.lib.part_sink = [&](session_part part) {
-        std::lock_guard<std::mutex> l(lock);
+        std::lock_guard<hpx::spinlock> l(lock);
         if (part.header.session_id == "sA" && !refused_a) {
             refused_a = true;
             return hpx::make_exceptional_future<void>(
@@ -191,7 +190,7 @@ int main(int argc, char ** argv) {
         return end;
     };
     opts.lib.evict_sink = [&](std::string session, bool stored) {
-        std::lock_guard<std::mutex> l(lock);
+        std::lock_guard<hpx::spinlock> l(lock);
         all_stored = all_stored && stored;
         evicted_end[session] = store_end(session);
         evicted.push_back(std::move(session));
@@ -236,7 +235,7 @@ int main(int argc, char ** argv) {
         // 4. an import into a full cache evicts first
         std::vector<session_part> sa_parts;
         {
-            std::lock_guard<std::mutex> l(lock);
+            std::lock_guard<hpx::spinlock> l(lock);
             std::copy_if(parts.begin(), parts.end(), std::back_inserter(sa_parts),
                          [](const session_part & p) { return p.header.session_id == "sA"; });
         }
@@ -285,7 +284,7 @@ int main(int argc, char ** argv) {
         run.get();
 
         const engine_result & er = e->result();
-        std::lock_guard<std::mutex> l(lock);
+        std::lock_guard<hpx::spinlock> l(lock);
         std::vector<std::string> sorted = evicted;
         std::sort(sorted.begin(), sorted.end());
         std::string names;

@@ -36,7 +36,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -180,12 +179,12 @@ int main(int argc, char ** argv) {
     const std::vector<llama_token> p1 =
         tokens(std::string(SHARED) + " The topic is alpha.", true);
 
-    std::mutex                lock;
+    hpx::spinlock                lock;
     std::vector<session_part> parts;
     std::vector<waiting_request> empty_a, empty_b;
     engine_options opts_a = options(ctx_a, vocab, &empty_a);
     opts_a.lib.part_sink = [&](session_part part) {
-        std::lock_guard<std::mutex> l(lock);
+        std::lock_guard<hpx::spinlock> l(lock);
         parts.push_back(std::move(part));
         return hpx::make_ready_future();
     };
@@ -207,10 +206,10 @@ int main(int argc, char ** argv) {
         auto wait_parts = [&](size_t n) {
             for (int i = 0; i != 20000; ++i) {
                 {
-                    std::lock_guard<std::mutex> l(lock);
+                    std::lock_guard<hpx::spinlock> l(lock);
                     if (parts.size() >= n) return true;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                hpx::execution_base::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             return false;
         };
@@ -223,7 +222,7 @@ int main(int argc, char ** argv) {
 
         std::vector<session_part> first_two;
         {
-            std::lock_guard<std::mutex> l(lock);
+            std::lock_guard<hpx::spinlock> l(lock);
             first_two = parts;
         }
         const session_part_header & h1 = first_two[0].header;
