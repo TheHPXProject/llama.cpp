@@ -47,6 +47,8 @@ if (GGML_TENSIX_REPLAY)
                    layout.hpp
                    parallel.cpp
                    parallel.hpp
+                   weights.cpp
+                   weights.hpp
                   )
 
     # tt_metal_replay's headers are C++20
