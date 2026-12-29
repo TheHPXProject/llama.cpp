@@ -889,6 +889,25 @@ namespace {
             std::vector<float> values(ggml_nelements(from));
             for (float& v : values)
                 v = normal(gen);
+            // The first ones test the rounding, with results worked out by hand
+            // from the header's rule: what follows uses the backend's own
+            // conversion, or accepts half a step in both directions
+            struct rounded
+            {
+                float value;
+                int tile;    // the bfloat16, or the code in bfloat8_b
+            };
+            auto const p2 = [](int e) { return std::ldexp(1.0f, e); };
+            std::vector<rounded> const by_hand = matrix ?
+                // a row of 16 with the exponent of 1: a step is 2^-6
+                std::vector<rounded>{{1.0f, 64}, {p2(-7), 0}, {3 * p2(-7), 2}, {5 * p2(-7), 2},
+                    {-3 * p2(-7), 0x82}, {-p2(-7), 0}, {p2(-7) + p2(-23), 1}, {p2(-7) + p2(-24), 0},
+                    {2.0f - p2(-10), 127}, {p2(-130), 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}} :
+                // a step is 2^-7
+                std::vector<rounded>{{1 + p2(-8), 0x3f80}, {1 + 3 * p2(-8), 0x3f82}, {-1 - 3 * p2(-8), 0xbf82},
+                    {1 + p2(-8) + p2(-23), 0x3f81}, {1 + 3 * p2(-8) - p2(-23), 0x3f81}, {-p2(-130), 0x8000}};
+            for (std::size_t i = 0; i != by_hand.size(); ++i)
+                values[matrix ? i * width : i] = by_hand[i].value;
             std::vector<std::uint8_t> expected;
             if (matrix)
             {
@@ -910,6 +929,13 @@ namespace {
             ggml_backend_tensor_set(from, values.data(), 0, ggml_nbytes(from));
             std::vector<std::uint8_t> tiles(expected.size());
             bool read = sized && get(from, 0, size, tiles.data()) && tiles == expected;
+            for (std::size_t i = 0; read && i != by_hand.size(); ++i)
+            {
+                std::uint16_t found = tiles[64 + i];    // behind the exponents
+                if (!matrix)
+                    std::memcpy(&found, tiles.data() + 2 * i, 2);
+                read = found == by_hand[i].tile;
+            }
             // pack_bfp8 is the backend's own: decode a matrix by what the
             // header says, rounded to nearest after the last bits are
             // cut off, unless m is at its limit

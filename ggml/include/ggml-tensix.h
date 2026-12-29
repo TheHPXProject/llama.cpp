@@ -80,6 +80,7 @@ typedef bool (*ggml_backend_tensix_set_cache_tiles_t)(
 //     values are in the tile's first row (the first rows of its upper two
 //     faces), the others are 0. Rounded to nearest, ties to even; denormals
 //     become 0 with their sign.
+// The values have to be finite, which isn't checked.
 // Whether the tiles belong to this tensor and device is up to the caller; the
 // functions only check the range.
 //
