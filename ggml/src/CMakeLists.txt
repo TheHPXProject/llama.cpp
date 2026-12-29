@@ -623,6 +623,16 @@ endforeach()
 
 target_link_libraries(ggml-base PRIVATE Threads::Threads)
 
+# the lock of ggml-threading.cpp
+if (GGML_HPX)
+    if (NOT TARGET HPX::hpx)
+        find_package(HPX REQUIRED)
+    endif()
+
+    target_compile_definitions(ggml-base PRIVATE GGML_USE_HPX)
+    target_link_libraries(ggml-base PRIVATE HPX::hpx)
+endif()
+
 if (MATH_LIBRARY)
     target_link_libraries(ggml-base PRIVATE ${MATH_LIBRARY})
 elseif (NOT WIN32 AND NOT DEFINED ENV{ONEAPI_ROOT})

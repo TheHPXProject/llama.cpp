@@ -25,6 +25,8 @@
 
 #pragma once
 
+#include "locks.hpp"    // first, see there
+
 #include "device_memory.hpp"    // tt_metal_replay
 #include "handover.hpp"
 
@@ -158,7 +160,7 @@ namespace ggml_tensix {
         {
             if (::getpid() != process_)
                 throw std::runtime_error("this process didn't open the chip");
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard<mutex> lock(mutex_);
             if (closed_)
                 throw std::runtime_error("the command queue was given back, this process is ending");
             known_ = false;
@@ -169,7 +171,7 @@ namespace ggml_tensix {
         void note_state(tt::tt_metal::replay::CommandQueueState const& queue,
             tt::tt_metal::replay::WorkerState const& workers)
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard<mutex> lock(mutex_);
             current_.cq_state = queue;
             current_.workers = workers;
             known_ = true;
@@ -186,7 +188,7 @@ namespace ggml_tensix {
 
             // exit() may have been called by a signal handler that interrupted
             // the holder of the lock: don't wait for it
-            std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+            std::unique_lock<mutex> lock(mutex_, std::try_to_lock);
             if (!lock.owns_lock())
                 throw std::runtime_error("the queue is in use");
             if (closed_)
@@ -224,7 +226,7 @@ namespace ggml_tensix {
     private:
         std::string in_, out_;
         ::pid_t process_;
-        std::mutex mutex_;    // for what follows
+        mutex mutex_;    // for what follows
         tt::tt_metal::replay::Handover current_;    // with the state noted last
         bool known_ = true;    // whether that is where the queue is
         bool closed_ = false;    // given back, or tried to
