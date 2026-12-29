@@ -33,7 +33,10 @@
 
 #pragma once
 
+#include "device_sampler.h"
+#include "kv_cache_access.h"
 #include "session_parts.h"
+#include "token_guesser.h"
 #include "types.h"
 
 #include "llama.h"
@@ -178,6 +181,40 @@ struct engine_options {
         // benchmark binary so existing gates do not pay extra clock
         // reads.
         bool                enable_responsiveness_timing = false;
+        // Whether the device that computes the logits also picks the
+        // tokens of greedy requests without a grammar, so that their
+        // logits stay there (see device_sampler.h). Applies to requests
+        // from submit_request and the waiting queue, not to the preloaded
+        // ones. The context has to be created with n_outputs_max_per_seq =
+        // 1 + max_guessed_tokens; the constructor throws
+        // std::invalid_argument otherwise. If the output layer is on the
+        // CPU, or the device can't do it, the engine picks the tokens
+        // itself, as with false (default). Among tokens of
+        // equal logits a device may take another one than the engine, which
+        // takes the first. The first request in a sequence that doesn't
+        // sample as the one before it there makes llama.cpp plan its graphs
+        // again. llama.cpp also keeps more memory on the host then: two
+        // floats and a token for each token of the vocabulary, for each
+        // token that a batch asks for.
+        bool                sample_on_device   = false;
+        // How many tokens of a request the engine may guess in each step
+        // (see token_guesser.h), 0 (default) for none. The model checks the
+        // guesses in the same step as the token before them: it takes longer
+        // with more tokens, but each right guess saves a step. The request
+        // gets the tokens it would get without guesses, except that llama.cpp
+        // may compute slightly different logits in batches of another size.
+        // Applies to requests from submit_request and the waiting queue, not
+        // to the preloaded ones. A request is also given guesses from the
+        // replies to others, so its speed can tell something about those.
+        // If the context sets n_outputs_max, it has to be at least
+        // n_seq_max * (1 + max_guessed_tokens): llama.cpp ends the program
+        // for a batch with more outputs, and the engine can't ask for it.
+        // The constructor throws std::invalid_argument for a model whose
+        // cache can't drop the last tokens (recurrent and hybrid ones). A
+        // model with a sliding window needs a context with swa_full = true:
+        // otherwise wrong guesses can push tokens out of the window that are
+        // needed again once the guesses are dropped.
+        int32_t             max_guessed_tokens = 0;
         // Slice C: per-seq chunked-prefill row budget for the live-
         // admission build path (engine.cpp iter_build_batch). Default 0
         // means unbounded — the whole prompt is placed in the admission
@@ -443,6 +480,12 @@ public:
     // through initial_idle_slots.
     hpx::future<void> import_session(session_snapshot snapshot);
 
+    // The layout of this engine's KV cache, which the parts it exports have
+    // and those it imports must have; none if it can't make parts. It doesn't
+    // change, and any thread may ask. A store that has a session with another
+    // layout can convert it (session_parts_with_layout).
+    std::optional<session_kv_layout> kv_layout() const;
+
     // Session ranges (session_parts.h has the part format). Like the
     // calls above, these are safe from any thread and run on the engine
     // task between iterations.
@@ -524,6 +567,19 @@ private:
                          llama_memory_t mem);
 
     void publish_token(seq_state & seq, int32_t token_id);
+
+    // Appends guesses for the sequences of the batch that get a token from it,
+    // as far as there is room.
+    void add_guesses(llama_batch & batch,
+                     const std::vector<int32_t> & active_idx);
+
+    // The next token of the sequence, from the given row of the batch. False
+    // with result_.error set if there is none.
+    bool pick_token(seq_state & seq, int32_t i_batch, llama_token & token);
+
+    // Moves the sequence on by its first `right` guesses, and removes the
+    // others from the cache. False with result_.error set if that fails.
+    bool settle_guesses(seq_state & seq, std::size_t right, llama_memory_t mem);
 
     void close_stream(seq_state & seq, stream_close_reason reason);
 
@@ -787,7 +843,8 @@ private:
     struct range_state {
         std::string              session_id;
         std::vector<llama_token> tokens;  // the whole session's
-        std::vector<uint8_t>     bytes;   // llama_state_seq_get_data_range
+        session_bytes            bytes;   // llama_state_seq_get_data_range
+        session_part             tiles;   // instead of bytes, if the cache has tiles
         uint32_t                 from      = 0;
         uint32_t                 to        = 0;
         uint32_t                 n_head_kv = 0;
@@ -834,7 +891,7 @@ private:
     // A resident session an import evicted, kept until the import is in
     // place.
     struct evicted_resident {
-        std::vector<uint8_t>          kv;
+        session_bytes                 kv;
         std::string                   session_id;
         std::vector<llama_token>      tokens;
         uint64_t                      lru     = 0;
@@ -910,9 +967,8 @@ private:
     bool session_exists_here(const std::string & session_id) const;
     void refuse_while_decoding(const std::string & session_id,
                                const char * what) const;
-    std::vector<uint8_t> seq_state_bytes(int32_t seq_id);
-    session_seq_state    parse_own_state(const std::vector<uint8_t> & bytes);
-    void                 learn_kv_layout();
+    session_bytes        seq_state_bytes(int32_t seq_id);
+    session_seq_state    parse_own_state(const session_bytes & bytes);
     std::string          layout_mismatch(const session_kv_layout & layout) const;
     uint64_t             model_id();
 
@@ -928,6 +984,11 @@ private:
     int32_t                          batch_capacity_;
     std::vector<hpx::promise<request_result>> promises_;
     std::vector<seq_state>           seqs_;
+    // lib.sample_on_device; empty: the engine picks all tokens
+    std::optional<device_samplers>   device_samplers_;
+    // lib.max_guessed_tokens
+    int32_t                          max_guessed_tokens_;
+    token_guesser                    guesser_;
     // Live Admission Slice 3: cancel-freed-slot reuse queue. cancel_and_fulfill
     // appends to this after its KV clear succeeds. At the top of each decode
     // iter, the admission loop pops up to the snapshot count captured BEFORE
@@ -1021,9 +1082,7 @@ private:
     std::deque<cancel_token>                        staged_cancel_tokens_;
     bool                                            staged_shutdown_ = false;
     std::deque<session_op_msg>                      staged_session_ops_;
-    // Session ranges, engine-task-only. kv_layout_ is learned from this
-    // engine's own KV state the first time it is read; model_id_ is
-    // computed on first use.
+    // Session ranges, engine-task-only. model_id_ is computed on first use.
     std::unordered_map<std::string, pending_import> pending_imports_;
 
     // Set when run() ends; session operations sent later fail at once.
@@ -1051,7 +1110,10 @@ private:
     void export_after_step(const seq_state & seq, llama_memory_t mem);
     // Wait until every part has been sent; at the end of run().
     void wait_for_parts();
-    std::optional<session_kv_layout>                kv_layout_;
+    // Empty, with the reason in kv_cache_problem_, for a cache that parts
+    // can't be made of. Set by the constructor.
+    std::optional<kv_cache_access>                  kv_cache_;
+    std::string                                     kv_cache_problem_;
     std::optional<uint64_t>                         model_id_;
     hpx::spinlock                                   submit_publish_mtx_;
     // M3a: keep-alive latch, copied once from engine_options::

@@ -5508,6 +5508,24 @@ size_t llama_state_seq_get_data_range(llama_context * ctx, uint8_t * dst, size_t
     return ctx->state_seq_get_data_range(seq_id, dst, size, p0, p1);
 }
 
+bool llama_kv_cache_get_layer(llama_context * ctx, int32_t il, llama_kv_cache_layer * layer) {
+    const auto * kv = dynamic_cast<const llama_kv_cache *>(ctx->get_memory());
+
+    return kv != nullptr && kv->get_layer(il, *layer);
+}
+
+int32_t llama_kv_cache_seq_stream(llama_context * ctx, llama_seq_id seq_id) {
+    const auto * kv = dynamic_cast<const llama_kv_cache *>(ctx->get_memory());
+
+    return kv == nullptr ? -1 : kv->seq_stream(seq_id);
+}
+
+bool llama_kv_cache_seq_append(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    auto * kv = dynamic_cast<llama_kv_cache *>(ctx->get_memory());
+
+    return kv != nullptr && kv->seq_append(seq_id, p0, p1);
+}
+
 size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
     ctx->synchronize();
 

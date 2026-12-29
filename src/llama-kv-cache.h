@@ -177,6 +177,11 @@ public:
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
 
+    // see llama_kv_cache_get_layer(), llama_kv_cache_seq_stream() and llama_kv_cache_seq_append()
+    bool    get_layer (int32_t il, llama_kv_cache_layer & layer) const;
+    int32_t seq_stream(llama_seq_id seq_id) const;
+    bool    seq_append(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+
     // state_read, plus the cells the restored tokens were placed in
     // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
     //   sinfos_out: if set, filled with the layout used; a stream with no cells leaves an empty entry

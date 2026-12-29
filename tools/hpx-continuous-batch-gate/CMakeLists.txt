@@ -9,9 +9,12 @@ find_package(HPX REQUIRED)
 # Only the engine task touches llama_context mutable state; this library
 # owns engine.cpp, the process-level HPX runtime, and trace helpers.
 add_library(llama-hpx-engine STATIC
+    device_sampler.cpp
     engine.cpp
     hpx_runtime.cpp
+    kv_cache_access.cpp
     session_parts.cpp
+    token_guesser.cpp
     trace.cpp)
 target_compile_features(llama-hpx-engine PUBLIC cxx_std_17)
 target_include_directories(llama-hpx-engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -45,6 +48,12 @@ add_executable(llama-hpx-session-parts-test session_parts_test.cpp session_parts
 target_compile_features(llama-hpx-session-parts-test PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-session-parts-test PRIVATE llama)
 
+# Unit test for the guesses (token_guesser.cpp): no model, no HPX. Built by
+# default; not installed.
+add_executable(llama-hpx-token-guesser-test token_guesser_test.cpp token_guesser.cpp)
+target_compile_features(llama-hpx-token-guesser-test PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-token-guesser-test PRIVATE llama)
+
 # Installs the engine library, its headers, and a CMake package for it, so
 # that other projects can use the engine of an installed llama.cpp with
 #
@@ -72,9 +81,12 @@ if(LLAMA_TOOLS_INSTALL AND LLAMA_BUILD_COMMON)
 
     # the public headers of the engine and those they include
     install(FILES
+            device_sampler.h
             engine.h
             hpx_runtime.h
+            kv_cache_access.h
             session_parts.h
+            token_guesser.h
             token_hash.h
             trace.h
             types.h
@@ -459,3 +471,13 @@ target_link_libraries(llama-hpx-continuous-batch-responsiveness-bench
 add_executable(llama-hpx-engine-sampling-independence-smoke engine_sampling_independence_smoke.cpp)
 target_compile_features(llama-hpx-engine-sampling-independence-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-sampling-independence-smoke PRIVATE llama-hpx-engine)
+
+# Greedy sampling on the device (library_options::sample_on_device): the same
+# tokens as with sampling in the engine, together with requests that have a
+# grammar or sample with a seed, and also with guesses
+# (library_options::max_guessed_tokens). With --on-device it fails if no device picked
+# tokens; --rpc HOST:PORT adds a device of llama.cpp's rpc-server. Built by
+# default; intentionally not installed.
+add_executable(llama-hpx-engine-device-sampling-smoke engine_device_sampling_smoke.cpp)
+target_compile_features(llama-hpx-engine-device-sampling-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-device-sampling-smoke PRIVATE llama-hpx-engine)

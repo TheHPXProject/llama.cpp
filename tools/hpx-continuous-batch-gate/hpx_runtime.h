@@ -41,6 +41,10 @@ namespace hpx_runtime {
 
 struct runtime_config {
     bool enable_engine_pool = false;
+    // Whether HPX ignores the batch system: in a Slurm job, for instance, it
+    // takes the number of threads from the job otherwise, also if start_once
+    // asks for another one
+    bool ignore_batch_env = false;
 };
 
 bool start_once(int32_t os_threads, runtime_config cfg = {});
