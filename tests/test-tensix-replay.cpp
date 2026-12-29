@@ -799,6 +799,57 @@ namespace {
         return ok;
     }
 
+    // The same cache's tiles without a conversion: they have to be the values
+    // that ggml's rows have, in the order that ggml-tensix.h describes, and
+    // written to other cells they have to arrive there and nowhere else
+    bool test_cache_tiles(ggml_backend_t tensix, ggml_tensor const* cache, std::vector<ggml_fp16_t> expected)
+    {
+        ggml_backend_reg_t const reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(tensix));
+        auto const row_size = reinterpret_cast<ggml_backend_tensix_cache_row_size_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensix_cache_row_size"));
+        auto const get = reinterpret_cast<ggml_backend_tensix_get_cache_tiles_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensix_get_cache_tiles"));
+        auto const set = reinterpret_cast<ggml_backend_tensix_set_cache_tiles_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensix_set_cache_tiles"));
+        std::size_t const width = cache->ne[0], cells = cache->ne[1];
+        if (!row_size || !get || !set || row_size(cache) != 32 * width * sizeof(std::uint16_t))
+        {
+            std::printf("cache tiles: no functions, or the wrong size of a row: FAIL\n");
+            return false;
+        }
+        // value c of a cell of the 64 from cell `first` of a stream on, found
+        // by what the header says, not by the backend's own functions
+        constexpr std::size_t count = 64;
+        auto const index = [&](std::size_t cell, std::size_t c) {
+            std::size_t const h = c / head_size, d = c % head_size;
+            std::size_t const tile = h * (count / 32) * (head_size / 32) + cell / 32 * (head_size / 32) + d / 32;
+            std::size_t const r = cell % 32, k = d % 32;
+            return tile * 1024 + (r / 16 * 2 + k / 16) * 256 + r % 16 * 16 + k % 16;
+        };
+        std::vector<std::uint16_t> tiles(count * width);
+        bool same = get(cache, 1, 32, count, tiles.data());
+        for (std::size_t cell = 0; same && cell != count; ++cell)
+        {
+            for (std::size_t c = 0; same && c != width; ++c)
+                same = ggml_fp32_to_fp16(layout::from_bf16(tiles[index(cell, c)])) ==
+                    expected[((cells + 32 + cell) * width + c)];
+        }
+        // into the third stream, from its first cell on
+        bool written = set(cache, 2, 0, count, tiles.data());
+        std::copy_n(expected.begin() + (cells + 32) * width, count * width, expected.begin() + 2 * cells * width);
+        std::vector<ggml_fp16_t> all(expected.size());
+        ggml_backend_tensor_get(cache, all.data(), 0, ggml_nbytes(cache));
+        written = written && all == expected;
+        // refused: parts of rows, cells after the last, and a stream that
+        // isn't there
+        bool const refused = !get(cache, 0, 5, 32, tiles.data()) && !get(cache, 0, 0, 33, tiles.data()) &&
+            !get(cache, 0, cells - 32, 64, tiles.data()) && !get(cache, 3, 0, 32, tiles.data()) &&
+            !set(cache, 0, cells, 32, tiles.data());
+        std::printf("cache tiles: read %s, written %s, wrong cells %s\n", same ? "pass" : "FAIL",
+            written ? "pass" : "FAIL", refused ? "refused: pass" : "accepted: FAIL");
+        return same && written && refused;
+    }
+
     // Parts of a KV cache with streams, as llama.cpp saves and restores a
     // sequence: any cells of a stream through a view of it, and bytes that
     // don't start with a cell or go on into the next stream. The engine
@@ -852,6 +903,7 @@ namespace {
                 read ? "pass" : "FAIL", written ? "pass" : "FAIL");
             ok = ok && read && written;
         }
+        ok = test_cache_tiles(tensix, cache, expected) && ok;
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
         return ok;

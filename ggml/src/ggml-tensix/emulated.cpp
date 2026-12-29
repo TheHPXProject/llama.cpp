@@ -27,10 +27,12 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -56,6 +58,16 @@ namespace ggml_tensix {
         bool rows_contiguous(ggml_tensor const* t) noexcept
         {
             return t->nb[0] == ggml_type_size(t->type);
+        }
+
+        constexpr std::size_t tile = 32;
+
+        // The K/V heads of the model, to emulate the tiles of its cache; 0:
+        // the cache has none
+        std::size_t cache_heads()
+        {
+            char const* const heads = std::getenv("GGML_TENSIX_CACHE_HEADS");
+            return heads == nullptr ? 0 : std::strtoul(heads, nullptr, 10);
         }
 
         class emulated_engine final : public engine
@@ -144,6 +156,37 @@ namespace ggml_tensix {
                 std::size_t size) override
             {
                 std::memset(host(to, size), value, size);
+            }
+
+            // The tiles of a KV cache (see ggml-tensix.h), for tests of the
+            // code that uses them. The emulated memory has ggml's rows, so
+            // they are put together here. That needs the number of heads,
+            // which a tensor doesn't have: GGML_TENSIX_CACHE_HEADS. Only for
+            // bfloat16, which the tiles have, so that nothing is rounded.
+            std::size_t cache_row_size(ggml_tensor const* t) const override
+            {
+                std::size_t const heads = cache_heads();
+                bool const tiles = heads != 0 && t->type == GGML_TYPE_BF16 && t->view_src == nullptr &&
+                    ggml_is_contiguous(t) && t->ne[3] == 1 && t->ne[0] % heads == 0 && t->ne[0] / heads % tile == 0;
+                return tiles ? tile * t->ne[0] * sizeof(ggml_bf16_t) : 0;
+            }
+            void read_cache_tiles(ggml_tensor const* t, std::size_t stream, std::size_t first, std::size_t cells,
+                void* to) const override
+            {
+                auto* out = static_cast<std::uint8_t*>(to);
+                for_each_run(t, stream, first, cells, [&](std::uint8_t const* values, std::size_t bytes) {
+                    std::memcpy(out, values, bytes);
+                    out += bytes;
+                });
+            }
+            void write_cache_tiles(ggml_tensor const* t, std::size_t stream, std::size_t first, std::size_t cells,
+                void const* from) override
+            {
+                auto const* in = static_cast<std::uint8_t const*>(from);
+                for_each_run(t, stream, first, cells, [&](std::uint8_t* values, std::size_t bytes) {
+                    std::memcpy(values, in, bytes);
+                    in += bytes;
+                });
             }
 
             // The operations of a Qwen3 step, for float types only (the
@@ -260,6 +303,34 @@ namespace ggml_tensix {
                     throw std::out_of_range(
                         "ggml-tensix: access beyond a buffer");
                 return const_cast<std::uint8_t*>(it->second.data()) + offset;
+            }
+
+            // Calls f(values, bytes) for each run of values that are next to
+            // each other both in the cells [first, first + cells) of a stream
+            // and in their tiles, in the order of the tiles: heads, rows of
+            // tiles, tiles, faces, rows of a face
+            template <typename F>
+            void for_each_run(
+                ggml_tensor const* t, std::size_t stream, std::size_t first, std::size_t cells, F&& f) const
+            {
+                std::size_t const all = t->ne[1];
+                if (cache_row_size(t) == 0 || stream >= std::size_t(t->ne[2]) || first % tile != 0 ||
+                    cells % tile != 0 || first > all || cells > all - first)
+                    throw std::runtime_error("no such rows of tiles in " + std::string(t->name));
+
+                constexpr std::size_t face = tile / 2, run = face * sizeof(ggml_bf16_t);
+                std::size_t const heads = cache_heads(), head_size = t->ne[0] / heads;
+                std::uint8_t* const base = host(address_of(t->data), ggml_nbytes(t)) + stream * t->nb[2];
+                for (std::size_t head = 0; head != heads; ++head)
+                    for (std::size_t row = first; row != first + cells; row += tile)
+                        for (std::size_t col = 0; col != head_size; col += tile)
+                            for (std::size_t i = 0; i != 4 * face; ++i)
+                            {
+                                // faces: top left, top right, bottom left, bottom right
+                                std::size_t const cell = row + i / (2 * face) * face + i % face;
+                                std::size_t const value = head * head_size + col + i / face % 2 * face;
+                                f(base + cell * t->nb[1] + value * sizeof(ggml_bf16_t), run);
+                            }
             }
 
             // A host tensor like t (type, shape, strides) on the emulated

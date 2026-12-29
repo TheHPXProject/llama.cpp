@@ -23,8 +23,10 @@
 #include "times.hpp"
 
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -419,8 +421,60 @@ namespace {
 
     ggml_backend_dev_t reg_get_device(ggml_backend_reg_t reg, size_t index);
 
-    void* reg_get_proc_address(ggml_backend_reg_t, char const*)
+    // The tiles of a KV cache, see ggml-tensix.h. A tensor of another backend
+    // has none.
+    bool is_ours(ggml_tensor const* t)
     {
+        return t->buffer != nullptr && t->buffer->iface.set_tensor == buffer_set_tensor;
+    }
+    size_t cache_row_size(ggml_tensor const* cache)
+    {
+        return is_ours(cache) ? engine_of(cache->buffer).cache_row_size(cache) : 0;
+    }
+    // Calls f with the engine; an exception mustn't get into a C interface
+    template <typename F>
+    bool copy_cache_tiles(ggml_tensor const* cache, char const* what, F&& f)
+    {
+        try
+        {
+            if (!is_ours(cache))
+                throw std::runtime_error(std::string(cache->name) + " isn't in the memory of this backend");
+            stopwatch const watch;
+            f(engine_of(cache->buffer));
+            if (log_times())
+                GGML_LOG_DEBUG("ggml-tensix: %s tiles in %.3f ms (%s)\n", what, watch.ms(), cache->name);
+            return true;
+        }
+        catch (std::exception const& e)
+        {
+            GGML_LOG_ERROR("ggml-tensix: the cache's tiles: %s\n", e.what());
+            return false;
+        }
+    }
+    bool get_cache_tiles(ggml_tensor const* cache, size_t stream, size_t first, size_t cells, void* data)
+    {
+        return copy_cache_tiles(cache, "read",
+            [&](ggml_tensix::engine& e) { e.read_cache_tiles(cache, stream, first, cells, data); });
+    }
+    bool set_cache_tiles(ggml_tensor const* cache, size_t stream, size_t first, size_t cells, void const* data)
+    {
+        return copy_cache_tiles(cache, "wrote",
+            [&](ggml_tensix::engine& e) { e.write_cache_tiles(cache, stream, first, cells, data); });
+    }
+
+    void* reg_get_proc_address(ggml_backend_reg_t, char const* name)
+    {
+        // typed first, so that a signature that differs from the header's
+        // doesn't compile
+        static ggml_backend_tensix_cache_row_size_t const row_size = cache_row_size;
+        static ggml_backend_tensix_get_cache_tiles_t const get = get_cache_tiles;
+        static ggml_backend_tensix_set_cache_tiles_t const set = set_cache_tiles;
+        if (std::strcmp(name, "ggml_backend_tensix_cache_row_size") == 0)
+            return reinterpret_cast<void*>(row_size);
+        if (std::strcmp(name, "ggml_backend_tensix_get_cache_tiles") == 0)
+            return reinterpret_cast<void*>(get);
+        if (std::strcmp(name, "ggml_backend_tensix_set_cache_tiles") == 0)
+            return reinterpret_cast<void*>(set);
         return nullptr;
     }
 
