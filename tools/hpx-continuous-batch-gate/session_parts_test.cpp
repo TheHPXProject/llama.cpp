@@ -2,7 +2,8 @@
 // sequence states in llama.cpp's format (cells out of position order,
 // in the second of three streams, V plain and transposed), cuts them
 // into parts and checks that the parts travel, merge and rebuild the
-// same KV data, and that broken or misplaced parts are refused.
+// same KV data, and that broken or misplaced parts are refused. The same for
+// parts with tiles, and the conversion between tiles and rows.
 //
 // Prints one line per check and a final
 //   SESSION_PARTS_TEST pass=<n> fail=<n>
@@ -15,8 +16,10 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -182,7 +185,7 @@ void run(uint32_t v_trans) {
                                    std::vector<llama_token>(tokens.begin() + 5, tokens.begin() + 17));
 
     const std::vector<uint8_t> wire = session_part_to_bytes(parts[1]);
-    check(tag + "wire_size", wire.size() == 92 + 2 + parts[1].payload.size());
+    check(tag + "wire_size", wire.size() == 96 + 2 + parts[1].payload.size());
     check(tag + "wire_roundtrip", same_part(session_part_from_bytes(wire.data(), wire.size()), parts[1]));
 
     check(tag + "merge_equals_whole", same_part(session_parts_merge(parts), whole));
@@ -258,13 +261,13 @@ void run(uint32_t v_trans) {
           throws([&] { session_part_from_bytes(truncated.data(), truncated.size()); }));
     check(tag + "refuse_truncated_header", throws([&] { session_part_from_bytes(wire.data(), 50); }));
 
-    std::vector<uint8_t> v2 = wire;
-    v2[4] = 2;
-    check(tag + "refuse_version_bytes", throws([&] { session_part_from_bytes(v2.data(), v2.size()); }));
-    session_part v2part = parts[1];
-    v2part.header.format_version = 2;
-    session_part_seal(v2part);
-    check(tag + "refuse_version_part", session_part_check(v2part) == "unknown format version 2");
+    std::vector<uint8_t> v1 = wire;
+    v1[4] = 1;
+    check(tag + "refuse_version_bytes", throws([&] { session_part_from_bytes(v1.data(), v1.size()); }));
+    session_part v1part = parts[1];
+    v1part.header.format_version = 1;
+    session_part_seal(v1part);
+    check(tag + "refuse_version_part", session_part_check(v1part) == "unknown format version 1");
 
     // Each of these continues where the earlier part ends, so only the
     // property under test is wrong.
@@ -365,6 +368,277 @@ void overflow_checks() {
           session_part_check(ok) == "payload size does not fit the range and layout");
 }
 
+// The value of element `el` of a head at a position: with few enough digits
+// for F16 and BF16, and never 0.
+float element(size_t layer, bool v, size_t head, size_t pos, size_t el) {
+    const size_t n = (layer * 7 + (v ? 3 : 0) + head * 11 + pos * 5 + el) % 200 + 1;
+    return (pos % 2 == 0 ? 1.0f : -1.0f) * static_cast<float>(n) / 16.0f;
+}
+
+constexpr uint32_t tiles_layers = 2, tiles_heads = 3, tiles_dim_k = 64, tiles_dim_v = 32;
+
+session_part_header tiles_header(uint32_t from, uint32_t to) {
+    session_part_header h;
+    h.session_id        = "s0";
+    h.model_id          = 42;
+    h.from              = from;
+    h.to                = to;
+    h.layout.n_layer    = tiles_layers;
+    h.layout.n_head_kv  = tiles_heads;
+    h.layout.head_dim_k = tiles_dim_k;
+    h.layout.head_dim_v = tiles_dim_v;
+    std::vector<llama_token> before(from);
+    for (uint32_t i = 0; i < from; i++) before[i] = static_cast<llama_token>(1000 + i);
+    h.prefix_hash = session_tokens_hash(before.data(), before.size());
+    return h;
+}
+
+// The part [from, to) with F16 rows
+session_part rows_part(uint32_t from, uint32_t to) {
+    std::vector<uint8_t> bytes;
+    for (uint32_t i = from; i < to; i++) put<int32_t>(bytes, int32_t(1000 + i));
+    for (size_t l = 0; l < tiles_layers; l++) {
+        for (const bool v : {false, true}) {
+            for (uint32_t pos = from; pos < to; pos++) {
+                for (size_t h = 0; h < tiles_heads; h++) {
+                    for (size_t el = 0; el < (v ? tiles_dim_v : tiles_dim_k); el++) {
+                        put(bytes, ggml_fp32_to_fp16(element(l, v, h, pos, el)));
+                    }
+                }
+            }
+        }
+    }
+    session_part part;
+    part.header        = tiles_header(from, to);
+    part.header.layout = session_layout_with_rows(part.header.layout);
+    part.payload.assign(bytes.begin(), bytes.end());
+    session_part_seal(part);
+    return part;
+}
+
+// The same part as the device has it, written tile by tile and face by face:
+// whole rows of tiles, with the session's values before `from`, and zero from
+// `to` on
+session_part tiles_part(uint32_t from, uint32_t to) {
+    std::vector<uint8_t> bytes;
+    for (uint32_t i = from; i < to; i++) put<int32_t>(bytes, int32_t(1000 + i));
+    for (size_t l = 0; l < tiles_layers; l++) {
+        for (const bool v : {false, true}) {
+            for (size_t h = 0; h < tiles_heads; h++) {
+                for (uint32_t row = from / 32; row * 32 < to; row++) {
+                    for (size_t col = 0; col < (v ? tiles_dim_v : tiles_dim_k) / 32; col++) {
+                        for (size_t face = 0; face < 4; face++) {
+                            for (size_t r = 0; r < 16; r++) {
+                                for (size_t c = 0; c < 16; c++) {
+                                    const size_t pos = row * 32 + face / 2 * 16 + r;
+                                    const size_t el  = col * 32 + face % 2 * 16 + c;
+                                    put(bytes, ggml_fp32_to_bf16(pos < to ? element(l, v, h, pos, el) : 0.0f));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    session_part part;
+    part.header        = tiles_header(from, to);
+    part.header.layout = session_layout_with_tiles(part.header.layout);
+    part.payload.assign(bytes.begin(), bytes.end());
+    session_part_seal(part);
+    return part;
+}
+
+std::vector<session_part> with_layout(const std::vector<session_part> & parts, const session_kv_layout & wanted) {
+    std::vector<const session_part *> p;
+    for (const session_part & part : parts) p.push_back(&part);
+    return session_parts_with_layout(p, wanted);
+}
+
+void tiles_checks() {
+    const std::string tag = "tiles.";
+    const uint32_t n = 100;
+    const session_part whole = tiles_part(0, n);
+    const session_kv_layout tiles = whole.header.layout;
+    const session_kv_layout rows  = session_layout_with_rows(tiles);
+    check(tag + "part_ok", session_part_check(whole).empty());
+
+    const std::vector<uint8_t> wire = session_part_to_bytes(whole);
+    check(tag + "wire_same", same_part(session_part_from_bytes(wire.data(), wire.size()), whole));
+
+    // cuts at the end of a row of tiles, one before and one after it, inside
+    // a row, and several parts within one row
+    const uint32_t cuts[] = {0, 5, 9, 31, 32, 33, 64, 80, n};
+    std::vector<session_part> parts, row_parts;
+    bool converted = true;
+    for (size_t i = 0; i + 1 < std::size(cuts); i++) {
+        parts.push_back(tiles_part(cuts[i], cuts[i + 1]));
+        row_parts.push_back(rows_part(cuts[i], cuts[i + 1]));
+        const std::vector<session_part> r = with_layout({parts.back()}, rows);
+        converted = converted && r.size() == 1 && same_part(r[0], row_parts.back());
+    }
+    check(tag + "to_rows", converted);
+    check(tag + "merge", same_part(session_parts_merge(parts), whole));
+
+    const std::vector<session_part> back = with_layout(row_parts, tiles);
+    check(tag + "from_rows", back.size() == 1 && same_part(back[0], whole));
+    const std::vector<session_part> later = with_layout({rows_part(32, 40)}, tiles);
+    check(tag + "from_rows_later", later.size() == 1 && session_part_check(later[0]).empty() &&
+                                       same_part(later[0], tiles_part(32, 40)));
+    const std::vector<session_part> same = with_layout(parts, tiles);
+    check(tag + "unchanged", same.size() == parts.size() && same_part(same[3], parts[3]));
+    check(tag + "none", with_layout({}, tiles).empty());
+
+    bool heads = true;
+    for (uint32_t to = 6; to <= n; to++) {
+        heads = heads && same_part(session_part_head(tiles_part(5, n), to), tiles_part(5, to));
+    }
+    check(tag + "head", heads);
+
+    // a session cut back inside a row of tiles that goes on from there; where
+    // the values before the cut differ, those of the later part count
+    std::vector<session_part> cut = {session_part_head(whole, 40), tiles_part(40, n)};
+    check(tag + "cut_back", same_part(session_parts_merge(cut), whole));
+    session_part before = tiles_part(0, 40);
+    before.payload[4 * 40 + 32 * tiles_dim_k * 2] ^= 1;  // in the row shared
+    session_part_seal(before);
+    check(tag + "later_counts", same_part(session_parts_merge({before, tiles_part(40, n)}), whole));
+
+    // Refusals
+    check(tag + "refuse_inside_a_row", throws([&] { with_layout({rows_part(5, 40)}, tiles); }));
+    check(tag + "refuse_gap", throws([&] { with_layout({row_parts[0], row_parts[2]}, tiles); }));
+    check(tag + "refuse_gap_to_rows", throws([&] { with_layout({parts[0], parts[2]}, rows); }));
+    check(tag + "refuse_order", throws([&] { with_layout({parts[1], parts[0]}, tiles); }));
+    session_part other_tokens = parts[1];
+    other_tokens.header.prefix_hash ^= 1;
+    session_part_seal(other_tokens);
+    check(tag + "refuse_other_tokens", throws([&] { with_layout({parts[0], other_tokens}, rows); }));
+    // the last value of the last row of tiles is after position 99
+    session_part after = whole;
+    after.payload.back() = 0x3f;
+    session_part_seal(after);
+    check(tag + "refuse_values_after", session_part_check(after) == "payload has values after its last position");
+    check(tag + "refuse_mixed", throws([&] { with_layout({parts[0], row_parts[1]}, rows); }));
+    check(tag + "refuse_mixed_merge", throws([&] { session_parts_merge({parts[0], row_parts[1]}); }));
+    session_kv_layout other = rows;
+    other.head_dim_k = 32;
+    check(tag + "refuse_other_shape", throws([&] { with_layout(parts, other); }));
+    other        = rows;
+    other.k_type = GGML_TYPE_F32;
+    check(tag + "refuse_other_type", throws([&] { with_layout(parts, other); }));
+    other         = rows;
+    other.v_trans = 1;
+    check(tag + "refuse_transposed", throws([&] { with_layout(parts, other); }));
+    session_part broken = parts[1];
+    broken.payload[50] ^= 1;
+    check(tag + "refuse_corrupt", throws([&] { with_layout({broken}, rows); }));
+    const std::vector<uint8_t> none = make_state(shape{}, {});
+    check(tag + "refuse_state",
+          throws([&] { session_seq_state_append(session_seq_state_parse(none.data(), none.size(), 3), {whole}); }));
+
+    auto layout_check = [&](const std::string & name, session_kv_layout l, const std::string & why) {
+        session_part p  = whole;
+        p.header.layout = l;
+        session_part_seal(p);
+        check(tag + name, session_part_check(p) == why);
+    };
+    other      = tiles;
+    other.tile = 16;
+    layout_check("refuse_tile_size", other, "layout has an unknown tile size");
+    other        = tiles;
+    other.v_type = GGML_TYPE_F16;
+    layout_check("refuse_tile_type", other, "layout has tiles of another type than BF16");
+    other            = tiles;
+    other.head_dim_v = 48;
+    layout_check("refuse_tile_heads", other, "layout heads are not whole tiles");
+}
+
+// The bits of a value in one type, and what they become in the other
+void rounding_checks() {
+    const std::pair<uint16_t, uint16_t> to_bf16[] = {
+        {0x3c00, 0x3f80},  // 1
+        {0x3c04, 0x3f80},  // 1 + 1/256, a tie: down to even
+        {0x3c0c, 0x3f82},  // 1 + 3/256, a tie: up to even
+        {0x3c05, 0x3f81},  // above the tie
+        {0x3ffc, 0x4000},  // carries into the exponent
+        {0x8000, 0x8000},  // -0
+        {0x0001, 0x3380},  // the smallest F16, 2^-24
+        {0x7bff, 0x4780},  // 65504, the largest F16
+        {0x7c00, 0x7f80}, {0xfc00, 0xff80},  // infinite
+    };
+    const std::pair<uint16_t, uint16_t> to_f16[] = {
+        {0x3f81, 0x3c08},  // 1 + 1/128
+        {0x3380, 0x0001},  // 2^-24
+        {0x3300, 0x0000},  // 2^-25, a tie: down to even
+        {0x4780, 0x7c00},  // 65536: infinite
+        {0xff80, 0xfc00},
+    };
+    session_part rows  = rows_part(0, 1);
+    session_part tiles = tiles_part(0, 1);
+    // the first values of the first head are at the same place in both
+    auto check_all = [&](const char * name, session_part from, const session_kv_layout & to, const auto & values) {
+        size_t at = 4;
+        for (const auto & [a, b] : values) {
+            from.payload[at]     = uint8_t(a);
+            from.payload[at + 1] = uint8_t(a >> 8);
+            at += 2;
+        }
+        session_part_seal(from);
+        const session_part out = with_layout({from}, to).at(0);
+        bool ok = true;
+        at = 4;
+        for (const auto & [a, b] : values) {
+            ok = ok && (out.payload[at] | out.payload[at + 1] << 8) == b;
+            at += 2;
+        }
+        check(name, ok);
+    };
+    check_all("rounding.to_bf16", rows, tiles.header.layout, to_bf16);
+    check_all("rounding.to_f16", tiles, rows.header.layout, to_f16);
+
+    rows.payload[4] = 0x01;  // not a number
+    rows.payload[5] = 0x7e;
+    session_part_seal(rows);
+    const session_part out = with_layout({rows}, tiles.header.layout).at(0);
+    const int bits = out.payload[4] | out.payload[5] << 8;
+    check("rounding.nan", (bits & 0x7f80) == 0x7f80 && (bits & 0x7f) != 0);
+}
+
+void checksum_checks() {
+    // against the definition, for each number of bytes after the last 8
+    bool ok = true;
+    std::vector<uint8_t> bytes;
+    for (int i = 0; i < 40; i++) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        size_t   at = 0;
+        for (; at + 8 <= bytes.size(); at += 8) {
+            uint64_t word = 0;
+            for (size_t k = 0; k < 8; k++) word |= uint64_t(bytes[at + k]) << (8 * k);
+            h = (h ^ word) * 0x100000001b3ull;
+            h ^= h >> 32;
+        }
+        for (; at < bytes.size(); at++) h = (h ^ bytes[at]) * 0x100000001b3ull;
+        ok = ok && session_payload_checksum(bytes.data(), bytes.size()) == h;
+        bytes.push_back(static_cast<uint8_t>(i * 37 + 200));
+    }
+    check("payload_checksum", ok);
+
+    // two changes of the same bit, in any two of the words
+    bool found = true;
+    const std::vector<uint8_t> same(40, 0x11);
+    const uint64_t sum = session_payload_checksum(same.data(), same.size());
+    for (size_t bit = 0; bit < 64; bit++) {
+        for (size_t a = 0; a < 5; a++) {
+            for (size_t b = a + 1; b < 5; b++) {
+                std::vector<uint8_t> two = same;
+                for (const size_t word : {a, b}) two[8 * word + bit / 8] ^= uint8_t(1u << bit % 8);
+                found = found && session_payload_checksum(two.data(), two.size()) != sum;
+            }
+        }
+    }
+    check("payload_checksum_two_changes", found);
+}
+
 }  // namespace
 
 int main() {
@@ -372,6 +646,9 @@ int main() {
         run(0);
         run(1);
         overflow_checks();
+        tiles_checks();
+        rounding_checks();
+        checksum_checks();
     } catch (const std::exception & e) {
         std::printf("CHECK unexpected_exception ok=0 what=%s\n", e.what());
         n_fail++;
