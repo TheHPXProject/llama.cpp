@@ -191,10 +191,14 @@ namespace ggml_tensix {
             replay_engine()
             {
                 load_bundle();
+                // If the queue is one that another program left, everything that
+                // program had queued has run when this returns. Nothing may be
+                // written into the chip's memory before
                 open_chip();
                 auto const& handover = chip_->handover();
                 device_ = handover.device;
                 workers_ = handover.workers;
+                cq_ = &chip_->queue();
                 banks_ = device_.dram_banks.size();
                 page_ = device_.dram_alignment;
                 if (banks_ != bundle_.num_banks)
@@ -242,7 +246,6 @@ namespace ggml_tensix {
                         head_size_ = r.shape[3];
                     }
                 }
-                cq_.emplace(chip_->memory(), handover.cq, handover.cq_state);
 
                 total_ = range_.size_per_bank / page_ * page_ * banks_;
                 free_.emplace(first_address, total_);
@@ -1475,6 +1478,7 @@ namespace ggml_tensix {
                         }
                     }
                     std::vector<std::uint16_t> tiles(layout::tile * head_size_);
+                    rope_positions_.clear();    // unknown if a transfer throws
                     for (auto [values, at] : {std::pair{&cos, cos_}, std::pair{&sin, sin_}})
                     {
                         layout::tilize_bf16(layout::tile, head_size_, values->data(), tiles.data());
@@ -1597,6 +1601,7 @@ namespace ggml_tensix {
                         values[i * layout::tile] = 1.0f;    // the first column is read
                     std::vector<std::uint16_t> tile(values.size());
                     layout::tilize_bf16(layout::tile, layout::tile, values.data(), tile.data());
+                    rows_in_use_value_ = 0;    // unknown if the transfer throws
                     transfer(bank_address_of(rows_in_use_), layout::bf16_tile_bytes, 0, tile.size() * 2,
                         reinterpret_cast<std::uint8_t*>(tile.data()), true);
                     rows_in_use_value_ = rows;
@@ -1928,6 +1933,7 @@ namespace ggml_tensix {
                     std::vector<std::uint8_t> pages(tokens * page_, 0);
                     for (std::size_t t = 0; t != tokens; ++t)
                         std::memcpy(pages.data() + t * page_, &positions[t], sizeof(positions[t]));
+                    cur_pos_values_.clear();    // unknown if the transfer throws
                     transfer(bank_address_of(cur_pos_), pages.size(), 0, pages.size(), pages.data(), true);
                     cur_pos_values_ = std::move(positions);
                 }
@@ -2043,7 +2049,7 @@ namespace ggml_tensix {
             chip* chip_ = nullptr;
             replay::DeviceSettings device_;
             replay::WorkerState workers_;
-            std::optional<replay::CommandQueue> cq_;
+            replay::CommandQueue* cq_ = nullptr;    // the chip's
             std::vector<loaded_recording> recordings_;
             std::size_t banks_ = 0;
             std::size_t page_ = 64;

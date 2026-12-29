@@ -9,7 +9,9 @@
 #include "bundle.hpp"
 #include "chip.hpp"
 #include "handover_file.hpp"
+#include "journal.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -82,6 +84,55 @@ class words final : public replay::DeviceMemory {
 
   private:
     std::map<std::uint64_t, std::uint32_t> values_;
+};
+
+// A chip whose prefetcher takes one entry of the fetch queue each time somebody
+// waits, and runs it at once: only markers are queued here
+class running_chip final : public replay::DeviceMemory {
+  public:
+    explicit running_chip(replay::CommandQueueSettings const & cq) : cq_(cq) {}
+
+    void write(uint32_t x, uint32_t y, uint64_t address, void const * src, size_t size) override {
+        // all that a program may write before everything has run that was queued:
+        // the queue with its notes, and the prefetcher's entries
+        auto const [begin, end] = ggml_tensix::queue_region(cq_);
+        bool const prefetcher = address >= cq_.fetch_queue.base && address < cq_.fetch_queue.limit;
+        if ((address < begin || address >= end) && !prefetcher) {
+            ++other_writes;
+        }
+        memory_.write(x, y, address, src, size);
+    }
+
+    void read(uint32_t x, uint32_t y, uint64_t address, void * dst, size_t size) override {
+        memory_.read(x, y, address, dst, size);
+    }
+
+    void fence() override {}
+
+    void yield() override {
+        std::uint32_t const next = get(cq_.prefetch_q_rd_addr) + 4;
+        if (!hangs && get(next) != 0) {
+            set(next, 0);
+            set(cq_.prefetch_q_rd_addr, next);
+            std::uint64_t const marker = ggml_tensix::queue_region(cq_).first + cq_.marker_addr;
+            set(marker, get(marker) + 1);
+        }
+    }
+
+    std::uint32_t get(std::uint64_t address) {
+        std::uint32_t value = 0;
+        memory_.read(0, 0, address, &value, 4);
+        return value;
+    }
+
+    void set(std::uint64_t address, std::uint32_t value) { memory_.write(0, 0, address, &value, 4); }
+
+    bool hangs        = false;
+    int  other_writes = 0;
+
+  private:
+    replay::CommandQueueSettings cq_;
+    words                        memory_;
 };
 
 // Everything that take_back() uses gets a value of its own, depending on n
@@ -267,6 +318,110 @@ int main() {
             same       = !throws([&] { ggml_tensix::check_queue(chip, h); }) && same;
         }
         check(same && laps > 2, "the replayer's queue passes the check after every push");
+    }
+
+    // a program that ends without giving the queue back, and the next one
+    {
+        host                              = {};
+        host.device.dram_alignment        = 64;
+        host.device.replay.alignments     = {.pcie = 64, .l1 = 16};
+        host.device.replay.num_worker_cores[0] = 1;
+        host.device.dram_banks.resize(4);
+        for (std::uint32_t i = 0; i != 4; ++i) {
+            host.device.dram_banks[i].noc_x = 17;
+            host.device.dram_banks[i].noc_y = 12 + 3 * i;
+        }
+        auto & cq             = host.cq;
+        cq.dram_noc_x         = 17;
+        cq.dram_noc_y         = 12;
+        cq.cq_size            = 64 * 1024;
+        cq.cq_start           = 4096;
+        cq.dram_base          = 1024 * 1024;
+        cq.issue_alignment    = 64;
+        cq.issue_q_wr_addr    = 64;
+        cq.marker_addr        = 128;
+        cq.fetch_queue        = {.base = 4096, .limit = 4096 + 64 * 4, .entry_size_B = 4, .max_command_size_B = 4096};
+        cq.prefetch_q_rd_addr = 2048;
+        cq.journal_addr       = cq.dram_base + cq.cq_size - replay::Journal::size_B;
+        cq.session            = 7;
+        // the runtime has queued one command, which has run
+        host.cq_state.issue_fifo_wr_ptr = (cq.dram_base + cq.cq_start + 64) >> 4;
+        host.cq_state.fetch_queue       = {.write_ptr = 4096 + 4, .fence = 4096 + 64 * 4};
+        running_chip chip(cq);
+        chip.set(cq.dram_base + cq.issue_q_wr_addr, host.cq_state.issue_fifo_wr_ptr);
+        chip.set(cq.prefetch_q_rd_addr, 4096);
+
+        std::uint32_t const marker = std::uint32_t(cq.dram_base + cq.marker_addr);
+        fs::remove(out);
+        hand_over();
+        check(throws([&] { handover_file f(in, out, true); }) && fs::exists(in), "there is nothing to take over yet");
+        {
+            handover_file f(in, out);
+            f.start(chip);
+            f.note_replaying();
+            // as after a replay with 5 workers
+            auto workers = f.handover().workers;
+            workers.expected_num_workers_completed[0] += 5;
+            f.queue().record_marker(f.handover().device, workers);
+        }
+        check(chip.get(marker) == 0, "a program ends with a command queued");
+        std::uint32_t const written = chip.get(cq.dram_base + cq.issue_q_wr_addr);
+        // the chip never gets there
+        chip.hangs = true;
+        {
+            handover_file f(in, out, true);
+            check(throws([&] { f.start(chip, std::chrono::milliseconds(50)); }), "it isn't waited for without a limit");
+            f.save_at_exit();
+            check(!fs::exists(out), "and then the queue isn't given back");
+        }
+        chip.hangs = false;
+        {
+            handover_file f(in, out, true);
+            f.start(chip);
+            check(chip.other_writes == 0, "nothing else is written before");
+            check(f.handover().workers.expected_num_workers_completed[0] == 5, "it knows what the workers have done");
+            check(chip.get(marker) == 2, "the next one starts when it has run");
+            check(f.handover().cq_state.issue_fifo_wr_ptr == chip.get(cq.dram_base + cq.issue_q_wr_addr) &&
+                      f.handover().cq_state.issue_fifo_wr_ptr > written,
+                  "and knows where the queue is");
+            // no file: then the next one has to be able to go on
+            fs::create_directory(out + ".part");
+            f.save_at_exit();
+            check(!fs::exists(out), "the file can't be written");
+            fs::remove(out + ".part");
+        }
+        {
+            handover_file f(in, out, true);
+            check(!throws([&] { f.start(chip); }), "the queue can still be taken over then");
+            f.save();
+        }
+        check(!throws([&] { ggml_tensix::check_queue(chip, read_handover(out)); }), "it gives the queue back");
+        check(throws([&] { handover_file f(in, out, true); }) && fs::exists(out),
+              "a queue that was given back isn't taken over");
+        fs::remove(out);
+        check(throws([&] {
+                  handover_file f(in, out, true);
+                  f.start(chip);
+              }),
+              "also if the file is gone");
+        check(!fs::exists(out), "and what was refused isn't given back");
+
+        // the same without a place for notes, as from an older host's program
+        cq.journal_addr = 0;
+        chip.set(cq.dram_base + cq.issue_q_wr_addr, host.cq_state.issue_fifo_wr_ptr);
+        hand_over();
+        {
+            handover_file f(in, out);
+            check(!throws([&] { f.start(chip); }), "a handover without notes can be used");
+        }
+        check(throws([&] {
+                  handover_file f(in, out, true);
+                  f.start(chip);
+              }),
+              "but not taken over");
+        check(!throws([] { ggml_tensix::this_boot(); }) && ggml_tensix::this_boot() == ggml_tensix::this_boot() &&
+                  !(ggml_tensix::this_boot() == replay::QueueOwner{}),
+              "this start of the machine has a number");
     }
 
     // only the DRAM channels 0 to 3, each once, and the queue in one of them

@@ -95,6 +95,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -2064,7 +2065,7 @@ namespace {
         ggml_backend_dev_memory(dev, &free, &total);
         std::printf("Tensix memory in use: %.2f GiB of %.2f GiB\n", double(total - free) / double(1ull << 30),
             double(total) / double(1ull << 30));
-        if (total - free < (std::size_t(1) << 30))
+        if (total - free < std::filesystem::file_size(file) / 4)
             throw std::runtime_error("the model's weights aren't on the Tensix backend");
 
         std::printf("prompt \"%s\": %d tokens\n", prompt.c_str(), int(ref.prompt.size()));

@@ -4,9 +4,9 @@
 
 // How the replay engine reaches the chip: the chip's memory (reads and writes
 // on its network, tt_metal_replay's DeviceMemory) and a command queue handed
-// over by whoever opened the device (tt_metal_replay's Handover). Nothing
-// else of the chip is needed: the engine writes the recordings and tensors
-// itself and replays through tt_metal_replay's CommandQueue.
+// over by whoever opened the device (tt_metal_replay's Handover and
+// CommandQueue). Nothing else of the chip is needed: the engine writes the
+// recordings and tensors itself and replays through the queue.
 //
 // Two ways to get there, each its own provider of this interface:
 //
@@ -19,7 +19,7 @@
 //             as memory, the handover from the host's file (node_chip.cpp,
 //             the library ggml-tensix-node, built with GGML_TENSIX_NODE).
 //
-// A provider library exports ggml_tensix_open_chip_2 (open_chip_function).
+// A provider library exports ggml_tensix_open_chip_3 (open_chip_function).
 
 #pragma once
 
@@ -43,8 +43,12 @@ namespace ggml_tensix {
         virtual tt::tt_metal::replay::DeviceMemory& memory() = 0;
 
         // The command queue handed over: the device's settings, the queue's
-        // and where the runtime left it
+        // and where it was left, by the runtime or by an earlier program
         virtual tt::tt_metal::replay::Handover const& handover() const = 0;
+
+        // The queue itself, there. Everything has run that was queued before
+        // the chip was opened. Valid while this object lives
+        virtual tt::tt_metal::replay::CommandQueue& queue() = 0;
 
         // The engine is about to put commands into the queue, called before
         // each time: the state noted
@@ -86,9 +90,9 @@ namespace ggml_tensix {
     // of its own.
     using open_chip_function = chip* (*) (bundle::target recorded_on, char const* options, char* error,
         std::size_t error_size);
-    inline constexpr char open_chip_name[] = "ggml_tensix_open_chip_2";
+    inline constexpr char open_chip_name[] = "ggml_tensix_open_chip_3";
 }    // namespace ggml_tensix
 
 // What a provider defines; the engine doesn't link it, it looks for the name
-extern "C" __attribute__((visibility("default"))) ggml_tensix::chip* ggml_tensix_open_chip_2(
+extern "C" __attribute__((visibility("default"))) ggml_tensix::chip* ggml_tensix_open_chip_3(
     ggml_tensix::bundle::target recorded_on, char const* options, char* error, std::size_t error_size);

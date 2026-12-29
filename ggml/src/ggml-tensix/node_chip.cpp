@@ -11,7 +11,7 @@
 // A library of its own, loaded by the engine from GGML_TENSIX_CHIP, so that
 // the backend itself doesn't need HPX.
 //
-// GGML_TENSIX_CHIP_OPTIONS=handover=FILE,handover-out=FILE
+// GGML_TENSIX_CHIP_OPTIONS=handover=FILE,handover-out=FILE[,take-over=yes]
 //   handover      the file the host wrote (tt_metal_replay's save_handover()).
 //                 It is renamed to FILE.used: each can be used only once
 //   handover-out  the file for the host, written when this program exits: it
@@ -20,6 +20,14 @@
 //                 if the handover was refused (it is used up then as well),
 //                 if a replay failed, or if the program ended without its
 //                 exit handlers (a crash, a signal, _exit())
+//   take-over     go on with the queue of an earlier program that ended in this
+//                 way, on the same node: from FILE.used, and the notes that
+//                 program kept next to the queue (tt_metal_replay's
+//                 journal.hpp). Refused while that program is alive: it has
+//                 the windows that this one needs, until Linux has ended it.
+//                 Their locks are files in /run: programs in containers have to
+//                 share the node's. The host must not have opened the device
+//                 again since: this can't be seen from here for certain
 //
 // The host has to open the device with its command queues in DRAM
 // (TT_METAL_DRAM_BACKED_CQ=1), and with TheHPXProject's tt-metal kept off the
@@ -47,21 +55,25 @@ namespace {
     public:
         explicit node_chip(std::string const& options)
           : file_(ggml_tensix::option(options, "handover"),
-                ggml_tensix::option(options, "handover-out"))
+                ggml_tensix::option(options, "handover-out"),
+                ggml_tensix::option(options, "take-over") == "yes")
         {
-            // before anything is written, and the first before the queue is
-            // read
-            ggml_tensix::check_banks(file_.handover());
-            ggml_tensix::check_queue(memory_, file_.handover());
+            // The first access to the chip. It takes the first window, which
+            // every program here uses first, and throws if another has it
+            file_.start(memory_);
         }
 
         replay::DeviceMemory& memory() override
         {
-            return memory_;
+            return file_.memory();
         }
         replay::Handover const& handover() const override
         {
             return file_.handover();
+        }
+        replay::CommandQueue& queue() override
+        {
+            return file_.queue();
         }
         void note_replaying() override
         {
@@ -88,7 +100,7 @@ namespace {
     node_chip* the_chip = nullptr;
 }    // namespace
 
-extern "C" ggml_tensix::chip* ggml_tensix_open_chip_2(
+extern "C" ggml_tensix::chip* ggml_tensix_open_chip_3(
     ggml_tensix::bundle::target recorded_on, char const* options, char* error, std::size_t error_size)
 {
     try
