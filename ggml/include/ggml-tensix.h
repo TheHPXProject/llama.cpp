@@ -21,6 +21,9 @@
 // GGML_TENSIX_TIMES=1 writes to the debug log how long each graph and each
 // copy of a tensor took, and within the graphs each wait for the card and
 // each value read from it.
+//
+// GGML_TENSIX_CACHE_HEADS=N lets the emulated engine offer the tiles of a KV
+// cache (see below) if it is bfloat16, for a model with N K/V heads.
 
 #pragma once
 
