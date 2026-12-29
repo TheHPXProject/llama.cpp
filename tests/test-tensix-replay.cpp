@@ -851,6 +851,43 @@ namespace {
         return same && written && refused;
     }
 
+    // The note for whoever takes the queue over: how many programs have used it
+    // since the host handed it over. Not cleared at the end, so that a program
+    // that takes over (take-over=yes) finds it
+    bool test_note(ggml_backend_t tensix)
+    {
+        ggml_backend_dev_t const device = ggml_backend_get_device(tensix);
+        ggml_backend_reg_t const reg = ggml_backend_dev_backend_reg(device);
+        auto const get = reinterpret_cast<ggml_backend_tensix_get_note_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensix_get_note"));
+        auto const set = reinterpret_cast<ggml_backend_tensix_set_note_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensix_set_note"));
+        if (!get || !set)
+        {
+            std::printf("note: no functions: FAIL\n");
+            return false;
+        }
+        // every byte is used, and says where it is
+        auto const note_of = [](std::uint8_t programs) {
+            std::vector<std::uint8_t> note(GGML_BACKEND_TENSIX_NOTE_SIZE);
+            for (std::size_t i = 0; programs != 0 && i != note.size(); ++i)
+                note[i] = static_cast<std::uint8_t>(programs + i * 7 + i / 256);
+            return note;
+        };
+        std::vector<std::uint8_t> found(GGML_BACKEND_TENSIX_NOTE_SIZE, 0xff), again = found;
+        std::vector<std::uint8_t> const none(found.size());
+        bool ok = get(device, found.data());
+        std::uint8_t const earlier = found == none ? 0 : found[0];
+        ok = ok && found == note_of(earlier);
+        std::vector<std::uint8_t> const mine = note_of(static_cast<std::uint8_t>(earlier + 1));
+        ok = ok && set(device, mine.data()) && get(device, again.data()) && again == mine;
+        // another backend's device has none
+        ggml_backend_dev_t const cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ok = ok && !get(cpu, again.data()) && !set(cpu, none.data()) && !get(nullptr, again.data());
+        std::printf("note: left by %d earlier programs: %s\n", earlier, ok ? "pass" : "FAIL");
+        return ok;
+    }
+
     // Weights that are tiles already: what the backend converts has to be the
     // tiles that ggml-tensix.h describes, and tiles written in pieces have to
     // give the same weight as the conversion
@@ -1402,7 +1439,7 @@ namespace {
 
         char const* const names[] = {"attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm",
             "attn_k_norm", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down"};
-        bool ok = true;
+        bool ok = test_note(tensix);
         std::mt19937 gen(2);
         std::normal_distribution<float> normal(0.0f, 1.0f);
         // the cache holds bfloat16 values on the card: a history that
