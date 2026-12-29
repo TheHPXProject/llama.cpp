@@ -102,6 +102,16 @@ namespace ggml_tensix {
                 return emulated_total - used_;
             }
 
+            // Nobody can take this device over, but its callers can be tested
+            void read_note(void* to) const override
+            {
+                std::memcpy(to, note_.data(), note_.size());
+            }
+            void write_note(void const* from) override
+            {
+                std::memcpy(note_.data(), from, note_.size());
+            }
+
             device_address allocate(std::size_t size) override
             {
                 if (size > memory_free())
@@ -388,6 +398,7 @@ namespace ggml_tensix {
                 ggml_free(ctx);
             }
 
+            std::vector<std::uint8_t> note_ = std::vector<std::uint8_t>(GGML_BACKEND_TENSIX_NOTE_SIZE);
             ggml_backend_t cpu_;
 
             mutable mutex mutex_;

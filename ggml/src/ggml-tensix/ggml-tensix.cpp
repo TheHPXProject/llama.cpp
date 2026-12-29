@@ -431,6 +431,35 @@ namespace {
     {
         return is_ours(cache) ? engine_of(cache->buffer).cache_row_size(cache) : 0;
     }
+    // Calls f; an exception mustn't get into a C interface
+    template <typename F>
+    bool copy_note(ggml_backend_dev_t device, F&& f)
+    {
+        try
+        {
+            if (device == nullptr || device->context != &the_device_context())
+                throw std::runtime_error("this isn't a device of this backend");
+            ggml_tensix::engine* const engine = the_device_context().get();
+            if (engine == nullptr)
+                throw std::runtime_error(the_device_context().error);
+            f(*engine);
+            return true;
+        }
+        catch (std::exception const& e)
+        {
+            GGML_LOG_ERROR("ggml-tensix: the note: %s\n", e.what());
+            return false;
+        }
+    }
+    bool get_note(ggml_backend_dev_t device, void* data)
+    {
+        return copy_note(device, [&](ggml_tensix::engine& e) { e.read_note(data); });
+    }
+    bool set_note(ggml_backend_dev_t device, void const* data)
+    {
+        return copy_note(device, [&](ggml_tensix::engine& e) { e.write_note(data); });
+    }
+
     // Calls f with the engine; an exception mustn't get into a C interface
     template <typename F>
     bool copy_tiles(ggml_tensor const* t, char const* what, F&& f)
@@ -504,6 +533,13 @@ namespace {
             return reinterpret_cast<void*>(get_weight);
         if (std::strcmp(name, "ggml_backend_tensix_set_weight_tiles") == 0)
             return reinterpret_cast<void*>(set_weight);
+
+        static ggml_backend_tensix_get_note_t const note = get_note;
+        static ggml_backend_tensix_set_note_t const new_note = set_note;
+        if (std::strcmp(name, "ggml_backend_tensix_get_note") == 0)
+            return reinterpret_cast<void*>(note);
+        if (std::strcmp(name, "ggml_backend_tensix_set_note") == 0)
+            return reinterpret_cast<void*>(new_note);
         return nullptr;
     }
 

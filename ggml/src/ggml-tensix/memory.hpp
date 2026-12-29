@@ -23,6 +23,7 @@
 
 #include "ggml.h"
 #include "ggml-impl.h"    // ggml_cgraph
+#include "ggml-tensix.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -126,6 +127,17 @@ namespace ggml_tensix {
         virtual void write_weight_tiles(ggml_tensor const*, std::size_t, std::size_t, void const*)
         {
             throw std::runtime_error("this engine keeps no tiles");
+        }
+
+        // The note for whoever takes the device's queue over, see
+        // ggml-tensix.h: GGML_BACKEND_TENSIX_NOTE_SIZE bytes
+        virtual void read_note(void*) const
+        {
+            throw std::runtime_error("this engine has no room for a note");
+        }
+        virtual void write_note(void const*)
+        {
+            throw std::runtime_error("this engine has no room for a note");
         }
 
         // The bytes tensor t takes in the card's memory: more than ggml's

@@ -116,6 +116,7 @@
 
 #include "bundle.hpp"
 #include "chip.hpp"
+#include "journal.hpp"    // tt_metal_replay
 #include "layout.hpp"
 #include "memory.hpp"
 #include "times.hpp"
@@ -191,10 +192,14 @@ namespace ggml_tensix {
             replay_engine()
             {
                 load_bundle();
+                // If the queue is one that another program left, everything that
+                // program had queued has run when this returns. Nothing may be
+                // written into the chip's memory before
                 open_chip();
                 auto const& handover = chip_->handover();
                 device_ = handover.device;
                 workers_ = handover.workers;
+                cq_ = &chip_->queue();
                 banks_ = device_.dram_banks.size();
                 page_ = device_.dram_alignment;
                 if (banks_ != bundle_.num_banks)
@@ -242,7 +247,6 @@ namespace ggml_tensix {
                         head_size_ = r.shape[3];
                     }
                 }
-                cq_.emplace(chip_->memory(), handover.cq, handover.cq_state);
 
                 total_ = range_.size_per_bank / page_ * page_ * banks_;
                 free_.emplace(first_address, total_);
@@ -449,6 +453,22 @@ namespace ggml_tensix {
                 ggml_tensor const* t, std::size_t offset, std::size_t size, void const* from) override
             {
                 transfer_weight(t, offset, size, static_cast<std::uint8_t*>(const_cast<void*>(from)), true);
+            }
+
+            void read_note(void* to) const override
+            {
+                auto const& cq = chip_->handover().cq;
+                chip_->memory().read(cq.dram_noc_x, cq.dram_noc_y, note_address(), to, GGML_BACKEND_TENSIX_NOTE_SIZE);
+            }
+            void write_note(void const* from) override
+            {
+                auto const& cq = chip_->handover().cq;
+                std::uint64_t const address = note_address();
+                // What the note tells of has to be there before it, and it
+                // before what is written next
+                chip_->memory().fence();
+                chip_->memory().write(cq.dram_noc_x, cq.dram_noc_y, address, from, GGML_BACKEND_TENSIX_NOTE_SIZE);
+                chip_->memory().fence();
             }
 
             void read_tensor(ggml_tensor const* t, void* to, std::size_t offset,
@@ -1475,6 +1495,7 @@ namespace ggml_tensix {
                         }
                     }
                     std::vector<std::uint16_t> tiles(layout::tile * head_size_);
+                    rope_positions_.clear();    // unknown if a transfer throws
                     for (auto [values, at] : {std::pair{&cos, cos_}, std::pair{&sin, sin_}})
                     {
                         layout::tilize_bf16(layout::tile, head_size_, values->data(), tiles.data());
@@ -1597,6 +1618,7 @@ namespace ggml_tensix {
                         values[i * layout::tile] = 1.0f;    // the first column is read
                     std::vector<std::uint16_t> tile(values.size());
                     layout::tilize_bf16(layout::tile, layout::tile, values.data(), tile.data());
+                    rows_in_use_value_ = 0;    // unknown if the transfer throws
                     transfer(bank_address_of(rows_in_use_), layout::bf16_tile_bytes, 0, tile.size() * 2,
                         reinterpret_cast<std::uint8_t*>(tile.data()), true);
                     rows_in_use_value_ = rows;
@@ -1928,6 +1950,7 @@ namespace ggml_tensix {
                     std::vector<std::uint8_t> pages(tokens * page_, 0);
                     for (std::size_t t = 0; t != tokens; ++t)
                         std::memcpy(pages.data() + t * page_, &positions[t], sizeof(positions[t]));
+                    cur_pos_values_.clear();    // unknown if the transfer throws
                     transfer(bank_address_of(cur_pos_), pages.size(), 0, pages.size(), pages.data(), true);
                     cur_pos_values_ = std::move(positions);
                 }
@@ -2039,11 +2062,21 @@ namespace ggml_tensix {
                 ggml_free(ctx);
             }
 
+            // Behind the records of the queue's journal
+            std::uint64_t note_address() const
+            {
+                static_assert(replay::Journal::note_size_B == GGML_BACKEND_TENSIX_NOTE_SIZE);
+                auto const& cq = chip_->handover().cq;
+                if (cq.journal_addr == 0)
+                    throw std::runtime_error("the host's program has left no room for a note");
+                return std::uint64_t(cq.journal_addr) + replay::Journal::note_offset_B;
+            }
+
             bundle::contents bundle_;
             chip* chip_ = nullptr;
             replay::DeviceSettings device_;
             replay::WorkerState workers_;
-            std::optional<replay::CommandQueue> cq_;
+            replay::CommandQueue* cq_ = nullptr;    // the chip's
             std::vector<loaded_recording> recordings_;
             std::size_t banks_ = 0;
             std::size_t page_ = 64;

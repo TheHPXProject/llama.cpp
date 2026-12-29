@@ -99,6 +99,24 @@ typedef bool (*ggml_backend_tensix_get_weight_tiles_t)(
 typedef bool (*ggml_backend_tensix_set_weight_tiles_t)(
     const struct ggml_tensor * weight, size_t offset, size_t size, const void * data);
 
+// A note of the program that uses the device for the one that takes its command
+// queue over if it dies, for instance about the weights it has loaded. The
+// device keeps it next to the queue until the queue is given back to the host.
+// Handing the queue over clears it: all zeros mean that there is none. What is
+// in it is up to the caller, who needs a checksum, as a program can die while it
+// writes it. Everything written before to the device's memory is there when the
+// note is, and the note is there before anything written later. So clear it
+// before you overwrite what it tells of.
+//
+// Also not to be called while others use the device, see above. Found by
+// ggml_backend_reg_get_proc_address under the names without _t.
+#define GGML_BACKEND_TENSIX_NOTE_SIZE 512
+
+// Copy all of the note; false, with a message in the log, if the device has no
+// room for one
+typedef bool (*ggml_backend_tensix_get_note_t)(ggml_backend_dev_t device, void * data);
+typedef bool (*ggml_backend_tensix_set_note_t)(ggml_backend_dev_t device, const void * data);
+
 #ifdef  __cplusplus
 }
 #endif
