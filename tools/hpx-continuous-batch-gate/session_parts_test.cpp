@@ -17,6 +17,7 @@
 #include <cstring>
 #include <functional>
 #include <iterator>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -478,6 +479,39 @@ void tiles_checks() {
         converted = converted && r.size() == 1 && same_part(r[0], row_parts.back());
     }
     check(tag + "to_rows", converted);
+
+    // completing a part whose tiles were copied from a cache, which still has
+    // other values after the part's end
+    std::vector<llama_token> tokens(n);
+    std::iota(tokens.begin(), tokens.end(), 1000);
+    bool finished = true;
+    for (const session_part & part : parts) {
+        const uint32_t from = part.header.from, to = part.header.to;
+        const session_part cache = tiles_part(from, (to + 31) / 32 * 32);
+        session_part p;
+        p.header              = part.header;
+        p.header.prefix_hash  = p.header.payload_bytes = 0;
+        p.header.payload_checksum = p.header.header_checksum = 0;
+        p.payload.assign(part.payload.size(), 0xff);
+        std::copy(cache.payload.begin() + session_part_tiles_offset(cache.header, 0, false), cache.payload.end(),
+                  p.payload.begin() + session_part_tiles_offset(p.header, 0, false));
+        session_part_finish_tiles(p, tokens);
+        finished = finished && same_part(p, part);
+    }
+    check(tag + "finish", finished);
+    check(tag + "refuse_finish_past_end", throws([&] {
+        session_part p = parts.back();
+        session_part_finish_tiles(p, {tokens.begin(), tokens.end() - 1});
+    }));
+    check(tag + "refuse_finish_size", throws([&] {
+        session_part p = parts.back();
+        p.payload.pop_back();
+        session_part_finish_tiles(p, tokens);
+    }));
+    check(tag + "refuse_finish_rows", throws([&] {
+        session_part p = row_parts.back();
+        session_part_finish_tiles(p, tokens);
+    }));
     check(tag + "merge", same_part(session_parts_merge(parts), whole));
 
     const std::vector<session_part> back = with_layout(row_parts, tiles);

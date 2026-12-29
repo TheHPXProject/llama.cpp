@@ -29,6 +29,7 @@
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -464,6 +465,11 @@ engine::engine(engine_options opts)
     if (opts.lib.ctx == nullptr) {
         throw std::invalid_argument(
             "engine_options::lib.ctx must be non-null");
+    }
+    try {
+        kv_cache_.emplace(ctx_);
+    } catch (const std::exception & ex) {
+        kv_cache_problem_ = ex.what();  // only session parts need it
     }
     if (max_guessed_tokens_ < 0) {
         throw std::invalid_argument(
@@ -1023,6 +1029,13 @@ void engine::wait_for_parts() {
 }
 
 session_part engine::build_part(range_state r) {
+    if (r.tiles.header.layout.tile != 0) {
+        r.tiles.header.session_id = std::move(r.session_id);
+        r.tiles.header.model_id   = r.model_id;
+        r.tiles.engine_us         = r.engine_us;
+        session_part_finish_tiles(r.tiles, r.tokens);
+        return std::move(r.tiles);
+    }
     const session_seq_state st = session_seq_state_parse(
         r.bytes.data(), r.bytes.size(), r.n_head_kv);
     session_part part = session_part_from_state(
@@ -2890,21 +2903,13 @@ session_seq_state engine::parse_own_state(const session_bytes & bytes) {
                 "the KV cache has a different number of layers than the "
                 "model; not supported");
         }
-        kv_layout_ = st.layout;
     }
     return st;
 }
 
-// Learn this engine's KV layout from any resident session, if it is not
-// known yet. A fresh engine has none; llama.cpp then checks the layout
-// when the first part is loaded into an empty slot.
-void engine::learn_kv_layout() {
-    if (kv_layout_) return;
-    for (const seq_state & seq : seqs_) {
-        if (!seq.resident_valid || !seq.done) continue;
-        parse_own_state(seq_state_bytes(seq.seq_id));
-        if (kv_layout_) return;
-    }
+std::optional<session_kv_layout> engine::kv_layout() const {
+    if (!kv_cache_) return std::nullopt;
+    return kv_cache_->layout();
 }
 
 std::string engine::layout_mismatch(const session_kv_layout & layout) const {
@@ -2917,8 +2922,12 @@ std::string engine::layout_mismatch(const session_kv_layout & layout) const {
         return "n_head_kv " + std::to_string(layout.n_head_kv) + " differs "
                "from the engine's " + std::to_string(llama_model_n_head_kv(model));
     }
-    if (layout.tile != 0) return "the engine's KV cache has no tiles";
-    if (kv_layout_ && *kv_layout_ != layout) {
+    if (!kv_cache_) return "the engine's KV cache: " + kv_cache_problem_;
+    if (layout.tile != kv_cache_->layout().tile) {
+        return kv_cache_->has_tiles() ? "the engine's KV cache is in tiles, the part isn't"
+                                      : "the engine's KV cache has no tiles";
+    }
+    if (layout != kv_cache_->layout()) {
         return "the KV layout (head dimensions, K/V types or V transposition) "
                "differs from the engine's";
     }
@@ -2965,15 +2974,19 @@ engine::range_state engine::export_range_resident(
     range_state r;
     const auto p0 = static_cast<llama_pos>(from);
     const auto p1 = static_cast<llama_pos>(to);
-    r.bytes.resize(llama_state_seq_get_size_range(ctx_, rs.seq_id, p0, p1));
-    const size_t written = llama_state_seq_get_data_range(
-        ctx_, r.bytes.data(), r.bytes.size(), rs.seq_id, p0, p1);
-    if (written == 0 || written != r.bytes.size()) {
-        throw std::runtime_error(
-            "export_range: llama_state_seq_get_data_range failed for " +
-            session_id);
+    if (kv_cache_ && kv_cache_->has_tiles()) {
+        r.tiles = kv_cache_->read(rs.seq_id, from, to);
+    } else {
+        r.bytes.resize(llama_state_seq_get_size_range(ctx_, rs.seq_id, p0, p1));
+        const size_t written = llama_state_seq_get_data_range(
+            ctx_, r.bytes.data(), r.bytes.size(), rs.seq_id, p0, p1);
+        if (written == 0 || written != r.bytes.size()) {
+            throw std::runtime_error(
+                "export_range: llama_state_seq_get_data_range failed for " +
+                session_id);
+        }
+        parse_own_state(r.bytes);  // checks it, by indexing only
     }
-    parse_own_state(r.bytes);  // indexes only; learns the KV layout
     r.session_id = session_id;
     r.tokens     = rs.resident_tokens;
     r.from       = from;
@@ -2984,7 +2997,8 @@ engine::range_state engine::export_range_resident(
     result_.session_parts_exported_count++;
     trace::event("session_range_exported seq=%d session=%s from=%u to=%u "
                  "bytes=%zu",
-                 rs.seq_id, session_id.c_str(), from, to, r.bytes.size());
+                 rs.seq_id, session_id.c_str(), from, to,
+                 r.bytes.size() + r.tiles.payload.size());
     return r;
 }
 
@@ -3010,7 +3024,6 @@ void engine::begin_import_resident(const std::string &         session_id,
         throw std::runtime_error(
             "begin_import: the part's model id differs from the engine's");
     }
-    learn_kv_layout();
     const std::string mismatch = layout_mismatch(header.layout);
     if (!mismatch.empty()) {
         throw std::runtime_error("begin_import: " + mismatch);
@@ -3071,7 +3084,6 @@ void engine::import_parts_resident(const std::string &       session_id,
               seqs_[static_cast<size_t>(slot)].resident_tokens.data(), pi.end)
         : session_tokens_hash(nullptr, 0);
     uint32_t end = pi.end;
-    learn_kv_layout();
     for (size_t i = 0; i < parts.size(); i++) {
         const session_part_header & h = parts[i].header;
         const std::string where = "import_part: part [" +
@@ -3137,27 +3149,34 @@ void engine::import_parts_resident(const std::string &       session_id,
     const int32_t seq_id = first
         ? slot : seqs_[static_cast<size_t>(slot)].seq_id;
 
+    const bool           tiles = kv_cache_->has_tiles();
     session_bytes        before;
     std::vector<uint8_t> after;
     try {
-        before = seq_state_bytes(seq_id);
-        const session_seq_state base = parse_own_state(before);
-        if (base.n_cells != pi.end) {
-            throw std::runtime_error(
-                "import_part: the KV cache does not hold the session's " +
-                std::to_string(pi.end) + " tokens");
+        if (tiles) {
+            // the sequence keeps its end if this fails
+            kv_cache_->append(seq_id, parts);
+        } else {
+            before = seq_state_bytes(seq_id);
+            const session_seq_state base = parse_own_state(before);
+            if (base.n_cells != pi.end) {
+                throw std::runtime_error(
+                    "import_part: the KV cache does not hold the session's " +
+                    std::to_string(pi.end) + " tokens");
+            }
+            after = session_seq_state_append(base, parts);
         }
-        after = session_seq_state_append(base, parts);
     } catch (...) {
         restore_evicted(victim, mem);
         restore_import_evictions(held, mem);
         throw;
     }
 
-    const size_t    read = llama_state_seq_set_data(
-        ctx_, after.data(), after.size(), seq_id);
+    const bool loaded = tiles  // append has checked it
+        || llama_state_seq_set_data(ctx_, after.data(), after.size(), seq_id)
+               == after.size();
     const llama_pos pmax = llama_memory_seq_pos_max(mem, seq_id);
-    if (read != after.size() || static_cast<size_t>(pmax + 1) != end) {
+    if (!loaded || static_cast<size_t>(pmax + 1) != end) {
         // llama.cpp refused the state; put the session back as it was.
         bool restored = true;
         if (first) {
@@ -3198,14 +3217,17 @@ void engine::import_parts_resident(const std::string &       session_id,
     }
     rs.resident_pos_max = pmax;
     rs.resident_lru     = resident_lru_next_++;
-    kv_layout_          = parts.front().header.layout;
     pi.end              = end;
     if (part_sink_) session_exports_[session_id].end = end;
     report_import_evictions(held);
     result_.session_parts_imported_count += static_cast<int32_t>(parts.size());
     trace::event("session_parts_imported seq=%d session=%s parts=%zu "
                  "n_tokens=%u bytes=%zu",
-                 seq_id, session_id.c_str(), parts.size(), end, after.size());
+                 seq_id, session_id.c_str(), parts.size(), end,
+                 std::accumulate(parts.begin(), parts.end(), size_t(0),
+                                 [](size_t n, const session_part & p) {
+                                     return n + p.payload.size();
+                                 }));
 }
 
 // Bind a freshly freed seq_id to the FIFO head of

@@ -233,6 +233,16 @@ std::vector<llama_token> session_part_tokens(const session_part & part);
 // parts that disagree on session, model or layout.
 session_part session_parts_merge(const std::vector<session_part> & parts);
 
+// For a part with tiles that is filled in place: the offset in the payload of
+// a layer's K or V, the rows of tiles of one head after the other
+size_t session_part_tiles_offset(const session_part_header & h, uint32_t layer, bool v);
+
+// Completes a part with tiles whose header has everything but prefix_hash,
+// sizes and checksums, and whose payload has the tiles: writes the token ids,
+// clears the positions from `to` on, and seals it. `tokens` are the whole
+// session's.
+void session_part_finish_tiles(session_part & part, const std::vector<llama_token> & tokens);
+
 // The first tokens of a part: [part.from, to), with the same prefix hash.
 // For a store that keeps a session as parts and gets one that starts
 // inside its last part (the session was trimmed there). Throws

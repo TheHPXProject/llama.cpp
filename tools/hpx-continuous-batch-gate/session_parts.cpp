@@ -587,6 +587,26 @@ session_part session_part_head(const session_part & part, uint32_t to) {
     return out;
 }
 
+size_t session_part_tiles_offset(const session_part_header & h, uint32_t layer, bool v) {
+    return tiles_view(h, nullptr).at(layer, v, 0, 0);
+}
+
+void session_part_finish_tiles(session_part & part, const std::vector<llama_token> & tokens) {
+    session_part_header & h = part.header;
+    if (h.layout.tile != session_tile) bad("the part has no tiles");
+    if (h.from >= h.to || h.to > tokens.size()) bad("the session doesn't have the part's range");
+    if (part.payload.size() != session_part_expected_payload(h)) bad("the payload has another size than the range");
+
+    std::vector<uint8_t> ids;
+    ids.reserve(4 * size_t(h.to - h.from));
+    for (uint32_t i = h.from; i < h.to; i++) put_u32(ids, static_cast<uint32_t>(tokens[i]));
+    std::copy(ids.begin(), ids.end(), part.payload.begin());
+
+    clear_after_the_last(part);
+    h.prefix_hash = session_tokens_hash(tokens.data(), h.from);
+    session_part_seal(part);
+}
+
 session_kv_layout session_layout_with_rows(session_kv_layout layout) {
     layout.k_type  = GGML_TYPE_F16;
     layout.v_type  = GGML_TYPE_F16;

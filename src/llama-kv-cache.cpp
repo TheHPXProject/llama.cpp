@@ -2470,6 +2470,75 @@ void llama_kv_cache::state_write_range(llama_io_write_i & io, llama_seq_id seq_i
     }
 }
 
+bool llama_kv_cache::get_layer(int32_t il, llama_kv_cache_layer & layer) const {
+    const auto it = map_layer_ids.find(il);
+    if (other || it == map_layer_ids.end()) {
+        return false;
+    }
+
+    const auto & l = layers[it->second];
+
+    layer = { l.k, l.v, v_trans };
+
+    return l.k != nullptr && l.v != nullptr;
+}
+
+int32_t llama_kv_cache::seq_stream(llama_seq_id seq_id) const {
+    // a stream for each sequence, and no window that hides cells
+    if (other || n_stream != n_seq_max || swa_type != LLAMA_SWA_TYPE_NONE || has_cell_ext()) {
+        return -1;
+    }
+
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return -1;
+    }
+
+    const uint32_t strm  = seq_to_stream[seq_id];
+    const auto &   cells = v_cells[strm];
+
+    // copies between streams and shifts of positions reach the data with the next update only
+    if (!sc_info.empty() || cells.get_has_shift()) {
+        return -1;
+    }
+
+    const uint32_t n = cells.get_used();
+    if (cells.used_max_p1() != n) {
+        return -1;
+    }
+
+    for (uint32_t i = 0; i < n; ++i) {
+        // seq_cp() within a stream lets sequences share cells
+        if (cells.pos_get(i) != (llama_pos) i || !cells.seq_has(i, seq_id) || cells.seq_count(i) != 1) {
+            return -1;
+        }
+    }
+
+    return strm;
+}
+
+bool llama_kv_cache::seq_append(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    const int32_t strm = seq_stream(seq_id);
+    if (strm < 0) {
+        return false;
+    }
+
+    auto & cells = v_cells[strm];
+
+    if (p0 < 0 || p1 <= p0 || (uint32_t) p0 != cells.get_used() || (uint32_t) p1 > cells.size()) {
+        return false;
+    }
+
+    for (uint32_t i = p0; i < (uint32_t) p1; ++i) {
+        cells.pos_set(i, i);
+        cells.seq_add(i, seq_id);
+    }
+
+    // the next tokens go into the cells after these
+    v_heads[strm] = (uint32_t) p1 < cells.size() ? p1 : 0;
+
+    return true;
+}
+
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
