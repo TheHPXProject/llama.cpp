@@ -93,11 +93,15 @@ bool do_start(int32_t os_threads, runtime_config cfg) noexcept {
         if (cfg.enable_engine_pool) {
             install_rp_callback(init_args);
         }
+        if (cfg.ignore_batch_env) {
+            // not --hpx:ignore-batch-env: an HPX without networking doesn't
+            // know that option, and wouldn't start. != since the entry isn't
+            // in HPX's default configuration: = is an error for those.
+            init_args.cfg.push_back("hpx.ignore_batch_env!=1");
+        }
         static char   program[] = "llama-hpx-engine";
-        static char   option[]  = "--hpx:ignore-batch-env";
-        static char * argv[]    = {program, option, nullptr};
-        const int     argc      = cfg.ignore_batch_env ? 2 : 1;
-        if (!hpx::start(nullptr, argc, argv, init_args)) {
+        static char * argv[]    = {program, nullptr};
+        if (!hpx::start(nullptr, /*argc=*/1, argv, init_args)) {
             fprintf(stderr,
                 "[hpx-cb-gate] hpx::start returned false\n");
             return false;
