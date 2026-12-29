@@ -40,7 +40,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -69,12 +68,7 @@ submit_request build(int32_t rid, const std::vector<llama_token> & prompt,
 
 template <typename Fut>
 bool poll_ready(Fut & f, std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (!f.is_ready()) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return true;
+    return f.wait_for(timeout) == hpx::future_status::ready;
 }
 
 std::vector<llama_token> concat(std::vector<llama_token> a,
@@ -149,7 +143,7 @@ int main(int argc, char ** argv) {
     };
 
     // the parts of each session, and how many of them were sent
-    std::mutex                                        lock;
+    hpx::spinlock                                        lock;
     std::map<std::string, std::vector<session_part>> parts;
     std::atomic<int>                                  sent{0};
     std::atomic<int>                                  evictions{0};
@@ -170,19 +164,19 @@ int main(int argc, char ** argv) {
     opts.gate_test.max_decode_iters = 1;
     opts.lib.part_sink = [&](session_part part) {
         {
-            std::lock_guard<std::mutex> l(lock);
+            std::lock_guard<hpx::spinlock> l(lock);
             parts[part.header.session_id].push_back(std::move(part));
         }
         // sent slowly, so that end_session has to wait for it
         return hpx::async([&sent] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            hpx::this_thread::sleep_for(std::chrono::milliseconds(200));
             sent.fetch_add(1);
         });
     };
     opts.lib.evict_sink = [&](std::string, bool) { evictions.fetch_add(1); };
 
     auto count = [&](const std::string & session) {
-        std::lock_guard<std::mutex> l(lock);
+        std::lock_guard<hpx::spinlock> l(lock);
         return parts[session].size();
     };
 
@@ -236,7 +230,7 @@ int main(int argc, char ** argv) {
         // count below starts from it (the parts of all sessions are
         // checked once the engine has stopped)
         for (int i = 0; i != 20000 && sent.load() == 0; ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            hpx::execution_base::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (sent.load() != 1)
             return fail("parts sent after r6: " + std::to_string(sent.load()) +
                         ", not 1");
@@ -264,7 +258,7 @@ int main(int argc, char ** argv) {
         stopped.get();
 
         const engine_result & er = e->result();
-        std::lock_guard<std::mutex> l(lock);
+        std::lock_guard<hpx::spinlock> l(lock);
         const std::vector<session_part> & a = parts["sA"];
         const std::vector<session_part> & c = parts["sC"];
         if (!parts["sB"].empty())

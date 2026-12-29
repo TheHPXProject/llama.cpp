@@ -57,7 +57,6 @@
 #include <cstring>
 #include <exception>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -118,12 +117,7 @@ void emit_pass() {
 // became ready before the deadline.
 template <typename Fut>
 bool poll_ready(Fut & f, std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (!f.is_ready()) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return true;
+    return f.wait_for(timeout) == hpx::future_status::ready;
 }
 
 }  // namespace

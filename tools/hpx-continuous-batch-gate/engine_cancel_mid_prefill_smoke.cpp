@@ -56,7 +56,6 @@
 #include <cstring>
 #include <exception>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -124,12 +123,7 @@ const char * stream_close_label(stream_close_reason r) {
 
 template <typename Fut>
 bool poll_ready(Fut & f, std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (!f.is_ready()) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return true;
+    return f.wait_for(timeout) == hpx::future_status::ready;
 }
 
 std::string vec_to_str(const std::vector<int32_t> & v) {

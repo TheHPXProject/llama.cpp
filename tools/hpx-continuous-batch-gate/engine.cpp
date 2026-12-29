@@ -29,6 +29,7 @@
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -114,6 +115,20 @@ ggml_threadpool * attach_compute_threads(llama_context * ctx) {
     ggml_threadpool * threadpool = ggml_threadpool_new(&params);
     llama_attach_threadpool(ctx, threadpool, threadpool);
     return threadpool;
+}
+
+// llama_decode, which can also throw: it plans its graphs again if the samplers
+// on the device have changed, and their memory may not be there. The engine has
+// to end with an error then, so that the requests get an answer.
+bool decode_batch(llama_context * ctx, const llama_batch & batch,
+                  std::string & error) {
+    try {
+        if (llama_decode(ctx, batch) == 0) return true;
+        error = "llama_decode failed";
+    } catch (const std::exception & e) {
+        error = std::string("llama_decode failed: ") + e.what();
+    }
+    return false;
 }
 
 using namespace token_hash;
@@ -431,6 +446,7 @@ engine::engine(engine_options opts)
       seqs_(budgets_.size()
             + static_cast<size_t>(std::max<int32_t>(
                 opts.lib.initial_idle_slots, 0))),
+      max_guessed_tokens_(opts.lib.max_guessed_tokens),
       n_seq_max_(opts.lib.n_seq_max),
       max_active_(opts.lib.max_active),
       waiting_queue_(opts.preload.waiting_queue),
@@ -449,6 +465,22 @@ engine::engine(engine_options opts)
     if (opts.lib.ctx == nullptr) {
         throw std::invalid_argument(
             "engine_options::lib.ctx must be non-null");
+    }
+    try {
+        kv_cache_.emplace(ctx_);
+    } catch (const std::exception & ex) {
+        kv_cache_problem_ = ex.what();  // only session parts need it
+    }
+    if (max_guessed_tokens_ < 0) {
+        throw std::invalid_argument(
+            "engine_options::lib.max_guessed_tokens must not be negative");
+    }
+    if (const llama_model * const model = llama_get_model(opts.lib.ctx);
+        max_guessed_tokens_ != 0 &&
+        (llama_model_is_recurrent(model) || llama_model_is_hybrid(model))) {
+        throw std::invalid_argument(
+            "engine_options::lib.max_guessed_tokens needs a model whose cache "
+            "can drop its last tokens");
     }
     // a unified cache gives each sequence the whole context
     if (llama_n_ctx_seq(opts.lib.ctx) == llama_n_ctx(opts.lib.ctx)) {
@@ -542,6 +574,19 @@ engine::engine(engine_options opts)
         seqs_[s].decode_budget = 0;
         seqs_[s].done          = true;
         free_idle_.push_back(static_cast<int32_t>(s));
+    }
+    // All idle sequences at once, so that llama.cpp plans its graphs only
+    // once. The preloaded requests need their logits: with those, the first
+    // sequence only tells whether the context fits.
+    if (opts.lib.sample_on_device && !seqs_.empty()) {
+        device_samplers_.emplace(
+            ctx_, static_cast<uint32_t>(1 + max_guessed_tokens_));
+        bool on_device = device_samplers_->add(0);
+        if (!budgets_.empty()) device_samplers_->remove(0);
+        for (size_t s = budgets_.size(); on_device && s < seqs_.size(); s++) {
+            on_device = device_samplers_->add(static_cast<int32_t>(s));
+        }
+        if (!on_device) device_samplers_.reset();
     }
     // Cancel Slice 2: propagate the deterministic plan into
     // seq_state. Out-of-range seq_ids are silently skipped here
@@ -984,6 +1029,13 @@ void engine::wait_for_parts() {
 }
 
 session_part engine::build_part(range_state r) {
+    if (r.tiles.header.layout.tile != 0) {
+        r.tiles.header.session_id = std::move(r.session_id);
+        r.tiles.header.model_id   = r.model_id;
+        r.tiles.engine_us         = r.engine_us;
+        session_part_finish_tiles(r.tiles, r.tokens);
+        return std::move(r.tiles);
+    }
     const session_seq_state st = session_seq_state_parse(
         r.bytes.data(), r.bytes.size(), r.n_head_kv);
     session_part part = session_part_from_state(
@@ -1429,6 +1481,8 @@ bool engine::finalize_and_fulfill(seq_state & seq, int32_t iter,
             "kv_cleared seq=%d pos_max_at_clear=%d cross_talk_ok=1",
             seq.seq_id, seq.pos_max_at_clear);
     }
+
+    if (!seq.text.empty()) guesser_.remember(seq.generated_tokens);
 
     // Streaming Slice 8: close the per-seq token stream with
     // reason=completed before fulfilling the request_result promise.
@@ -2827,8 +2881,8 @@ bool engine::session_exists_here(const std::string & session_id) const {
     return false;
 }
 
-std::vector<uint8_t> engine::seq_state_bytes(int32_t seq_id) {
-    std::vector<uint8_t> bytes(llama_state_seq_get_size(ctx_, seq_id));
+session_bytes engine::seq_state_bytes(int32_t seq_id) {
+    session_bytes bytes(llama_state_seq_get_size(ctx_, seq_id));
     const size_t written = llama_state_seq_get_data(
         ctx_, bytes.data(), bytes.size(), seq_id);
     if (written == 0 || written != bytes.size()) {
@@ -2838,7 +2892,7 @@ std::vector<uint8_t> engine::seq_state_bytes(int32_t seq_id) {
     return bytes;
 }
 
-session_seq_state engine::parse_own_state(const std::vector<uint8_t> & bytes) {
+session_seq_state engine::parse_own_state(const session_bytes & bytes) {
     const llama_model * model = llama_get_model(ctx_);
     session_seq_state st = session_seq_state_parse(
         bytes.data(), bytes.size(),
@@ -2849,21 +2903,13 @@ session_seq_state engine::parse_own_state(const std::vector<uint8_t> & bytes) {
                 "the KV cache has a different number of layers than the "
                 "model; not supported");
         }
-        kv_layout_ = st.layout;
     }
     return st;
 }
 
-// Learn this engine's KV layout from any resident session, if it is not
-// known yet. A fresh engine has none; llama.cpp then checks the layout
-// when the first part is loaded into an empty slot.
-void engine::learn_kv_layout() {
-    if (kv_layout_) return;
-    for (const seq_state & seq : seqs_) {
-        if (!seq.resident_valid || !seq.done) continue;
-        parse_own_state(seq_state_bytes(seq.seq_id));
-        if (kv_layout_) return;
-    }
+std::optional<session_kv_layout> engine::kv_layout() const {
+    if (!kv_cache_) return std::nullopt;
+    return kv_cache_->layout();
 }
 
 std::string engine::layout_mismatch(const session_kv_layout & layout) const {
@@ -2876,7 +2922,12 @@ std::string engine::layout_mismatch(const session_kv_layout & layout) const {
         return "n_head_kv " + std::to_string(layout.n_head_kv) + " differs "
                "from the engine's " + std::to_string(llama_model_n_head_kv(model));
     }
-    if (kv_layout_ && *kv_layout_ != layout) {
+    if (!kv_cache_) return "the engine's KV cache: " + kv_cache_problem_;
+    if (layout.tile != kv_cache_->layout().tile) {
+        return kv_cache_->has_tiles() ? "the engine's KV cache is in tiles, the part isn't"
+                                      : "the engine's KV cache has no tiles";
+    }
+    if (layout != kv_cache_->layout()) {
         return "the KV layout (head dimensions, K/V types or V transposition) "
                "differs from the engine's";
     }
@@ -2923,15 +2974,19 @@ engine::range_state engine::export_range_resident(
     range_state r;
     const auto p0 = static_cast<llama_pos>(from);
     const auto p1 = static_cast<llama_pos>(to);
-    r.bytes.resize(llama_state_seq_get_size_range(ctx_, rs.seq_id, p0, p1));
-    const size_t written = llama_state_seq_get_data_range(
-        ctx_, r.bytes.data(), r.bytes.size(), rs.seq_id, p0, p1);
-    if (written == 0 || written != r.bytes.size()) {
-        throw std::runtime_error(
-            "export_range: llama_state_seq_get_data_range failed for " +
-            session_id);
+    if (kv_cache_ && kv_cache_->has_tiles()) {
+        r.tiles = kv_cache_->read(rs.seq_id, from, to);
+    } else {
+        r.bytes.resize(llama_state_seq_get_size_range(ctx_, rs.seq_id, p0, p1));
+        const size_t written = llama_state_seq_get_data_range(
+            ctx_, r.bytes.data(), r.bytes.size(), rs.seq_id, p0, p1);
+        if (written == 0 || written != r.bytes.size()) {
+            throw std::runtime_error(
+                "export_range: llama_state_seq_get_data_range failed for " +
+                session_id);
+        }
+        parse_own_state(r.bytes);  // checks it, by indexing only
     }
-    parse_own_state(r.bytes);  // indexes only; learns the KV layout
     r.session_id = session_id;
     r.tokens     = rs.resident_tokens;
     r.from       = from;
@@ -2942,7 +2997,8 @@ engine::range_state engine::export_range_resident(
     result_.session_parts_exported_count++;
     trace::event("session_range_exported seq=%d session=%s from=%u to=%u "
                  "bytes=%zu",
-                 rs.seq_id, session_id.c_str(), from, to, r.bytes.size());
+                 rs.seq_id, session_id.c_str(), from, to,
+                 r.bytes.size() + r.tiles.payload.size());
     return r;
 }
 
@@ -2968,7 +3024,6 @@ void engine::begin_import_resident(const std::string &         session_id,
         throw std::runtime_error(
             "begin_import: the part's model id differs from the engine's");
     }
-    learn_kv_layout();
     const std::string mismatch = layout_mismatch(header.layout);
     if (!mismatch.empty()) {
         throw std::runtime_error("begin_import: " + mismatch);
@@ -3029,7 +3084,6 @@ void engine::import_parts_resident(const std::string &       session_id,
               seqs_[static_cast<size_t>(slot)].resident_tokens.data(), pi.end)
         : session_tokens_hash(nullptr, 0);
     uint32_t end = pi.end;
-    learn_kv_layout();
     for (size_t i = 0; i < parts.size(); i++) {
         const session_part_header & h = parts[i].header;
         const std::string where = "import_part: part [" +
@@ -3095,27 +3149,34 @@ void engine::import_parts_resident(const std::string &       session_id,
     const int32_t seq_id = first
         ? slot : seqs_[static_cast<size_t>(slot)].seq_id;
 
-    std::vector<uint8_t> before;
+    const bool           tiles = kv_cache_->has_tiles();
+    session_bytes        before;
     std::vector<uint8_t> after;
     try {
-        before = seq_state_bytes(seq_id);
-        const session_seq_state base = parse_own_state(before);
-        if (base.n_cells != pi.end) {
-            throw std::runtime_error(
-                "import_part: the KV cache does not hold the session's " +
-                std::to_string(pi.end) + " tokens");
+        if (tiles) {
+            // the sequence keeps its end if this fails
+            kv_cache_->append(seq_id, parts);
+        } else {
+            before = seq_state_bytes(seq_id);
+            const session_seq_state base = parse_own_state(before);
+            if (base.n_cells != pi.end) {
+                throw std::runtime_error(
+                    "import_part: the KV cache does not hold the session's " +
+                    std::to_string(pi.end) + " tokens");
+            }
+            after = session_seq_state_append(base, parts);
         }
-        after = session_seq_state_append(base, parts);
     } catch (...) {
         restore_evicted(victim, mem);
         restore_import_evictions(held, mem);
         throw;
     }
 
-    const size_t    read = llama_state_seq_set_data(
-        ctx_, after.data(), after.size(), seq_id);
+    const bool loaded = tiles  // append has checked it
+        || llama_state_seq_set_data(ctx_, after.data(), after.size(), seq_id)
+               == after.size();
     const llama_pos pmax = llama_memory_seq_pos_max(mem, seq_id);
-    if (read != after.size() || static_cast<size_t>(pmax + 1) != end) {
+    if (!loaded || static_cast<size_t>(pmax + 1) != end) {
         // llama.cpp refused the state; put the session back as it was.
         bool restored = true;
         if (first) {
@@ -3156,14 +3217,17 @@ void engine::import_parts_resident(const std::string &       session_id,
     }
     rs.resident_pos_max = pmax;
     rs.resident_lru     = resident_lru_next_++;
-    kv_layout_          = parts.front().header.layout;
     pi.end              = end;
     if (part_sink_) session_exports_[session_id].end = end;
     report_import_evictions(held);
     result_.session_parts_imported_count += static_cast<int32_t>(parts.size());
     trace::event("session_parts_imported seq=%d session=%s parts=%zu "
                  "n_tokens=%u bytes=%zu",
-                 seq_id, session_id.c_str(), parts.size(), end, after.size());
+                 seq_id, session_id.c_str(), parts.size(), end,
+                 std::accumulate(parts.begin(), parts.end(), size_t(0),
+                                 [](size_t n, const session_part & p) {
+                                     return n + p.payload.size();
+                                 }));
 }
 
 // Bind a freshly freed seq_id to the FIFO head of
@@ -3281,6 +3345,9 @@ bool engine::admit_one(int32_t              reuse_seq,
     // prompt is still a copy of the shared prompt source, so the
     // resulting prefill rows are byte-identical to M1b / M0.
     rseq.prompt_tokens          = std::move(w.prompt_tokens);
+    rseq.guesses.clear();
+    rseq.text.clear();
+    if (max_guessed_tokens_ != 0) rseq.text = rseq.prompt_tokens;
     // M6a: move the waiter's sampling_config into the bound slot.
     // Symmetric with the prompt_tokens hand-off; both are per-request
     // inputs fixed at admission.
@@ -3339,6 +3406,15 @@ bool engine::admit_one(int32_t              reuse_seq,
             return false;
         }
         rseq.sampler_chain = std::move(chain);
+    }
+    // A sequence keeps its sampler on the device between its requests. The
+    // sampler has to go for a request that needs the logits.
+    if (device_samplers_) {
+        if (rseq.sampler_chain) {
+            device_samplers_->remove(rseq.seq_id);
+        } else {
+            device_samplers_->add(rseq.seq_id);
+        }
     }
     rseq.cancel_observed             = false;
     rseq.cancel_observed_iter        = -1;
@@ -3857,7 +3933,58 @@ int32_t engine::iter_build_batch(int32_t iter, llama_batch & batch,
             }
         }
     }
+    if (max_guessed_tokens_ != 0) add_guesses(batch, active_idx);
     return batch.n_tokens;
+}
+
+// After the rows that the requests need, so that guesses can't take their room.
+// They count as decode rows, but have no decode_row trace events.
+void engine::add_guesses(llama_batch & batch,
+                         const std::vector<int32_t> & active_idx) {
+    const int32_t capacity = std::min(
+        batch_capacity_, static_cast<int32_t>(llama_n_batch(ctx_)));
+    const int32_t n_ctx_seq = static_cast<int32_t>(llama_n_ctx_seq(ctx_));
+    for (const int32_t s : active_idx) {
+        seq_state & seq = seqs_[s];
+        if (!seq.prefill_complete || seq.text.empty()) continue;
+
+        // the step gives one token more than there are right guesses
+        const int32_t room = std::min({
+            max_guessed_tokens_,
+            capacity - batch.n_tokens,
+            seq.decode_budget - seq.n_decoded - 1,
+            n_ctx_seq - seq.pos_next,
+        });
+        if (room <= 0) continue;
+
+        seq.guesses   = guesser_.guess(seq.text, static_cast<size_t>(room));
+        seq.i_guesses = batch.n_tokens;
+        for (size_t g = 0; g != seq.guesses.size(); ++g) {
+            batch_add(batch, seq.guesses[g],
+                             /*pos=*/seq.pos_next + static_cast<int32_t>(g),
+                             /*seq_ids=*/{seq.seq_id},
+                             /*logits=*/true);
+        }
+        result_.guessed_tokens += static_cast<int64_t>(seq.guesses.size());
+        if (diag_enabled()) {
+            result_.metrics.cur_iter_diag.decode_rows +=
+                static_cast<int32_t>(seq.guesses.size());
+        }
+    }
+}
+
+bool engine::settle_guesses(seq_state & seq, std::size_t right,
+                            llama_memory_t mem) {
+    const bool all_right = right == seq.guesses.size();
+    seq.guesses.clear();
+    seq.pos_next += static_cast<int32_t>(right);
+    result_.guessed_right_tokens += static_cast<int64_t>(right);
+    if (!all_right &&
+        !llama_memory_seq_rm(mem, seq.seq_id, seq.pos_next, /*p1=*/-1)) {
+        result_.error = "the cache can't drop wrong guesses";
+        return false;
+    }
+    return true;
 }
 
 // N3.0 P10: per-iter decode site. Records the per-iter
@@ -3910,9 +4037,9 @@ bool engine::iter_run_decode(llama_batch & batch,
 
     std::chrono::steady_clock::time_point decode_t0;
     if (diag_enabled()) decode_t0 = std::chrono::steady_clock::now();
-    if (llama_decode(ctx_, batch) != 0) {
+    if (std::string error; !decode_batch(ctx_, batch, error)) {
         result_.decode_failures++;
-        result_.error = "llama_decode failed during decode loop";
+        result_.error = error + " during decode loop";
         return false;
     }
     llama_synchronize(ctx_);
@@ -3922,6 +4049,35 @@ bool engine::iter_run_decode(llama_batch & batch,
         result_.metrics.llama_decode_wall_us_per_iter.back() =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 t1 - decode_t0).count();
+    }
+    return true;
+}
+
+// M6b: select the next token via per-seq sampler chain when stochastic,
+// otherwise via the bit-identical greedy argmax path. On greedy slots,
+// `seq.sampler_chain` is null and the path is byte-identical to the pre-M6b
+// argmax. `llama_sampler_sample` internally calls `llama_sampler_accept`; do
+// NOT call accept separately or the dist RNG double-advances and breaks
+// same-seed reproducibility.
+bool engine::pick_token(seq_state & seq, int32_t i_batch,
+                        llama_token & token) {
+    if (seq.sampler_chain) {
+        token = llama_sampler_sample(seq.sampler_chain.get(), ctx_, i_batch);
+    } else if (device_samplers_ && device_samplers_->has(seq.seq_id)) {
+        token = llama_get_sampled_token_ith(ctx_, i_batch);
+        if (token == LLAMA_TOKEN_NULL) {
+            result_.error = "the device picked no token during decode";
+            return false;
+        }
+        result_.device_sampled_tokens++;
+    } else {
+        const float * logits = llama_get_logits_ith(ctx_, i_batch);
+        if (logits == nullptr) {
+            result_.error =
+                "llama_get_logits_ith returned null during decode";
+            return false;
+        }
+        token = argmax(logits, n_vocab_);
     }
     return true;
 }
@@ -3948,73 +4104,69 @@ bool engine::iter_sample_and_finalize(
         // whole-prompt path; once prefill_complete is true the seq is
         // sampled exactly once per iter as before.
         if (!seq.prefill_complete) continue;
-        // M6b: select the next token via per-seq sampler chain
-        // when stochastic, otherwise fall through to the
-        // bit-identical greedy argmax path. This is the site
-        // where stochastic requests actually pick tokens in M6b
-        // (the post-prefill site stays greedy because preloaded
-        // actives carry no sampling_config). On greedy slots,
-        // `seq.sampler_chain` is null and the path is byte-
-        // identical to the pre-M6b argmax. `llama_sampler_sample`
-        // internally calls `llama_sampler_accept`; do NOT call
-        // accept separately or the dist RNG double-advances and
-        // breaks same-seed reproducibility.
-        llama_token next_id;
-        if (seq.sampler_chain) {
-            next_id = llama_sampler_sample(
-                seq.sampler_chain.get(), ctx_, seq.i_batch);
-        } else {
-            const float * logits = llama_get_logits_ith(ctx_, seq.i_batch);
-            if (logits == nullptr) {
-                result_.error =
-                    "llama_get_logits_ith returned null during decode";
+        // The first row is that of the last token (or of the prompt's end),
+        // the others are those of the guesses: each is used only if its guess
+        // is the token picked before it.
+        for (size_t row = 0;; ++row) {
+            llama_token next_id;
+            if (!pick_token(seq,
+                            row == 0 ? seq.i_batch
+                                     : seq.i_guesses + static_cast<int32_t>(row) - 1,
+                            next_id)) {
                 return false;
             }
-            next_id = argmax(logits, n_vocab_);
-        }
-        // Live Admission Slice 4 / Slice C: capture the admitted-
-        // prefill-argmax predicate BEFORE n_decoded changes, so the
-        // event fires exactly once per admitted request (at the
-        // post-decode argmax of the iter in which its prefill
-        // completed and the first token is sampled). With chunked
-        // prefill that iter may be LATER than the admission iter, so
-        // the predicate is keyed on prefill having just finished
-        // (n_decoded == 0, and the skip above guarantees
-        // prefill_complete) rather than admitted_at_iter == iter. For
-        // B=0 the first sample is in the admission iter where
-        // admitted_at_iter == iter also held, so this selects the same
-        // single event. Mirrors the seq_prefilled placement (before
-        // the EOG check).
-        const bool is_admitted_prefill_argmax =
-            seq.admission_src != admission_source::none
-         && seq.n_decoded == 0;
-        if (is_admitted_prefill_argmax) {
-            trace::event(
-                "admitted_prefilled request=%d seq_id=%d "
-                "first_token=%d admission_source=%s",
-                seq.request_id, seq.seq_id,
-                static_cast<int>(next_id),
-                admission_source_name(seq.admission_src));
-            result_.admitted_prefill_events++;
-        }
-        if (llama_vocab_is_eog(vocab_, next_id)) {
-            if (!finalize_and_fulfill(seq, iter, mem)) {
+            // Live Admission Slice 4 / Slice C: capture the admitted-
+            // prefill-argmax predicate BEFORE n_decoded changes, so the
+            // event fires exactly once per admitted request (at the
+            // post-decode argmax of the iter in which its prefill
+            // completed and the first token is sampled). With chunked
+            // prefill that iter may be LATER than the admission iter, so
+            // the predicate is keyed on prefill having just finished
+            // (n_decoded == 0, and the skip above guarantees
+            // prefill_complete) rather than admitted_at_iter == iter. For
+            // B=0 the first sample is in the admission iter where
+            // admitted_at_iter == iter also held, so this selects the same
+            // single event. Mirrors the seq_prefilled placement (before
+            // the EOG check).
+            const bool is_admitted_prefill_argmax =
+                seq.admission_src != admission_source::none
+             && seq.n_decoded == 0;
+            if (is_admitted_prefill_argmax) {
+                trace::event(
+                    "admitted_prefilled request=%d seq_id=%d "
+                    "first_token=%d admission_source=%s",
+                    seq.request_id, seq.seq_id,
+                    static_cast<int>(next_id),
+                    admission_source_name(seq.admission_src));
+                result_.admitted_prefill_events++;
+            }
+            if (llama_vocab_is_eog(vocab_, next_id)) {
+                if (!settle_guesses(seq, row, mem) ||
+                    !finalize_and_fulfill(seq, iter, mem)) {
+                    return false;
+                }
+                break;
+            }
+            // Streaming Slice 8: publish the same int32 fed to the
+            // hash BEFORE n_decoded mutates.
+            publish_token(seq, static_cast<int32_t>(next_id));
+            seq.generated_tokens.push_back(next_id);
+            seq.hash_state = fold_token_hash(seq.hash_state,
+                                             static_cast<int32_t>(next_id));
+            seq.n_decoded++;
+            seq.last_token = next_id;
+            if (!seq.text.empty()) seq.text.push_back(next_id);
+
+            const bool finished = seq.n_decoded >= seq.decode_budget;
+            if (!finished && row != seq.guesses.size() &&
+                seq.guesses[row] == next_id) {
+                continue;
+            }
+            if (!settle_guesses(seq, row, mem) ||
+                (finished && !finalize_and_fulfill(seq, iter, mem))) {
                 return false;
             }
-            continue;
-        }
-        // Streaming Slice 8: publish the same int32 fed to the
-        // hash BEFORE n_decoded mutates.
-        publish_token(seq, static_cast<int32_t>(next_id));
-        seq.generated_tokens.push_back(next_id);
-        seq.hash_state = fold_token_hash(seq.hash_state,
-                                         static_cast<int32_t>(next_id));
-        seq.n_decoded++;
-        seq.last_token = next_id;
-        if (seq.n_decoded >= seq.decode_budget) {
-            if (!finalize_and_fulfill(seq, iter, mem)) {
-                return false;
-            }
+            break;
         }
     }
     return true;
@@ -4068,6 +4220,9 @@ void engine::run_body() {
     result_.cancelled_count    = 0;
     result_.residual_kv_ok     = false;
     result_.residual_kv_error.clear();
+    result_.device_sampled_tokens            = 0;
+    result_.guessed_tokens                   = 0;
+    result_.guessed_right_tokens             = 0;
     result_.queued_count                     = 0;
     result_.waiting_queue_size_at_engine_end = 0;
     result_.admitted_count                   = 0;
@@ -4214,6 +4369,11 @@ void engine::run_body() {
     // never enters the else branch and behavior is byte-identical.
     for (size_t s = 0; s < seqs_.size(); s++) {
         seq_state & seq = seqs_[s];
+        // a preloaded request needs its logits, also if a request of an
+        // earlier run was sampled on the device in its sequence
+        if (device_samplers_ && s < budgets_.size()) {
+            device_samplers_->remove(static_cast<int32_t>(s));
+        }
         seq.n_decoded         = 0;
         seq.pos_next          = 0;
         // Slice B: reset prefill progress for the new repeat. With the
@@ -4229,6 +4389,8 @@ void engine::run_body() {
         seq.promise_fulfilled = false;
         seq.hash_state        = k_token_hash_init;
         seq.generated_tokens.clear();
+        seq.text.clear();
+        seq.guesses.clear();
         seq.admitted_at_iter     = -1;
         seq.previous_request_id  = -1;
         seq.admission_src        = admission_source::none;
@@ -4342,9 +4504,9 @@ void engine::run_body() {
         result_.metrics.rows_per_batch.push_back(batch.n_tokens);
         result_.decode_calls++;
         result_.metrics.decode_calls = result_.decode_calls;
-        if (llama_decode(ctx_, batch) != 0) {
+        if (std::string error; !decode_batch(ctx_, batch, error)) {
             result_.decode_failures++;
-            result_.error = "llama_decode failed during prefill";
+            result_.error = error + " during prefill";
             llama_batch_free(batch);
             finalize_wall_ms();
             return;

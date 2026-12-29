@@ -366,6 +366,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool only_listed;     // llama_model_init_from_user: the metadata lists all tensors of the model, create only these and check their shapes
     };
 
     struct llama_sampler_seq_config {
@@ -987,6 +988,35 @@ extern "C" {
     // ranges can be appended to one another. False for MLA caches (no V rows) and for caches that keep an extra
     // record per cell (several positions per token, per-layer embeddings)
     LLAMA_API bool llama_state_seq_ranges_appendable(const struct llama_model * model);
+
+    // Direct access to the KV cache, for a caller that copies a sequence in the format of the device
+
+    // The tensors of a layer, [n_embd_k_gqa or n_embd_v_gqa, cells, streams]
+    struct llama_kv_cache_layer {
+        struct ggml_tensor * k;
+        struct ggml_tensor * v;
+        bool                 v_trans;  // V is stored transposed
+    };
+
+    // false if the memory of the context is not a single plain KV cache, or has no K and V for this layer
+    LLAMA_API bool llama_kv_cache_get_layer(
+            struct llama_context * ctx,
+                         int32_t   il,
+     struct llama_kv_cache_layer * layer);
+
+    // The stream of a sequence that has it for itself and has its positions 0, 1, ... in the cells 0, 1, ...
+    // (also if it is empty), -1 if that is not so
+    LLAMA_API int32_t llama_kv_cache_seq_stream(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id);
+
+    // Append the positions [p0, p1) to such a sequence, in the cells p0 to p1 - 1, which the caller has written
+    // p0 has to be the end of the sequence. Returns false, and changes nothing, if that is not possible
+    LLAMA_API bool llama_kv_cache_seq_append(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   p0,
+                       llama_pos   p1);
 
     //
     // Decoding

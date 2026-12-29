@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "session_parts.h"
 #include "token_hash.h"
 
 #include "llama.h"
@@ -332,6 +333,13 @@ struct request_result {
 struct seq_state {
     uint64_t                 hash_state                   = token_hash::k_token_hash_init;
     std::vector<llama_token> generated_tokens;
+    // With library_options::max_guessed_tokens: the prompt and the tokens
+    // generated so far, to look up guesses in (empty for a request without
+    // guesses), the guesses in the current batch, and the batch index of the
+    // first of them.
+    std::vector<llama_token> text;
+    std::vector<llama_token> guesses;
+    int32_t                  i_guesses                    = -1;
     // B1 Slice 1: exact-session identity of the request currently bound
     // to this slot, copied from `waiting_request::session_id` by
     // `admit_one`. Empty means no session. Reset on every rebind so a
@@ -639,7 +647,7 @@ struct submit_request {
 struct session_snapshot {
     std::string              session_id;
     std::vector<llama_token> tokens;
-    std::vector<uint8_t>     kv;
+    session_bytes            kv;
     // Time the exporting engine's task spent on this snapshot.
     int64_t                  engine_us = 0;
 };
@@ -902,6 +910,15 @@ struct engine_result {
     int32_t        lcp_reuse_admitted_count              = 0;
     int64_t        lcp_reuse_matched_tokens              = 0;
     int64_t        lcp_reuse_trimmed_tokens              = 0;
+    // Tokens picked by the device that computed the logits
+    // (library_options::sample_on_device), end-of-generation tokens
+    // included. 0 without that option.
+    int64_t        device_sampled_tokens                 = 0;
+    // Guesses the model has checked (library_options::max_guessed_tokens),
+    // and those of them that were right: each saved a step. 0 without that
+    // option.
+    int64_t        guessed_tokens                        = 0;
+    int64_t        guessed_right_tokens                  = 0;
     // Live Admission Slice 4: structural counter incremented next to
     // the admitted_prefilled trace site (unconditionally, regardless
     // of trace gating). Main asserts admitted_prefill_events ==
