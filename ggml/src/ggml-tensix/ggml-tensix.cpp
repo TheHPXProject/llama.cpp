@@ -421,8 +421,8 @@ namespace {
 
     ggml_backend_dev_t reg_get_device(ggml_backend_reg_t reg, size_t index);
 
-    // The tiles of a KV cache, see ggml-tensix.h. A tensor of another backend
-    // has none.
+    // The tiles of a KV cache and of weights, see ggml-tensix.h. A tensor of
+    // another backend has none.
     bool is_ours(ggml_tensor const* t)
     {
         return t->buffer != nullptr && t->buffer->iface.set_tensor == buffer_set_tensor;
@@ -433,33 +433,52 @@ namespace {
     }
     // Calls f with the engine; an exception mustn't get into a C interface
     template <typename F>
-    bool copy_cache_tiles(ggml_tensor const* cache, char const* what, F&& f)
+    bool copy_tiles(ggml_tensor const* t, char const* what, F&& f)
     {
         try
         {
-            if (!is_ours(cache))
-                throw std::runtime_error(std::string(cache->name) + " isn't in the memory of this backend");
+            if (!is_ours(t))
+                throw std::runtime_error(std::string(t->name) + " isn't in the memory of this backend");
             stopwatch const watch;
-            f(engine_of(cache->buffer));
+            f(engine_of(t->buffer));
             if (log_times())
-                GGML_LOG_DEBUG("ggml-tensix: %s tiles in %.3f ms (%s)\n", what, watch.ms(), cache->name);
+                GGML_LOG_DEBUG("ggml-tensix: %s tiles in %.3f ms (%s)\n", what, watch.ms(), t->name);
             return true;
         }
         catch (std::exception const& e)
         {
-            GGML_LOG_ERROR("ggml-tensix: the cache's tiles: %s\n", e.what());
+            GGML_LOG_ERROR("ggml-tensix: copying tiles: %s\n", e.what());
             return false;
         }
     }
     bool get_cache_tiles(ggml_tensor const* cache, size_t stream, size_t first, size_t cells, void* data)
     {
-        return copy_cache_tiles(cache, "read",
+        return copy_tiles(cache, "read",
             [&](ggml_tensix::engine& e) { e.read_cache_tiles(cache, stream, first, cells, data); });
     }
     bool set_cache_tiles(ggml_tensor const* cache, size_t stream, size_t first, size_t cells, void const* data)
     {
-        return copy_cache_tiles(cache, "wrote",
+        return copy_tiles(cache, "wrote",
             [&](ggml_tensix::engine& e) { e.write_cache_tiles(cache, stream, first, cells, data); });
+    }
+
+    size_t weight_tiles_size(ggml_tensor const* weight, size_t* page_size)
+    {
+        auto const size = is_ours(weight) ? engine_of(weight->buffer).weight_tiles_size(weight) :
+                                            ggml_tensix::engine::tiles_size{};
+        if (page_size != nullptr)
+            *page_size = size.page;
+        return size.all;
+    }
+    bool get_weight_tiles(ggml_tensor const* weight, size_t offset, size_t size, void* data)
+    {
+        return copy_tiles(
+            weight, "read", [&](ggml_tensix::engine& e) { e.read_weight_tiles(weight, offset, size, data); });
+    }
+    bool set_weight_tiles(ggml_tensor const* weight, size_t offset, size_t size, void const* data)
+    {
+        return copy_tiles(
+            weight, "wrote", [&](ggml_tensix::engine& e) { e.write_weight_tiles(weight, offset, size, data); });
     }
 
     void* reg_get_proc_address(ggml_backend_reg_t, char const* name)
@@ -475,6 +494,16 @@ namespace {
             return reinterpret_cast<void*>(get);
         if (std::strcmp(name, "ggml_backend_tensix_set_cache_tiles") == 0)
             return reinterpret_cast<void*>(set);
+
+        static ggml_backend_tensix_weight_tiles_size_t const weight_size = weight_tiles_size;
+        static ggml_backend_tensix_get_weight_tiles_t const get_weight = get_weight_tiles;
+        static ggml_backend_tensix_set_weight_tiles_t const set_weight = set_weight_tiles;
+        if (std::strcmp(name, "ggml_backend_tensix_weight_tiles_size") == 0)
+            return reinterpret_cast<void*>(weight_size);
+        if (std::strcmp(name, "ggml_backend_tensix_get_weight_tiles") == 0)
+            return reinterpret_cast<void*>(get_weight);
+        if (std::strcmp(name, "ggml_backend_tensix_set_weight_tiles") == 0)
+            return reinterpret_cast<void*>(set_weight);
         return nullptr;
     }
 

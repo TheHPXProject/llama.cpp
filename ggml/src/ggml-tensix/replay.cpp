@@ -425,6 +425,32 @@ namespace ggml_tensix {
                     t, stream, first, cells, static_cast<std::uint16_t*>(const_cast<void*>(from)), true);
             }
 
+            // As write_weights and write_activations (a vector) leave them
+            tiles_size weight_tiles_size(ggml_tensor const* t) const override
+            {
+                if (t->view_src != nullptr)
+                    return {};
+                kind const k = layout_of(t);
+                if (k == kind::weights)
+                    return {tiles_of(t) * layout::bfp8_tile_bytes, layout::bfp8_tile_bytes};
+                if (k == kind::activations && ggml_n_dims(t) == 1)
+                {
+                    std::size_t const tiles = activation_shape(t)->cols / layout::tile;
+                    return {tiles * layout::bf16_tile_bytes, layout::bf16_tile_bytes};
+                }
+                return {};
+            }
+            void read_weight_tiles(ggml_tensor const* t, std::size_t offset, std::size_t size, void* to) const override
+            {
+                const_cast<replay_engine*>(this)->transfer_weight(
+                    t, offset, size, static_cast<std::uint8_t*>(to), false);
+            }
+            void write_weight_tiles(
+                ggml_tensor const* t, std::size_t offset, std::size_t size, void const* from) override
+            {
+                transfer_weight(t, offset, size, static_cast<std::uint8_t*>(const_cast<void*>(from)), true);
+            }
+
             void read_tensor(ggml_tensor const* t, void* to, std::size_t offset,
                 std::size_t size) const override
             {
@@ -775,7 +801,12 @@ namespace ggml_tensix {
                     if (write)
                         memory.write(b.noc_x, b.noc_y, address, run.data(), length);
                 }
-                written_ = written_ || write;
+                // What was written has to arrive before the commands of a later
+                // replay. That fence has to be here: it waits for the writes of
+                // its own core only, and an HPX thread may be on another one
+                // when it replays
+                if (write)
+                    memory.fence();
             }
 
             // Where a tensor (its root) or one of the engine's own is, as an
@@ -989,6 +1020,23 @@ namespace ggml_tensix {
                             row_bytes, tiles.data() + r * row_bytes, true);
                     }
                 }
+            }
+
+            // A weight's tiles as they are, whole pages
+            void transfer_weight(
+                ggml_tensor const* t, std::size_t offset, std::size_t size, std::uint8_t* host, bool write)
+            {
+                tiles_size const tiles = weight_tiles_size(t);
+                if (tiles.all == 0)
+                    throw std::runtime_error(std::string(t->name) + " is no weight in tiles");
+                if (offset % tiles.page != 0 || size % tiles.page != 0 || offset > tiles.all ||
+                    size > tiles.all - offset)
+                {
+                    throw std::runtime_error(std::to_string(size) + " bytes from " + std::to_string(offset) +
+                        " on aren't whole tiles of " + t->name + ", which has " + std::to_string(tiles.all) +
+                        " bytes in tiles of " + std::to_string(tiles.page));
+                }
+                transfer(bank_address_of_root(t), tiles.page, offset, size, host, write);
             }
 
             // And back, in ggml's type, in the same blocks: only for products
@@ -1253,11 +1301,6 @@ namespace ggml_tensix {
                 }
                 if (broken_)
                     throw std::runtime_error(broken_message);
-                if (written_)
-                {    // what was written directly arrives before the commands
-                    chip_->memory().fence();
-                    written_ = false;
-                }
                 pending_ = true;    // from here on, so that a failure halfway counts
                 if (!patch.tensor_args.empty() || !patch.runtime_args.empty())
                 {
@@ -2005,7 +2048,6 @@ namespace ggml_tensix {
             std::size_t banks_ = 0;
             std::size_t page_ = 64;
             bundle::region range_;
-            bool written_ = false;    // direct writes since the last fence
             bool pending_ = false;    // commands queued since the last wait
             bool broken_ = false;    // see use_queue()
 

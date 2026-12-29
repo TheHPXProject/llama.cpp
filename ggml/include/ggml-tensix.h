@@ -46,8 +46,8 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_tensix_reg(void);
 // [heads * head size, cells, streams]. Only whole rows of tiles are copied:
 // `first` and `cells` are multiples of 32. The data are bfloat16, one head
 // after the other, for each the rows of tiles in the order of the cells; a
-// tile has four faces of 16 x 16 values, each row by row, and a cell is a row
-// of the tile.
+// tile has four faces of 16 x 16 values, each row by row (top left, top right,
+// bottom left, bottom right), and a cell is a row of the tile.
 //
 // Found by ggml_backend_reg_get_proc_address under the names without _t.
 
@@ -61,6 +61,43 @@ typedef bool (*ggml_backend_tensix_get_cache_tiles_t)(
     const struct ggml_tensor * cache, size_t stream, size_t first, size_t cells, void * data);
 typedef bool (*ggml_backend_tensix_set_cache_tiles_t)(
     const struct ggml_tensor * cache, size_t stream, size_t first, size_t cells, const void * data);
+
+// The weights as the device keeps them, without converting them from ggml's
+// types: for weights that were converted before. Bytes are counted in the
+// tensor's pages, one after the other. A page is a tile of 32 x 32 values, in
+// four faces of 16 x 16 as above:
+//   - of a matrix in bfloat8_b (1088 bytes), as ne[0] / 32 rows of ne[1] / 32
+//     tiles, row by row. The matrix is transposed: a value's index in ne[0] is
+//     its row in the tile, the one in ne[1] its column. First 64 bytes of
+//     exponents, one for each row of 16 values of a face, face by face: the
+//     largest (biased, as in a float) of the row. Then 1024 bytes in the same
+//     order: the sign bit and 7 bits m, for the value m * 2^(exponent - 133).
+//     The leading one of a float's mantissa is part of m. The value's bits
+//     below 2^(exponent - 150) are cut off, then it is rounded to nearest, ties
+//     to even, but m is at most 127. Denormals count as 0, and a value with
+//     m = 0 has no sign.
+//   - of a vector in bfloat16 (2048 bytes), as one row of ne[0] / 32 tiles. The
+//     values are in the tile's first row (the first rows of its upper two
+//     faces), the others are 0. Rounded to nearest, ties to even; denormals
+//     become 0 with their sign.
+// The values have to be finite, which isn't checked.
+// Whether the tiles belong to this tensor and device is up to the caller; the
+// functions only check the range.
+//
+// These calls, others that access the device's memory and graphs mustn't
+// overlap: a caller with several threads copies from one of them at a time.
+
+// The size of the tiles of all of a tensor, 0 if the device doesn't keep it in
+// such tiles (then the other two fail), also for a view and for a tensor
+// that isn't allocated yet. If page_size isn't NULL, it gets the size of a tile.
+typedef size_t (*ggml_backend_tensix_weight_tiles_size_t)(const struct ggml_tensor * weight, size_t * page_size);
+
+// Copy the bytes [offset, offset + size), which have to be whole pages; false,
+// with a message in the log, if that isn't possible
+typedef bool (*ggml_backend_tensix_get_weight_tiles_t)(
+    const struct ggml_tensor * weight, size_t offset, size_t size, void * data);
+typedef bool (*ggml_backend_tensix_set_weight_tiles_t)(
+    const struct ggml_tensor * weight, size_t offset, size_t size, const void * data);
 
 #ifdef  __cplusplus
 }
