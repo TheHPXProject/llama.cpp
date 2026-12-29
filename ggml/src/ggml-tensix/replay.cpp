@@ -403,6 +403,28 @@ namespace ggml_tensix {
                 write_activations(root, values.data());
             }
 
+            // The device's tiles are in the order of the interface already
+            std::size_t cache_row_size(ggml_tensor const* t) const override
+            {
+                return t->view_src == nullptr && layout_of(t) == kind::cache ?
+                    layout::tile * kv_heads_ * head_size_ * sizeof(std::uint16_t) :
+                    0;
+            }
+            void read_cache_tiles(ggml_tensor const* t, std::size_t stream, std::size_t first, std::size_t cells,
+                void* to) const override
+            {
+                check_cache_rows(t, stream, first, cells);
+                const_cast<replay_engine*>(this)->transfer_cache(
+                    t, stream, first, cells, static_cast<std::uint16_t*>(to), false);
+            }
+            void write_cache_tiles(ggml_tensor const* t, std::size_t stream, std::size_t first, std::size_t cells,
+                void const* from) override
+            {
+                check_cache_rows(t, stream, first, cells);
+                transfer_cache(
+                    t, stream, first, cells, static_cast<std::uint16_t*>(const_cast<void*>(from)), true);
+            }
+
             void read_tensor(ggml_tensor const* t, void* to, std::size_t offset,
                 std::size_t size) const override
             {
@@ -1125,7 +1147,7 @@ namespace ggml_tensix {
             // head at a time: written from or read into the host's, which are
             // one head after the other, too
             void transfer_cache(ggml_tensor const* t, std::size_t stream, std::size_t first, std::size_t cells,
-                std::vector<std::uint16_t>& tiles, bool write)
+                std::uint16_t* tiles, bool write)
             {
                 std::size_t const head_bytes = capacity_ * head_size_ * sizeof(std::uint16_t);
                 std::size_t const values = cells * head_size_;    // of a head
@@ -1133,8 +1155,20 @@ namespace ggml_tensix {
                 {
                     transfer(bank_address_of_root(t) + stream * stream_bank_bytes(), layout::bf16_tile_bytes,
                         h * head_bytes + first * head_size_ * sizeof(std::uint16_t), values * sizeof(std::uint16_t),
-                        reinterpret_cast<std::uint8_t*>(tiles.data() + h * values), write);
+                        reinterpret_cast<std::uint8_t*>(tiles + h * values), write);
                 }
+            }
+            // Throws unless these are whole rows of tiles inside the cache
+            void check_cache_rows(
+                ggml_tensor const* t, std::size_t stream, std::size_t first, std::size_t cells) const
+            {
+                if (cache_row_size(t) == 0)
+                    throw std::runtime_error(std::string(t->name) + " is no KV cache in tiles");
+                std::size_t const all = t->ne[1];
+                if (first % layout::tile != 0 || cells % layout::tile != 0)
+                    throw std::runtime_error("cells that aren't whole rows of tiles");
+                if (stream >= std::size_t(t->ne[2]) || first > all || cells > all - first)
+                    throw std::runtime_error("cells outside of the KV cache");
             }
             void write_cache(ggml_tensor const* t, cache_part const& part, ggml_fp16_t const* values)
             {
@@ -1150,7 +1184,7 @@ namespace ggml_tensix {
                                 layout::to_bf16(ggml_fp16_to_fp32(values[at + cell * kv_heads_ * head_size_ + c]));
                         }
                     }
-                    transfer_cache(t, stream, first, cells, tiles, true);
+                    transfer_cache(t, stream, first, cells, tiles.data(), true);
                 });
             }
             void read_cache(ggml_tensor const* t, cache_part const& part, ggml_fp16_t* values) const
@@ -1158,7 +1192,7 @@ namespace ggml_tensix {
                 for_each_stream(t, part, [&](std::size_t stream, std::size_t first, std::size_t cells, std::size_t at) {
                     std::size_t const per_head = cells * head_size_;
                     std::vector<std::uint16_t> tiles(kv_heads_ * per_head);
-                    const_cast<replay_engine*>(this)->transfer_cache(t, stream, first, cells, tiles, false);
+                    const_cast<replay_engine*>(this)->transfer_cache(t, stream, first, cells, tiles.data(), false);
                     for (std::size_t cell = 0; cell != cells; ++cell)
                     {
                         for (std::size_t c = 0; c != kv_heads_ * head_size_; ++c)

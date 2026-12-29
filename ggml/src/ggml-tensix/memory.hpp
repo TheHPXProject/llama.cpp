@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace ggml_tensix {
@@ -88,6 +89,22 @@ namespace ggml_tensix {
             std::size_t offset, std::size_t size) const
         {
             read(to, address_of(t->data) + offset, size);
+        }
+
+        // The tiles of a KV cache as they are, see ggml-tensix.h: the bytes of
+        // a row of tiles of all heads (0: this engine has no tiles for t), and
+        // copies of the rows of tiles with cells [first, first + cells)
+        virtual std::size_t cache_row_size(ggml_tensor const*) const
+        {
+            return 0;
+        }
+        virtual void read_cache_tiles(ggml_tensor const*, std::size_t, std::size_t, std::size_t, void*) const
+        {
+            throw std::runtime_error("this engine keeps no tiles");
+        }
+        virtual void write_cache_tiles(ggml_tensor const*, std::size_t, std::size_t, std::size_t, void const*)
+        {
+            throw std::runtime_error("this engine keeps no tiles");
         }
 
         // The bytes tensor t takes in the card's memory: more than ggml's

@@ -38,6 +38,27 @@ GGML_BACKEND_API bool ggml_backend_is_tensix(ggml_backend_t backend);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_tensix_reg(void);
 
+// The tiles of a KV cache as the device keeps them, without converting them to
+// ggml's rows and back. `cache` is the whole tensor of the K or the V cache,
+// [heads * head size, cells, streams]. Only whole rows of tiles are copied:
+// `first` and `cells` are multiples of 32. The data are bfloat16, one head
+// after the other, for each the rows of tiles in the order of the cells; a
+// tile has four faces of 16 x 16 values, each row by row, and a cell is a row
+// of the tile.
+//
+// Found by ggml_backend_reg_get_proc_address under the names without _t.
+
+// The bytes of a row of tiles (32 cells) of all heads, 0 if the device doesn't
+// keep this tensor in tiles (then the other two fail)
+typedef size_t (*ggml_backend_tensix_cache_row_size_t)(const struct ggml_tensor * cache);
+
+// Copy cells [first, first + cells) of a stream; false, with a message in the
+// log, if that isn't possible
+typedef bool (*ggml_backend_tensix_get_cache_tiles_t)(
+    const struct ggml_tensor * cache, size_t stream, size_t first, size_t cells, void * data);
+typedef bool (*ggml_backend_tensix_set_cache_tiles_t)(
+    const struct ggml_tensor * cache, size_t stream, size_t first, size_t cells, const void * data);
+
 #ifdef  __cplusplus
 }
 #endif
