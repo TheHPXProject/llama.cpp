@@ -801,7 +801,12 @@ namespace ggml_tensix {
                     if (write)
                         memory.write(b.noc_x, b.noc_y, address, run.data(), length);
                 }
-                written_ = written_ || write;
+                // What was written has to arrive before the commands of a later
+                // replay. That fence has to be here: it waits for the writes of
+                // its own core only, and an HPX thread may be on another one
+                // when it replays
+                if (write)
+                    memory.fence();
             }
 
             // Where a tensor (its root) or one of the engine's own is, as an
@@ -1296,11 +1301,6 @@ namespace ggml_tensix {
                 }
                 if (broken_)
                     throw std::runtime_error(broken_message);
-                if (written_)
-                {    // what was written directly arrives before the commands
-                    chip_->memory().fence();
-                    written_ = false;
-                }
                 pending_ = true;    // from here on, so that a failure halfway counts
                 if (!patch.tensor_args.empty() || !patch.runtime_args.empty())
                 {
@@ -2048,7 +2048,6 @@ namespace ggml_tensix {
             std::size_t banks_ = 0;
             std::size_t page_ = 64;
             bundle::region range_;
-            bool written_ = false;    // direct writes since the last fence
             bool pending_ = false;    // commands queued since the last wait
             bool broken_ = false;    // see use_queue()
 
