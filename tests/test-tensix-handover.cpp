@@ -95,7 +95,7 @@ class running_chip final : public replay::DeviceMemory {
     void write(uint32_t x, uint32_t y, uint64_t address, void const * src, size_t size) override {
         // all that a program may write before everything has run that was queued:
         // the queue with its notes, and the prefetcher's entries
-        auto const [begin, end] = ggml_tensix::queue_region(cq_);
+        auto const [begin, end] = replay::queue_region(cq_);
         bool const prefetcher = address >= cq_.fetch_queue.base && address < cq_.fetch_queue.limit;
         if ((address < begin || address >= end) && !prefetcher) {
             ++other_writes;
@@ -114,7 +114,7 @@ class running_chip final : public replay::DeviceMemory {
         if (!hangs && get(next) != 0) {
             set(next, 0);
             set(cq_.prefetch_q_rd_addr, next);
-            std::uint64_t const marker = ggml_tensix::queue_region(cq_).first + cq_.marker_addr;
+            std::uint64_t const marker = replay::queue_region(cq_).first + cq_.marker_addr;
             set(marker, get(marker) + 1);
         }
     }
@@ -173,7 +173,7 @@ int main() {
 
     using ggml_tensix::handover_file;
     using ggml_tensix::option;
-    using ggml_tensix::read_handover;
+    using tt::tt_metal::replay::read_handover;
 
     replay::Handover host;    // what the host hands over
     host.device.dram_banks.resize(4);
@@ -285,9 +285,9 @@ int main() {
         chip.y       = 12;
         chip.address = 65536 + 4096 + 64;
         chip.value   = h.cq_state.issue_fifo_wr_ptr;
-        check(!throws([&] { ggml_tensix::check_queue(chip, h); }), "the queue is where the handover says");
+        check(!throws([&] { replay::check_queue(chip, h); }), "the queue is where the handover says");
         chip.value += 4;
-        check(throws([&] { ggml_tensix::check_queue(chip, h); }), "an old handover is refused");
+        check(throws([&] { replay::check_queue(chip, h); }), "an old handover is refused");
     }
 
     // the replayer's own queue: after every push, wherever the ring wraps, the
@@ -315,7 +315,7 @@ int main() {
             replay::CommandQueueState const now = queue.state();
             laps += now.issue_fifo_wr_ptr < h.cq_state.issue_fifo_wr_ptr ? 1 : 0;
             h.cq_state = now;
-            same       = !throws([&] { ggml_tensix::check_queue(chip, h); }) && same;
+            same       = !throws([&] { replay::check_queue(chip, h); }) && same;
         }
         check(same && laps > 2, "the replayer's queue passes the check after every push");
     }
@@ -394,8 +394,13 @@ int main() {
             handover_file f(in, out, true);
             check(!throws([&] { f.start(chip); }), "the queue can still be taken over then");
             f.save();
+            // for instance by a thread that was still copying a tensor
+            std::uint32_t const before = chip.get(cq.dram_base), other = before + 1;
+            f.memory().write(cq.dram_noc_x, cq.dram_noc_y, cq.dram_base, &other, sizeof(other));
+            check(chip.get(cq.dram_base) == before, "nothing is written any more once it was given back");
         }
-        check(!throws([&] { ggml_tensix::check_queue(chip, read_handover(out)); }), "it gives the queue back");
+        check(!throws([&] { replay::check_given_back(chip, read_handover(in + ".used"), read_handover(out)); }),
+              "it gives the queue back, and the notes say the same");
         check(throws([&] { handover_file f(in, out, true); }) && fs::exists(out),
               "a queue that was given back isn't taken over");
         fs::remove(out);
@@ -434,7 +439,7 @@ int main() {
         h.cq.dram_noc_x = 17;
         h.cq.dram_noc_y = 12;
         auto const refused = [](replay::Handover const & x) {
-            return throws([&] { ggml_tensix::check_banks(x); });
+            return throws([&] { replay::check_banks(x); });
         };
         check(!refused(h), "the channels 0 to 3 are fine");
         auto other = h;

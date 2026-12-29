@@ -56,7 +56,7 @@ namespace {
         explicit node_chip(std::string const& options)
           : file_(ggml_tensix::option(options, "handover"),
                 ggml_tensix::option(options, "handover-out"),
-                ggml_tensix::option(options, "take-over") == "yes")
+                take_over(options))
         {
             // The first access to the chip. It takes the first window, which
             // every program here uses first, and throws if another has it
@@ -90,6 +90,20 @@ namespace {
         }
 
     private:
+        // The first access to a window has to wait for what the dead program's
+        // cores were still writing, or that arrives after the takeover has
+        // looked at the queue. An older chip_memory doesn't
+        static bool take_over(std::string const& options)
+        {
+            bool const wanted = ggml_tensix::option(options, "take-over") == "yes";
+#if !__has_include(<hpx/async_tensix/detail/fence_each_core.hpp>)
+            if (wanted)
+                throw std::runtime_error("take-over needs a newer hpx-blackhole-modules, whose chip_memory waits for "
+                                         "the writes of a killed program");
+#endif
+            return wanted;
+        }
+
         // first: throws if this isn't a node of a card, before the handover
         // is touched
         hpx::tensix::experimental::chip_memory memory_;

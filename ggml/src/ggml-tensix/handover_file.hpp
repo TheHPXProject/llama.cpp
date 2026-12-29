@@ -15,8 +15,9 @@
 //   there as well, and two writers hang the chip;
 // * wait until the program has ended, not only for the second file: until then
 //   other threads of it may still write tensors into the card's memory;
-// * check_queue() on what it gets back, before it takes the queue back;
-// * if there is no file then, or check_queue() refuses it, leave the queue
+// * check_given_back() (tt_metal_replay) on what it gets back, before it takes
+//   the queue back;
+// * if there is no file then, or check_given_back() refuses it, leave the queue
 //   alone. That includes closing the device: tt-metal's teardown puts
 //   commands into the queue, from where it was before the handover. The
 //   host's process has to end without it (_exit()), and the next one opens the
@@ -38,7 +39,6 @@
 #include "journal.hpp"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -46,84 +46,16 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
-#include <vector>
 
 #include <unistd.h>
 
 namespace ggml_tensix {
-
-    // Where the queue is in the memory of its DRAM bank: [first, second)
-    inline std::pair<std::uint64_t, std::uint64_t> queue_region(
-        tt::tt_metal::replay::CommandQueueSettings const& cq) noexcept
-    {
-        std::uint64_t const begin = cq.dram_base + std::uint64_t(cq.cq_id) * cq.cq_size;
-        return {begin, begin + cq.cq_size};
-    }
-
-    // Throws if the queue on the chip isn't where the handover says: then it
-    // is an old one, of another opening of the device or of another run.
-    // tt-metal and the replayer both keep a copy of the write pointer next to
-    // the queue. Only reads.
-    inline void check_queue(tt::tt_metal::replay::DeviceMemory& memory,
-        tt::tt_metal::replay::Handover const& handover)
-    {
-        auto const& cq = handover.cq;
-        std::uint32_t on_chip = 0;
-        memory.read(cq.dram_noc_x, cq.dram_noc_y, queue_region(cq).first + cq.issue_q_wr_addr,
-            &on_chip, sizeof(on_chip));
-        if (on_chip != handover.cq_state.issue_fifo_wr_ptr)
-            throw std::runtime_error("the command queue's write pointer is " + std::to_string(on_chip) +
-                ", the handover says " + std::to_string(handover.cq_state.issue_fifo_wr_ptr) +
-                ": it is an old one, the host has to hand the queue over again");
-    }
-
-    inline tt::tt_metal::replay::Handover read_handover(std::string const& path)
-    {
-        std::ifstream file(path, std::ios::binary);
-        if (!file)
-            throw std::runtime_error("can't open the handover " + path);
-        std::vector<char> const bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-        return tt::tt_metal::replay::load_handover(
-            {reinterpret_cast<std::byte const*>(bytes.data()), bytes.size()});
-    }
-
-    // Throws unless every bank of the handover, and the queue's, is one of the
-    // DRAM channels 0 to 3: the others are the memory of the nodes' Linux. On a
-    // chip with all of its DRAM, translated coordinates (UMD's
-    // blackhole_coordinate_manager.cpp) put channels 0 to 3 at x = 17, and 4 to
-    // 7 at x = 18, from y = 12 on with 3 ports each.
-    // This doesn't hold for a chip with a harvested channel: if that is one of
-    // 0 to 3, channels 4 to 7 are at x = 17. The handover doesn't tell, so
-    // don't use this check for such a chip.
-    inline void check_banks(tt::tt_metal::replay::Handover const& handover)
-    {
-        constexpr std::uint32_t free_x = 17, first_y = 12, ports = 3, channels = 4;
-        auto const channel_of = [](std::uint32_t const x, std::uint32_t const y) {
-            if (x != free_x || y < first_y || y >= first_y + channels * ports)
-                throw std::runtime_error("the handover names the DRAM core (" + std::to_string(x) + ", " +
-                    std::to_string(y) + "), which isn't one of channels 0 to 3: the others belong to the nodes' "
-                    "Linux, the host has to open the device with TT_METAL_RESERVED_DRAM_CHANNELS=4,5,6,7");
-            return (y - first_y) / ports;
-        };
-
-        auto const& banks = handover.device.dram_banks;
-        if (banks.empty())
-            throw std::runtime_error("the handover names no DRAM banks");
-        std::array<bool, channels> seen{};
-        for (auto const& bank : banks)
-        {
-            if (std::exchange(seen[channel_of(bank.noc_x, bank.noc_y)], true))
-                throw std::runtime_error("the handover names a DRAM channel twice");
-        }
-        channel_of(handover.cq.dram_noc_x, handover.cq.dram_noc_y);
-    }
 
     // This start of this machine: another one, or this one started again, has
     // another number
@@ -165,10 +97,10 @@ namespace ggml_tensix {
     {
         namespace replay = tt::tt_metal::replay;
         // before anything is written, and the first before the queue is read
-        check_banks(handover);
+        replay::check_banks(handover);
         if (!take_over)
         {
-            check_queue(memory, handover);
+            replay::check_queue(memory, handover);
             // the host's program may be older, and have no place for notes
             if (handover.cq.journal_addr == 0)
                 return std::make_unique<replay::CommandQueue>(memory, handover.cq, handover.cq_state);
@@ -209,6 +141,9 @@ namespace ggml_tensix {
         void write(std::uint32_t x, std::uint32_t y, std::uint64_t address, void const* src, std::size_t size) override
         {
             in_pieces(size, [&](std::size_t const at, std::size_t const n) {
+                // The process is ending, and the memory may be another one's
+                if (given_back_)
+                    return;
                 memory_.write(x, y, address + at, static_cast<char const*>(src) + at, n);
             });
         }
@@ -226,6 +161,14 @@ namespace ggml_tensix {
         void yield() override
         {
             memory_.yield();
+        }
+
+        // From now on nothing is written any more, also not by a thread that is
+        // in the middle of a tensor
+        void give_back()
+        {
+            auto const l = lock();
+            given_back_ = true;
         }
 
     private:
@@ -258,6 +201,7 @@ namespace ggml_tensix {
 
         tt::tt_metal::replay::DeviceMemory& memory_;
         mutex mutex_;
+        bool given_back_ = false;    // under mutex_
     };
 
     class handover_file
@@ -292,7 +236,7 @@ namespace ggml_tensix {
                     throw std::runtime_error("nobody has taken the handover " + in_ + " yet: use that one");
                 if (std::filesystem::exists(out_))
                     throw std::runtime_error("the queue was given back already, with " + out_);
-                current_ = read_handover(used);
+                current_ = tt::tt_metal::replay::read_handover(used);
                 return;
             }
             std::error_code error;
@@ -302,7 +246,7 @@ namespace ggml_tensix {
                     " (each can be used once, the host has to hand the queue over again)");
             // from here on, a file of this name is this run's
             std::filesystem::remove(out_);
-            current_ = read_handover(used);
+            current_ = tt::tt_metal::replay::read_handover(used);
         }
 
         // Starts the queue. Before anything else of this chip is used. memory
@@ -397,6 +341,10 @@ namespace ggml_tensix {
             if (queue_)
                 queue_->close_journal();
             std::filesystem::rename(part, out_);
+            // last, as it can fail: the host waits for this process to end
+            // before it uses the memory
+            if (memory_)
+                memory_->give_back();
         }
 
         // For exit handlers, which mustn't throw
