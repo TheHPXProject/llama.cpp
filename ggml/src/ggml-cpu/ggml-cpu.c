@@ -3405,6 +3405,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 }
 
 #if defined(GGML_USE_HPX)
+// the threads that there are, which can be fewer than asked for, as with OpenMP
+static void ggml_graph_compute_start_hpx(void * data, int n_threads) {
+    struct ggml_threadpool * threadpool = (struct ggml_threadpool *) data;
+    atomic_store_explicit(&threadpool->n_graph, n_threads, memory_order_relaxed);
+}
+
 static void ggml_graph_compute_thread_hpx(void * data, int ith) {
     struct ggml_threadpool * threadpool = (struct ggml_threadpool *) data;
     ggml_graph_compute_thread(&threadpool->workers[ith]);
@@ -3684,10 +3690,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         GGML_LOG_WARN("cplan requested more threads (%d) than available (%d)\n", n_threads, threadpool->n_threads);
         n_threads = threadpool->n_threads;
     }
-    atomic_store_explicit(&threadpool->n_graph, n_threads, memory_order_relaxed);
     if (n_threads > 1) {
-        ggml_hpx_parallel(n_threads, ggml_graph_compute_thread_hpx, threadpool);
+        ggml_hpx_parallel(n_threads, ggml_graph_compute_start_hpx, ggml_graph_compute_thread_hpx, threadpool);
     } else {
+        atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
         ggml_graph_compute_thread(&threadpool->workers[0]);
     }
 #else
