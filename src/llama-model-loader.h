@@ -140,6 +140,7 @@ struct llama_model_loader {
     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
     llama_model_set_tensor_data_t set_tensor_data;
     void * set_tensor_data_ud;
+    bool only_listed = false; // see llama_model_params
     std::vector<ggml_context_ptr> contexts;
 
     std::string arch_name;

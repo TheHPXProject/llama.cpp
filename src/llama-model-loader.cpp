@@ -1452,11 +1452,34 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     };
 
     if (files.empty()) {
-        if (flags & TENSOR_SKIP_IF_VIRTUAL) {
+        if ((flags & TENSOR_SKIP_IF_VIRTUAL) && !only_listed) {
             return nullptr;
         }
         ggml_type type = GGML_TYPE_F32;
         const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
+        if (only_listed) {
+            if (tid == -1) {
+                if (flags & TENSOR_NOT_REQUIRED) {
+                    return nullptr;
+                }
+                throw std::runtime_error(format("missing tensor '%s'", tn.str().c_str()));
+            }
+
+            // as check_tensor_dims() for a file
+            const int64_t * listed = gguf_get_tensor_ne(metadata, tid);
+            bool    same       = true;
+            int64_t n_listed   = 1;
+            int64_t n_expected = 1;
+            for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
+                const int64_t expected = dim < ne.size() ? ne.begin()[dim] : 1;
+                same = same && listed[dim] == expected;
+                n_listed   *= listed[dim];
+                n_expected *= expected;
+            }
+            if (!same && !((flags & TENSOR_ALLOW_RESHAPE) && n_listed == n_expected)) {
+                throw std::runtime_error(format("tensor '%s' has wrong shape", tn.str().c_str()));
+            }
+        }
         if (tid != -1) {
             type = gguf_get_tensor_type(metadata, tid);
         }
@@ -1488,8 +1511,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         ggml_set_name(&t_meta, tn.str().c_str());
 
         ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
-        GGML_ASSERT(buft != nullptr);
+        if (buft == nullptr) {
+            return nullptr; // not used
+        }
         ggml_context * ctx = ctx_for_buft(buft);
+        if (only_listed && (flags & TENSOR_DUPLICATED)) {
+            // the original can be used if it is in the same type of buffer
+            if (ggml_tensor * t = ggml_get_tensor(ctx, tn.str().c_str())) {
+                return t;
+            }
+        }
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
         return ret;

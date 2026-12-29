@@ -366,6 +366,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool only_listed;     // llama_model_init_from_user: the metadata lists all tensors of the model, create only these and check their shapes
     };
 
     struct llama_sampler_seq_config {
