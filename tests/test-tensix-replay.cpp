@@ -801,7 +801,9 @@ namespace {
 
     // Parts of a KV cache with streams, as llama.cpp saves and restores a
     // sequence: any cells of a stream through a view of it, and bytes that
-    // don't start with a cell or go on into the next stream
+    // don't start with a cell or go on into the next stream. The engine
+    // writes whole rows of tiles (32 cells), and reads the first and the last
+    // one before if the part covers them only partly
     bool test_cache_parts(ggml_backend_t tensix)
     {
         constexpr std::int64_t cells = 96, streams = 3, row = kv_width * std::int64_t(sizeof(ggml_fp16_t));
@@ -827,8 +829,10 @@ namespace {
             ggml_tensor* tensor;
             std::int64_t at, size;    // in bytes
         };
-        part const parts[] = {{second, 0, cells * row}, {second, 5 * row, 2 * row}, {second, 32 * row, 32 * row},
-            {second, 30 * row, 40 * row}, {cache, 90 * row, 110 * row}, {cache, 40 * row + 6, 3 * row}};
+        part const parts[] = {{second, 0, cells * row}, {second, 5 * row, 2 * row}, {second, 0, 7 * row},
+            {second, 32 * row, 32 * row}, {second, 5 * row, 32 * row},
+            {second, 30 * row, 40 * row}, {second, 0, 70 * row}, {second, 20 * row, 44 * row},
+            {cache, 90 * row, 110 * row}, {cache, 40 * row + 6, 3 * row}};
         bool ok = true;
         for (auto const& p : parts)
         {
