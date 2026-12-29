@@ -605,47 +605,63 @@ session_kv_layout session_layout_with_tiles(session_kv_layout layout) {
 
 namespace {
 
-// Calls f(tiles, rows, n) for each run of n values of the part `rows` that are
-// next to each other in both layouts: their offsets in the payload of `tiles`,
-// which covers the part's positions, and in the part's own.
+// Calls f(tiles, rows, n) for each run of n values that are next to each other
+// in both layouts, for the positions [from, to) of the part `rows`: their
+// offsets in the payload of `tiles`, whose rows of tiles have these positions,
+// and in the part's own.
 template <typename F>
-void for_each_run(const session_part_header & tiles, const session_part_header & rows, F && f) {
+void for_each_run(const session_part_header & tiles, const session_part_header & rows, uint32_t from, uint32_t to,
+                  F && f) {
     const session_kv_layout & L = rows.layout;
     const tiles_view t(tiles, nullptr);
     const size_t c     = rows.to - rows.from;
-    const size_t first = rows.from - tiles.from / session_tile * session_tile;
+    const size_t start = tiles.from / session_tile * session_tile;
     const size_t k_row = L.k_row_bytes();
     const size_t v_row = L.v_pos_bytes();
     for_each_head(L, [&](size_t l, bool v, size_t head) {
         const size_t dim   = v ? L.head_dim_v : L.head_dim_k;
         const size_t block = 4 * c + c * (l * (k_row + v_row) + (v ? k_row : 0));
-        const size_t start = t.at(l, v, head, 0);
+        const size_t first = t.at(l, v, head, 0);
         constexpr size_t n = session_tile / 2;
-        for (size_t i = 0; i < c; i++) {
+        for (size_t pos = from; pos < to; pos++) {
             for (size_t el = 0; el < dim; el += n) {
-                f(start + index_in_tiles(first + i, el, dim) * sizeof(ggml_bf16_t),
-                  block + i * (v ? v_row : k_row) + (head * dim + el) * sizeof(ggml_fp16_t), n);
+                f(first + index_in_tiles(pos - start, el, dim) * sizeof(ggml_bf16_t),
+                  block + (pos - rows.from) * (v ? v_row : k_row) + (head * dim + el) * sizeof(ggml_fp16_t), n);
             }
         }
     });
 }
 
-session_part tiles_to_rows(const session_part & part, const session_kv_layout & rows) {
+// Part i of consecutive ones. The positions in its last row of tiles come from
+// the last part that has this row, as in session_parts_merge.
+session_part tiles_to_rows(const std::vector<const session_part *> & parts, size_t i, const session_kv_layout & rows) {
+    const session_part & part = *parts[i];
+    const uint32_t last_row   = (part.header.to - 1) / session_tile;
+    const auto next = std::find_if(parts.begin() + ptrdiff_t(i) + 1, parts.end(), [&](const session_part * p) {
+        return p->header.from / session_tile != last_row;
+    });
+    const session_part & last  = **(next - 1);
+    const uint32_t       split = std::max(part.header.from, last_row * session_tile);
+
     session_part out;
     out.header        = part.header;
     out.header.layout = rows;
     out.payload.resize(session_part_expected_payload(out.header));
     std::copy_n(part.payload.data(), 4 * size_t(part.header.to - part.header.from), out.payload.data());
-    for_each_run(part.header, out.header, [&](size_t from, size_t to, size_t n) {
-        // copied, as the payload may not be aligned for the types
-        float       f[session_tile / 2];
-        ggml_bf16_t b[session_tile / 2];
-        ggml_fp16_t h[session_tile / 2];
-        std::memcpy(b, part.payload.data() + from, n * sizeof(b[0]));
-        ggml_bf16_to_fp32_row(b, f, int64_t(n));
-        ggml_fp32_to_fp16_row(f, h, int64_t(n));
-        std::memcpy(out.payload.data() + to, h, n * sizeof(h[0]));
-    });
+    auto convert = [&](const session_part & source, uint32_t begin, uint32_t end) {
+        for_each_run(source.header, out.header, begin, end, [&](size_t from, size_t to, size_t n) {
+            // copied, as the payload may not be aligned for the types
+            float       f[session_tile / 2];
+            ggml_bf16_t b[session_tile / 2];
+            ggml_fp16_t h[session_tile / 2];
+            std::memcpy(b, source.payload.data() + from, n * sizeof(b[0]));
+            ggml_bf16_to_fp32_row(b, f, int64_t(n));
+            ggml_fp32_to_fp16_row(f, h, int64_t(n));
+            std::memcpy(out.payload.data() + to, h, n * sizeof(h[0]));
+        });
+    };
+    convert(part, part.header.from, split);
+    convert(last, split, part.header.to);
     session_part_seal(out);
     return out;
 }
@@ -659,8 +675,9 @@ session_part rows_to_tiles(const std::vector<const session_part *> & parts, cons
     out.payload.resize(session_part_expected_payload(out.header));
     uint8_t * tokens = out.payload.data();
     for (const session_part * part : parts) {
+        const session_part_header & h_rows = part->header;
         tokens = std::copy_n(part->payload.data(), 4 * size_t(part->header.to - part->header.from), tokens);
-        for_each_run(out.header, part->header, [&](size_t to, size_t from, size_t n) {
+        for_each_run(out.header, h_rows, h_rows.from, h_rows.to, [&](size_t to, size_t from, size_t n) {
             float       f[session_tile / 2];
             ggml_bf16_t b[session_tile / 2];
             ggml_fp16_t h[session_tile / 2];
@@ -702,8 +719,7 @@ std::vector<session_part> session_parts_with_layout(const std::vector<const sess
     }
     if (to_rows) {
         out.reserve(parts.size());
-        std::transform(parts.begin(), parts.end(), std::back_inserter(out),
-                       [&](const session_part * p) { return tiles_to_rows(*p, wanted); });
+        for (size_t i = 0; i < parts.size(); i++) out.push_back(tiles_to_rows(parts, i, wanted));
         return out;
     }
     if (parts[0]->header.from % session_tile != 0) bad("the parts don't begin with a row of tiles");

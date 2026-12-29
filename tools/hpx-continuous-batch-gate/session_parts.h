@@ -246,7 +246,8 @@ session_kv_layout session_layout_with_rows(session_kv_layout layout);
 session_kv_layout session_layout_with_tiles(session_kv_layout layout);
 
 // Consecutive parts of one session with the layout `wanted`. Parts that have
-// it already are copied. Tiles become F16 rows part by part. F16 rows
+// it already are copied. Tiles become F16 rows part by part; what
+// neighbours share is the later one's, as in session_parts_merge. F16 rows
 // become tiles as one part, which has to begin with a row of tiles: parts[0]
 // starts at a multiple of 32. Values are rounded to nearest even where the
 // other type has fewer digits: F16 values from 65408 on become 65536, and that is

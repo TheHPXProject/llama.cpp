@@ -504,6 +504,13 @@ void tiles_checks() {
     session_part_seal(before);
     check(tag + "later_counts", same_part(session_parts_merge({before, tiles_part(40, n)}), whole));
 
+    // the same if they are converted first, also with several later parts, and
+    // each result has its part's range
+    const std::vector<session_part> three = with_layout({before, tiles_part(40, 45), tiles_part(45, n)}, rows);
+    check(tag + "later_counts_to_rows", three.size() == 3 && same_part(three[0], rows_part(0, 40)) &&
+                                            same_part(three[1], rows_part(40, 45)) &&
+                                            same_part(three[2], rows_part(45, n)));
+
     // Refusals
     check(tag + "refuse_inside_a_row", throws([&] { with_layout({rows_part(5, 40)}, tiles); }));
     check(tag + "refuse_gap", throws([&] { with_layout({row_parts[0], row_parts[2]}, tiles); }));
