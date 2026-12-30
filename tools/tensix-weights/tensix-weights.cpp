@@ -181,6 +181,9 @@ namespace {
 
         // under another name first: a file with the right name is complete
         std::string const unfinished = output + ".part";
+        // Left over from an earlier run. This removes a link, not the file that
+        // it points to, which would be overwritten otherwise.
+        std::filesystem::remove(unfinished);
         std::map<ggml_tensix::weights_form, std::size_t> count;
         try
         {
