@@ -566,15 +566,32 @@ namespace {
     // the first of them that attention has a part in: attn
     constexpr std::size_t first_attended = 3;
 
-    // Whether the backend's bundle has a recording of the operation
+    // The backend's bundle; empty without one
+    ggml_tensix::bundle::contents const& bundle()
+    {
+        static auto const contents = [] {
+            char const* const path = std::getenv("GGML_TENSIX_BUNDLE");
+            if (path == nullptr)
+                return ggml_tensix::bundle::contents{};
+            std::ifstream in(path, std::ios::binary);
+            return ggml_tensix::bundle::load(in);
+        }();
+        return contents;
+    }
+
+    // Whether it has a recording of the operation
     bool bundle_has(char const* op)
     {
-        char const* const path = std::getenv("GGML_TENSIX_BUNDLE");
-        if (path == nullptr)
-            return false;
-        std::ifstream in(path, std::ios::binary);
-        auto const recordings = ggml_tensix::bundle::load(in).recordings;
+        auto const& recordings = bundle().recordings;
         return std::any_of(recordings.begin(), recordings.end(), [&](auto const& r) { return r.op == op; });
+    }
+
+    // The same bits give the same number (FNV-1a), to compare two runs
+    std::uint32_t checksum(std::vector<float> const& values)
+    {
+        auto const* const bytes = reinterpret_cast<std::uint8_t const*>(values.data());
+        return std::accumulate(bytes, bytes + values.size() * sizeof(float), std::uint32_t(2166136261),
+            [](std::uint32_t h, std::uint8_t b) { return (h ^ b) * 16777619u; });
     }
 
     struct layer_outputs
@@ -1805,7 +1822,8 @@ namespace {
         std::chrono::steady_clock::time_point begin, last_end;    // of the step, of the last graph
         double before = 0;                                        // ms from begin to the first graph
         int on_host = 0;                                          // operations that the engine ran on the CPU
-        sum graphs, waits, engine_reads;                          // the last two are within the graphs
+        int sequences = 0, singles = 0;                           // replays of several operations, and of one
+        sum graphs, waits, engine_reads, choices;                 // the last three are within the graphs
         sum reads, writes, after;                                 // copies outside the graphs, after: since the last
 
         static double ms(std::chrono::steady_clock::duration d)
@@ -1816,7 +1834,7 @@ namespace {
         void add(char const* line)
         {
             auto const now = std::chrono::steady_clock::now();
-            int nodes = 0;
+            int nodes = 0, several = 0, single = 0;
             double t = 0, bytes = 0;
             if (std::sscanf(line, "ggml-tensix: graph of %d nodes in %lf", &nodes, &t) == 2)
             {
@@ -1828,8 +1846,15 @@ namespace {
             }
             else if (std::strstr(line, " on the host (") != nullptr)
                 ++on_host;
+            else if (std::sscanf(line, "ggml-tensix: engine replayed %d sequences and %d", &several, &single) == 2)
+            {
+                sequences += several;
+                singles += single;
+            }
             else if (std::sscanf(line, "ggml-tensix: engine waited %lf", &t) == 1)
                 waits.add(t);
+            else if (std::sscanf(line, "ggml-tensix: engine chose tokens in %lf", &t) == 1)
+                choices.add(t);
             else if (std::sscanf(line, "ggml-tensix: engine read %lf bytes in %lf", &bytes, &t) == 2)
                 engine_reads.add(t, bytes);
             else if (std::sscanf(line, "ggml-tensix: read %lf bytes in %lf", &bytes, &t) == 2)
@@ -1870,9 +1895,12 @@ namespace {
             std::printf("  in the graphs: %d waits for the card %.1f, %d values read %.1f, the rest %.1f; "
                         "%d operations on the CPU\n",
                 waits.n, waits.ms, engine_reads.n, engine_reads.ms, graphs.ms - waits.ms - engine_reads.ms, on_host);
+            if (choices.n != 0)    // with GGML_TENSIX_TIME_ARGMAX=1
+                std::printf("  %d ARGMAX apart from the rest %.3f\n", choices.n, choices.ms);
             std::printf("  outside of them: %d tensors read %.1f (%.0f bytes), %d written %.1f (%.0f bytes); of that "
                         "after the last graph %.1f\n",
                 reads.n, reads.ms, reads.bytes, writes.n, writes.ms, writes.bytes, after.ms);
+            std::printf("  replays: %d of whole sequences, %d of single operations\n", sequences, singles);
         }
     };
     step_times times;
@@ -2163,7 +2191,7 @@ namespace {
         }
         std::vector<llama_token> in = parts.back();
 
-        bool same_tokens = true, one_split = true;
+        bool same_tokens = true, one_split = true, whole_layers = true;
         bool logits_read = false;
         std::string text_cpu, text_tensix;
         for (int step = 0; step <= n_tokens; ++step)
@@ -2196,9 +2224,10 @@ namespace {
                 std::printf("token sampled in the graph: %d \"%s\" (CPU: %d \"%s\")\n", top_tensix[0],
                     piece_tensix.c_str(), top_cpu[0], piece_cpu.c_str());
             else
-                std::printf("logits vs the CPU's: %s; top token %d \"%s\" (CPU: %d \"%s\"), top-5 overlap %d of 5\n",
+                std::printf("logits vs the CPU's: %s; top token %d \"%s\" (CPU: %d \"%s\"), top-5 overlap %d of 5, "
+                            "checksum %08x\n",
                     str(error_of(l_tensix, l_cpu)).c_str(), top_tensix[0], piece_tensix.c_str(), top_cpu[0],
-                    piece_cpu.c_str(), overlap);
+                    piece_cpu.c_str(), overlap, checksum(l_tensix));
             std::printf("splits of the step on the Tensix side: %d (%s)\n", step_splits.splits,
                 step_splits.backends.c_str());
             step_times_.print(t_tensix * 1000);
@@ -2221,13 +2250,20 @@ namespace {
                 std::printf("a decoding step must be one split on the Tensix backend: FAIL\n");
                 one_split = false;
             }
+            // each layer of a token is replayed as a whole if the bundle has
+            // it, but for the last one, which has the output row in between
+            if (step > 0 && !bundle().sequences.empty() && step_times_.sequences != std::max(asked - 2, 0))
+            {
+                std::printf("%d layers must be replayed as a whole: FAIL\n", std::max(asked - 2, 0));
+                whole_layers = false;
+            }
             in = {top_tensix[0]};
             text_cpu += piece_cpu;
             text_tensix += piece_tensix;
         }
         std::printf("\nCPU:    %s%s\nTensix: %s%s\n", prompt.c_str(), text_cpu.c_str(), prompt.c_str(),
             text_tensix.c_str());
-        return note && same_tokens && one_split && !logits_read && !read_back;
+        return note && same_tokens && one_split && whole_layers && !logits_read && !read_back;
     }
 
     // One step for several conversations: tokens[i] are the next ones of the

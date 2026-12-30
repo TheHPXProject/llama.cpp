@@ -17,6 +17,7 @@
 //                             tt-metal in this process, or on a node of the
 //                             card the library ggml-tensix-node
 //   GGML_TENSIX_CHIP_OPTIONS  its options, if any
+//   GGML_TENSIX_TIME_ARGMAX   1 to time ARGMAX apart from the rest of a step
 //
 // The memory. tt-metal's buffers in DRAM are interleaved: a buffer has the
 // same address in every bank, and its pages go round robin over the banks.
@@ -109,12 +110,24 @@
 //                    first row. The tokens of several rows are found by one
 //                    replay (start(graph)), or on the host if the bundle has
 //                    no recording for them.
+//
+// Sequences. Writing a replay into the queue takes the host longer than most
+// operations take the card, and a token of Qwen3-4B has more than 800. So a
+// bundle may have the operations of a whole layer in one command list
+// (bundle::sequence). Replays are planned first (replay_with()) and sent as
+// soon as it is clear whether they are such a sequence (send_planned()): the
+// same recordings in the same order. Then the list is replayed instead, with
+// the addresses and values that they would have had. Each layer has a copy of
+// the list of its own (loaded_sequence), so that from one token to the next
+// only the cells of its cache change. Whatever isn't a sequence, as in another
+// model or with several conversations in a step, is replayed one by one.
+//
 // The patches go through the command queue, in order with the replays, so the
 // same recording serves k and v, gate and up, and all layers within one
-// split; finish() queues a marker and waits for it: once per split, once more
-// where the tokens of several rows are found, and once more where a step's
-// positions change (rope's rows and cur_pos are data the queued replays may
-// still read, written directly).
+// split; finish() queues a marker and waits for it: once per split, and once
+// more where the tokens of several rows are found. Rope's rows and cur_pos are
+// data, written directly when a step's positions change: before that the engine
+// waits as well if something was sent that may still read the old ones.
 
 #include "locks.hpp"    // these two first, see there
 #include "zones.hpp"
@@ -141,10 +154,12 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -162,15 +177,41 @@ namespace ggml_tensix {
             return v != nullptr ? v : "";
         }
 
-        // A recording, loaded for the device, and the tensor addresses and
-        // runtime values it was last patched to (none before the first patch,
-        // so the first replay patches all)
+        struct loaded_recording;
+
+        // A replay of a recording with its tensors at these bank addresses and
+        // these values of its runtime parameters
+        struct planned_replay
+        {
+            loaded_recording* recording = nullptr;
+            std::vector<std::pair<char const*, std::uint32_t>> tensors;
+            std::vector<std::pair<std::string, std::uint32_t>> runtime;
+        };
+
+        // A command list in the device's memory, and the replays it stands for
+        // with what it was last patched to (none before the first patch, so the
+        // first replay patches all)
+        struct loaded_list
+        {
+            replay::CommandList list;
+            std::vector<planned_replay> patched;
+        };
+
         struct loaded_recording
         {
             bundle::recording const* recording;
-            replay::CommandList list;
-            std::map<std::string, std::uint32_t> patched;
-            std::map<std::string, std::uint32_t> patched_runtime;
+            loaded_list list;
+        };
+
+        // A sequence and its copies: the first one for the first time that a
+        // split has it, and so on. Made when they are needed, and kept.
+        struct loaded_sequence
+        {
+            bundle::sequence const* sequence;
+            std::vector<loaded_recording const*> operations;
+            std::deque<loaded_list> copies;
+            std::size_t used = 0;    // in this split
+            bool no_room = false;    // for another copy
         };
 
         enum class kind
@@ -219,29 +260,23 @@ namespace ggml_tensix {
                 // the top of its range.
                 std::uint64_t lo = bundle_.dram.address;
                 std::uint64_t hi = lo + bundle_.dram.size_per_bank;
-                for (auto const& r : bundle_.recordings)
-                {
-                    for (auto const& region : r.reserved)
-                    {
-                        std::uint64_t const end = region.address + region.size_per_bank;
-                        if (region.address >= hi || end <= lo)
-                            continue;
-                        if (region.address >= lo + (hi - lo) / 2)
-                            hi = std::min(hi, region.address);
-                        else
-                            lo = std::max(lo, end);
-                    }
-                }
+                for_each_reserved([&](bundle::region const& region) {
+                    std::uint64_t const end = region.address + region.size_per_bank;
+                    if (region.address >= hi || end <= lo)
+                        return;
+                    if (region.address >= lo + (hi - lo) / 2)
+                        hi = std::min(hi, region.address);
+                    else
+                        lo = std::max(lo, end);
+                });
                 range_ = {lo, hi - lo};
                 check_clear_of_queue(handover);
                 for (auto const& r : bundle_.recordings)
                 {
-                    auto& l = recordings_.emplace_back(loaded_recording{&r,
-                        replay::CommandList({reinterpret_cast<std::byte const*>(r.image.data()),
-                                                r.image.size()},
-                            device_),
-                        {}, {}});
-                    l.list.write_to_device(chip_->memory());
+                    auto& l = recordings_.emplace_back(
+                        loaded_recording{&r, {replay::CommandList(image_of(r.image), device_), {}}});
+                    l.list.list.write_to_device(chip_->memory());
+                    l.list.list.release_host_copies();
                     // the geometry of the layer the recordings were made for
                     if (r.op == "RMS_NORM" && r.shape.size() == 4 && r.shape[1] > 1)
                         head_size_ = r.shape[3];
@@ -253,12 +288,19 @@ namespace ggml_tensix {
                     }
                 }
 
+                for (auto const& s : bundle_.sequences)
+                {
+                    auto& l = sequences_.emplace_back(loaded_sequence{&s, {}, {}});
+                    for (std::uint32_t const i : s.operations)
+                        l.operations.push_back(&recordings_[i]);
+                }
+
                 total_ = range_.size_per_bank / page_ * page_ * banks_;
                 free_.emplace(first_address, total_);
                 allocate_own_buffers();
-                GGML_LOG_INFO("ggml-tensix: replay engine, %zu recordings (%s), %zu DRAM banks, "
+                GGML_LOG_INFO("ggml-tensix: replay engine, %zu recordings, %zu sequences (%s), %zu DRAM banks, "
                               "%.1f GiB for tensors at 0x%llx a bank, the command queue at 0x%x\n",
-                    recordings_.size(), bundle_.description.c_str(), banks_,
+                    recordings_.size(), sequences_.size(), bundle_.description.c_str(), banks_,
                     double(total_) / double(1ull << 30),
                     static_cast<unsigned long long>(range_.address), handover.cq.dram_base);
             }
@@ -637,6 +679,25 @@ namespace ggml_tensix {
                 // the per-step data is checked again in the next split
                 positions_checked_ = nullptr;
                 mask_checked_ = nullptr;
+                try
+                {
+                    send_planned(true);
+                }
+                catch (...)
+                {
+                    planned_.clear();    // not in the next split
+                    throw;
+                }
+                note_sent();
+                for (auto& s : sequences_)
+                    s.used = 0;
+                wait_for_queue();
+            }
+
+        private:
+            // For what was sent; what is only planned stays so
+            void wait_for_queue()
+            {
                 if (broken_)
                     throw std::runtime_error(broken_message);
                 if (!pending_)
@@ -650,7 +711,6 @@ namespace ggml_tensix {
                     GGML_LOG_DEBUG("ggml-tensix: engine waited %.3f ms\n", watch.ms());
             }
 
-        private:
             static constexpr char const* broken_message =
                 "ggml-tensix: writing to the command queue failed before, it can't be used any more";
 
@@ -707,12 +767,24 @@ namespace ggml_tensix {
                                                      "command queue: it was recorded with other settings");
                     };
                     check(bundle_.dram);
-                    for (auto const& r : bundle_.recordings)
-                    {
-                        for (auto const& region : r.reserved)
-                            check(region);
-                    }
+                    for_each_reserved(check);
                 }
+            }
+
+            // The memory that the bundle's recordings need where they were
+            // made. The commands of a sequence don't, see bundle::sequence.
+            template <typename F>
+            void for_each_reserved(F&& f) const
+            {
+                for (auto const& r : bundle_.recordings)
+                    std::ranges::for_each(r.reserved, f);
+                for (auto const& s : bundle_.sequences)
+                    std::ranges::for_each(s.binaries, f);
+            }
+
+            static ttsl::Span<std::byte const> image_of(std::string const& image)
+            {
+                return {reinterpret_cast<std::byte const*>(image.data()), image.size()};
             }
 
             void load_bundle()
@@ -1300,55 +1372,167 @@ namespace ggml_tensix {
             }
 
             // Replays r with its tensor parameters at the given bank addresses
-            // and its runtime parameters at the given values, patching what
-            // changed since its last replay: a parameter's recorded words with
-            // the tensor's bank address in front
+            // and its runtime parameters at the given values: now, or together
+            // with the next ones if they may become a sequence
             void replay_with(loaded_recording& r,
                 std::initializer_list<std::pair<char const*, std::uint32_t>> tensors,
                 std::vector<std::pair<std::string, std::uint32_t>> const& runtime = {})
             {
-                replay::ArgPatch patch;
-                std::vector<std::pair<char const*, std::uint32_t>> changed;
-                for (auto const& [name, address] : tensors)
+                planned_.push_back({&r, tensors, runtime});
+                send_planned(false);
+            }
+
+            // Whether the planned replays are the first ones of s, or all of
+            // it. Each has to give all of its parameters: what isn't given
+            // keeps the value it was recorded with, which is another one in the
+            // sequence.
+            bool may_become(loaded_sequence const& s) const
+            {
+                std::size_t const n = std::min(planned_.size(), s.operations.size());
+                return std::equal(planned_.begin(), planned_.begin() + std::ptrdiff_t(n), s.operations.begin(),
+                    [](planned_replay const& p, loaded_recording const* r) {
+                        return p.recording == r && p.tensors.size() == r->recording->parameters.size() &&
+                            p.runtime.size() == r->recording->runtime.size();
+                    });
+            }
+
+            // Sends the planned replays, in order: the longest sequence that
+            // they begin with, or the first one alone. Keeps them as long as
+            // they may still become a sequence, unless all have to go.
+            void send_planned(bool all)
+            {
+                while (!planned_.empty())
                 {
-                    auto const p = r.patched.find(name);
-                    if (p != r.patched.end() && p->second == address)
-                        continue;
-                    std::vector<std::uint32_t> words = parameter(r, name).words;
-                    words.front() = address;
-                    patch.tensor_args.emplace(name, std::move(words));
-                    changed.emplace_back(name, address);
+                    loaded_sequence* found = nullptr;
+                    for (auto& s : sequences_)
+                    {
+                        if (!may_become(s))
+                            continue;
+                        if (planned_.size() < s.operations.size())
+                        {
+                            if (!all)
+                                return;
+                        }
+                        else if (found == nullptr || found->operations.size() < s.operations.size())
+                        {
+                            found = &s;
+                        }
+                    }
+                    loaded_list* const copy = found != nullptr ? next_copy(*found) : nullptr;
+                    std::size_t const n = copy != nullptr ? found->operations.size() : 1;
+                    // taken out first: after a failure they aren't sent again
+                    std::vector<planned_replay> replays(std::make_move_iterator(planned_.begin()),
+                        std::make_move_iterator(planned_.begin() + std::ptrdiff_t(n)));
+                    planned_.erase(planned_.begin(), planned_.begin() + std::ptrdiff_t(n));
+                    loaded_list& list = copy != nullptr ? *copy : replays.front().recording->list;
+                    ++(copy != nullptr ? sequences_sent_ : singles_sent_);
+                    send(list, std::move(replays), copy != nullptr);
                 }
-                for (auto const& [name, value] : runtime)
+            }
+
+            // The copy of s for the next time that this split has it; none if
+            // there is no memory for another one
+            loaded_list* next_copy(loaded_sequence& s)
+            {
+                if (s.used == s.copies.size() && !s.no_room)
                 {
-                    auto const p = r.patched_runtime.find(name);
-                    if (p != r.patched_runtime.end() && p->second == value)
-                        continue;
-                    patch.runtime_args[name] = value;
+                    zone const z("load a sequence");
+                    device_address const at = allocate(std::size_t(s.sequence->commands.size_per_bank) * banks_);
+                    if (at == 0)
+                    {
+                        s.no_room = true;
+                        GGML_LOG_WARN("ggml-tensix: no memory for copy %zu of sequence %s, its operations are "
+                                      "replayed one by one\n",
+                            s.copies.size() + 1, s.sequence->name.c_str());
+                    }
+                    else
+                    {
+                        replay::CommandList list(image_of(s.sequence->image), device_, {0, 0}, bank_address_of(at));
+                        auto& copy = s.copies.emplace_back(loaded_list{std::move(list), {}});
+                        // the first one brings the kernels for all
+                        copy.list.write_to_device(chip_->memory(), s.copies.size() == 1);
+                        copy.list.release_host_copies();
+                    }
+                }
+                return s.used == s.copies.size() ? nullptr : &s.copies[s.used++];
+            }
+
+            // Replays l for these replays, patching what changed since the last
+            // time: a tensor parameter's recorded words with the tensor's bank
+            // address in front
+            void send(loaded_list& l, std::vector<planned_replay> replays, bool sequence)
+            {
+                replay::ArgPatch patch;
+                for (std::size_t i = 0; i != replays.size(); ++i)
+                {
+                    auto const& [recording, tensors, runtime] = replays[i];
+                    planned_replay const* const before = i < l.patched.size() ? &l.patched[i] : nullptr;
+                    auto const name_of = [&](std::string const& name) {
+                        return sequence ? bundle::parameter_name(i, name) : name;
+                    };
+                    for (std::size_t p = 0; p != tensors.size(); ++p)
+                    {
+                        if (before != nullptr && p < before->tensors.size() && before->tensors[p] == tensors[p])
+                            continue;
+                        auto const& [name, address] = tensors[p];
+                        std::vector<std::uint32_t> words = parameter(*recording, name).words;
+                        words.front() = address;
+                        patch.tensor_args.emplace(name_of(name), std::move(words));
+                    }
+                    for (std::size_t p = 0; p != runtime.size(); ++p)
+                    {
+                        if (before == nullptr || p >= before->runtime.size() || before->runtime[p] != runtime[p])
+                            patch.runtime_args.emplace(name_of(runtime[p].first), runtime[p].second);
+                    }
                 }
                 if (broken_)
                     throw std::runtime_error(broken_message);
                 pending_ = true;    // from here on, so that a failure halfway counts
                 if (!patch.tensor_args.empty() || !patch.runtime_args.empty())
                 {
-                    // what the device holds is remembered once the patch is
-                    // queued, so a failure can't leave a value it doesn't have
                     zone const z("write arguments");
-                    use_queue([&] { r.list.update_args(*cq_, patch); });
-                    for (auto const& [name, address] : changed)
-                        r.patched[name] = address;
-                    for (auto const& [name, value] : patch.runtime_args)
-                        r.patched_runtime[name] = value;
+                    use_queue([&] { l.list.update_args(*cq_, patch); });
                 }
-                zone const z("write commands");
-                use_queue([&] { r.list.replay(*cq_, workers_); });
+                // what the device holds is remembered once the patch is queued,
+                // so a failure can't leave a value it doesn't have
+                l.patched = std::move(replays);
+                zone const z(sequence ? "write commands of a sequence" : "write commands");
+                use_queue([&] { l.list.replay(*cq_, workers_); });
+            }
+
+            // Says it once for each kind of step that none of the sequences
+            // was in it, although it has enough operations for one
+            void note_sent()
+            {
+                std::size_t const singles = std::exchange(singles_sent_, 0);
+                std::size_t const sequences = std::exchange(sequences_sent_, 0);
+                if (singles + sequences == 0)
+                    return;
+                if (log_times())
+                    GGML_LOG_DEBUG("ggml-tensix: engine replayed %zu sequences and %zu single operations\n",
+                        sequences, singles);
+                bool const could = std::ranges::any_of(
+                    sequences_, [&](loaded_sequence const& s) { return s.operations.size() <= singles; });
+                if (sequences == 0 && could && without_sequence_.insert(singles).second)
+                    GGML_LOG_INFO("ggml-tensix: no sequence of the bundle is in this step, its %zu operations are "
+                                  "replayed one by one\n",
+                        singles);
             }
 
             // Data a replay reads (rope's rows, attention's position) is
-            // written directly; what is still queued may read the old values
-            void before_rewriting_data()
+            // written directly; what is still queued may read the old values.
+            // What is only planned stays so, if it doesn't read this data.
+            void before_rewriting_data(device_address own, std::size_t size)
             {
-                finish();
+                std::uint32_t const first = address_of_own(own);
+                std::uint32_t const last = first + std::uint32_t(round_up(size, alignment()) / banks_);
+                bool const read = std::ranges::any_of(planned_, [&](planned_replay const& p) {
+                    return std::ranges::any_of(
+                        p.tensors, [&](auto const& t) { return t.second >= first && t.second < last; });
+                });
+                if (read)
+                    send_planned(true);
+                wait_for_queue();
             }
 
             ///////////////////////////////////////////////////////////////////
@@ -1492,7 +1676,8 @@ namespace ggml_tensix {
                 std::vector<std::int32_t> const p = read_values<std::int32_t>(pos, tokens);
                 if (p != rope_positions_ || freq_base != rope_freq_base_)
                 {
-                    before_rewriting_data();
+                    // rope reads both, so one tells for the other
+                    before_rewriting_data(cos_, extent(head_size_ / layout::tile, layout::bf16_tile_bytes));
                     zone const z("write positions");
                     std::size_t const half = head_size_ / 2;
                     std::vector<float> cos(layout::tile * head_size_, 0.0f), sin(cos.size(), 0.0f);
@@ -1625,7 +1810,7 @@ namespace ggml_tensix {
                 std::size_t const rows = std::size_t(node->src[0]->ne[1]);
                 if (rows != rows_in_use_value_)
                 {
-                    before_rewriting_data();
+                    before_rewriting_data(rows_in_use_, layout::bf16_tile_bytes);
                     zone const z("write rows in use");
                     std::vector<float> values(layout::tile * layout::tile, 0.0f);
                     for (std::size_t i = 0; i != rows; ++i)
@@ -1678,6 +1863,24 @@ namespace ggml_tensix {
                 return offset_in_root(a) / bytes;
             }
 
+            // Replays an ARGMAX. With GGML_TENSIX_TIME_ARGMAX=1 it waits for
+            // the card before and after that, so that the time it takes there
+            // is seen apart from the output layer's. That makes a step longer.
+            void choose_tokens(loaded_recording& r, std::uint32_t input, std::uint32_t output)
+            {
+                static bool const timed = env("GGML_TENSIX_TIME_ARGMAX") == "1";
+                if (timed)
+                    finish();
+                zone const z(timed ? "choose tokens, timed" : "choose tokens");
+                stopwatch const watch;
+                replay_with(r, {{"input", input}, {"output", output}});
+                if (!timed)
+                    return;
+                finish();
+                if (log_times())
+                    GGML_LOG_DEBUG("ggml-tensix: engine chose tokens in %.3f ms\n", watch.ms());
+            }
+
             // The tokens of the first `rows` rows of the logits into picked_,
             // with the recording for the next power of two. Without one
             // picked_ is empty. Waits for the queue: a step's tokens are the
@@ -1694,8 +1897,7 @@ namespace ggml_tensix {
                 if (r == nullptr)
                     return;
                 // its output is one page, in bank 0, with an index for each row
-                replay_with(*r, {{"input", address_of_tensor(logits, kind::activations)},
-                                    {"output", address_of_own(tokens_)}});
+                choose_tokens(*r, address_of_tensor(logits, kind::activations), address_of_own(tokens_));
                 finish();
                 zone const z("read tokens");
                 stopwatch const watch;
@@ -1774,7 +1976,7 @@ namespace ggml_tensix {
                     std::uint32_t const input = address_of_tensor(a, kind::activations);
                     // one 32-bit word at the start of its buffer, in bank 0
                     auto const output = static_cast<std::uint32_t>(bank_address_of(address_of(node->data)));
-                    replay_with(*r, {{"input", input}, {"output", output}});
+                    choose_tokens(*r, input, output);
                     return;
                 }
                 finish();
@@ -1984,7 +2186,7 @@ namespace ggml_tensix {
                 }
                 if (positions != cur_pos_values_)
                 {
-                    before_rewriting_data();
+                    before_rewriting_data(cur_pos_, max_rows * page_ * banks_);
                     zone const z("write positions");
                     // a page for each token, all in bank 0, one after the
                     // other: written as one page
@@ -2149,6 +2351,12 @@ namespace ggml_tensix {
             replay::WorkerState workers_;
             replay::CommandQueue* cq_ = nullptr;    // the chip's
             std::vector<loaded_recording> recordings_;
+            std::vector<loaded_sequence> sequences_;
+            std::deque<planned_replay> planned_;    // not sent yet
+            // since the last finish()
+            std::size_t sequences_sent_ = 0, singles_sent_ = 0;
+            // note_sent(): the numbers of operations it was said for
+            std::set<std::size_t> without_sequence_;
             std::size_t banks_ = 0;
             std::size_t page_ = 64;
             bundle::region range_;
