@@ -86,6 +86,7 @@
 #include "gguf.h"
 #include "llama.h"
 
+#include "bundle.hpp"    // ggml-tensix: the recordings of a bundle
 #include "layout.hpp"    // ggml-tensix: the device's values of the conversions
 
 #include <algorithm>
@@ -564,6 +565,17 @@ namespace {
         {"attn", 0.0475}, {"attn_out", 0.060}, {"ffn_inp", 0.062}, {"ffn_out", 0.0915}, {"l_out", 0.0935}};
     // the first of them that attention has a part in: attn
     constexpr std::size_t first_attended = 3;
+
+    // Whether the backend's bundle has a recording of the operation
+    bool bundle_has(char const* op)
+    {
+        char const* const path = std::getenv("GGML_TENSIX_BUNDLE");
+        if (path == nullptr)
+            return false;
+        std::ifstream in(path, std::ios::binary);
+        auto const recordings = ggml_tensix::bundle::load(in).recordings;
+        return std::any_of(recordings.begin(), recordings.end(), [&](auto const& r) { return r.op == op; });
+    }
 
     struct layer_outputs
     {
@@ -1526,7 +1538,7 @@ namespace {
                 // except from attention on if the bundle has a recording of
                 // its own for 32 tokens that start at a multiple of 32
                 bool const block = tokens == int(layout::tile) && streams == 1 &&
-                    in.cell_of(0) % int(layout::tile) == 0;
+                    in.cell_of(0) % int(layout::tile) == 0 && bundle_has("FLASH_ATTN_EXT_BLOCK");
                 if (one_by_one && tokens > 1 && hidden < 0)
                 {
                     layer_outputs const single = run_layer_one_by_one(tensix, weights, p, in);
