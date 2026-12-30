@@ -354,10 +354,11 @@ namespace {
 
     void device_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props* props)
     {
+        // makes the engine, which the description then tells about
+        device_get_memory(dev, &props->memory_free, &props->memory_total);
         props->name = device_get_name(dev);
         props->description = device_get_description(dev);
         props->type = device_get_type(dev);
-        device_get_memory(dev, &props->memory_free, &props->memory_total);
         props->device_id = nullptr;    // not a PCI device seen from here
         props->caps = {
             /* .async                 = */ false,

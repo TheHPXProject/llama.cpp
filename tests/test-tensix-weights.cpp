@@ -122,6 +122,22 @@ namespace {
             h.tensors[1].form == weights_form::raw && raw.size() == 400 && std::memcmp(raw.data(), v.data(), 400) == 0);
     }
 
+    // NaN and infinity stay what they are in bfloat16
+    void special_values()
+    {
+        auto const from_bits = [](std::uint32_t b) {
+            float v;
+            std::memcpy(&v, &b, sizeof(v));
+            return v;
+        };
+        auto const is_nan = [](std::uint16_t h) { return (h & 0x7f80u) == 0x7f80u && (h & 0x7fu) != 0; };
+        check("NaN in bfloat16",
+            is_nan(layout::to_bf16(from_bits(0x7f800001u))) && is_nan(layout::to_bf16(from_bits(0xff800001u))) &&
+                is_nan(layout::to_bf16(from_bits(0x7fc00000u))));
+        check("infinity in bfloat16",
+            layout::to_bf16(from_bits(0x7f800000u)) == 0x7f80u && layout::to_bf16(from_bits(0xff800000u)) == 0xff80u);
+    }
+
     void headers()
     {
         weights_header h;
@@ -207,6 +223,7 @@ int main()
     // more rows than are converted at a time, and not a multiple of them
     matrices(GGML_TYPE_Q8_0, 32, 2 * weights_block + 64);
     vectors();
+    special_values();
     headers();
     identities();
     std::printf("%s\n", failed == 0 ? "all tests passed" : "some tests FAILED");
