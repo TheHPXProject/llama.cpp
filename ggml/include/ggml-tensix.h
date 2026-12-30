@@ -7,8 +7,7 @@
 // The backend is driven from a Linux node of the card itself (an L2CPU), not
 // from a host: its tensors live in the card's memory, and the operations run
 // on the Tensix cores by replaying command lists that tt-metal recorded at
-// build time (see the design note in the hpx-tenstorrent-p150a study,
-// chapter 21, design/llama-backend.md).
+// build time.
 //
 // Where the card isn't there, the backend can emulate it: its memory is then
 // host memory behind the same interface, and the operations are computed on
