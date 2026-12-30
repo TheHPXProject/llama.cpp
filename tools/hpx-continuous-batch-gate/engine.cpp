@@ -458,6 +458,7 @@ engine::engine(engine_options opts)
 {
     part_sink_  = std::move(opts.lib.part_sink);
     evict_sink_ = std::move(opts.lib.evict_sink);
+    step_sink_  = std::move(opts.lib.step_sink);
     fail_resident_save_ = opts.gate_test.fail_resident_save;
     if (opts.lib.ctx == nullptr) {
         throw std::invalid_argument(
@@ -1321,7 +1322,7 @@ void engine::publish_token(seq_state & seq, int32_t token_id) {
      && !result_.metrics.tokens_emitted_per_iter.empty()) {
         result_.metrics.tokens_emitted_per_iter.back()++;
     }
-    if (!seq.stream_enabled || seq.stream_closed) return;
+    step_.new_tokens++;
     // N3.1 (Exp 13): stamp the first non-terminal token publish on
     // this seq when the option is on. Guarded by the seq's prior
     // -1 sentinel so each request's first publish is captured
@@ -1330,6 +1331,7 @@ void engine::publish_token(seq_state & seq, int32_t token_id) {
     if (enable_responsiveness_timing_ && seq.t_first_publish_us == -1) {
         seq.t_first_publish_us = now_us();
     }
+    if (!seq.stream_enabled || seq.stream_closed) return;
     try {
         seq.stream_channel.set(
             token_stream_event{token_id, stream_event_kind::token,
@@ -4053,6 +4055,7 @@ int32_t engine::iter_build_batch(int32_t iter, llama_batch & batch,
                 chunk = prefill_budget_rows_;
             }
             assert((start < n) ? (chunk > 0) : (chunk == 0));
+            step_.prompt_tokens += chunk;
             for (int32_t l = 0; l < chunk; l++) {
                 const int32_t p = start + l;
                 // logits only on the final prompt token of the FINAL
@@ -4941,6 +4944,8 @@ void engine::run_body() {
         // P9: build per-iter llama_batch (admitted-prefill rows OR
         // regular decode rows). Returns 0 → defensive break.
         std::vector<int32_t> active_idx;
+        step_ = {};
+        const int64_t step_begin_us = step_sink_ ? now_us() : 0;
         if (iter_build_batch(iter, batch, active_idx) == 0) break;
 
         // ---- Phase DECODE — THE single llama_decode site per iter.
@@ -4968,6 +4973,12 @@ void engine::run_body() {
             result_.metrics.update_iterations = iter;
             finalize_wall_ms();
             return;
+        }
+
+        if (step_sink_) {
+            step_.sequences   = static_cast<int32_t>(active_idx.size());
+            step_.duration_us = now_us() - step_begin_us;
+            step_sink_(step_);
         }
 
         // One frame per iteration: the profiler then shows the time of each

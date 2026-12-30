@@ -34,6 +34,10 @@
 //   - no token is emitted before the prefill-completing iter;
 //   - the prefill-completing iter is the first to emit a token.
 //
+// Each case also checks lib.step_sink: it reports every step, with the same
+// numbers as the diagnostics, and the time of the first token, which a request
+// without a stream has as well.
+//
 // HPX-native boundary: this TU calls llama.cpp APIs only for backend /
 // model / context setup, tokenization, and cleanup. All llama execution
 // lives inside eng.run() on the single hpx::async task per case. No
@@ -130,6 +134,10 @@ struct run_outcome {
     int32_t              admitted_count  = 0;
     std::vector<int32_t> prefill_rows_per_iter;
     std::vector<int32_t> tokens_emitted_per_iter;
+    std::vector<step_report> steps;
+    int64_t              admitted_us    = -1;
+    int64_t              first_token_us = -1;
+    int64_t              complete_us    = -1;
 };
 
 constexpr auto k_wait_timeout = std::chrono::milliseconds(15000);
@@ -170,6 +178,10 @@ run_outcome run_one(llama_model *                    model,
     opts.lib.initial_idle_slots   = 1;
     opts.lib.keep_alive           = true;
     opts.lib.prefill_budget_rows  = B;            // Slice C knob under test
+    opts.lib.enable_responsiveness_timing = true;
+    opts.lib.step_sink = [&out](const step_report & step) {
+        out.steps.push_back(step);
+    };
     opts.preload.prompt_tokens    = &prompt;
     opts.preload.budgets          = {};
     opts.preload.waiting_queue    = &empty_waiting;
@@ -218,6 +230,9 @@ run_outcome run_one(llama_model *                    model,
         out.n_decoded       = rr.n_decoded;
         out.hash            = rr.hash;
         out.generated_size  = rr.generated_tokens.size();
+        out.admitted_us     = rr.t_admitted_us;
+        out.first_token_us  = rr.t_first_publish_us;
+        out.complete_us     = rr.t_complete_us;
         out.decode_failures = er.decode_failures;
         out.residual_kv_ok  = er.residual_kv_ok;
         out.admitted_count  = er.admitted_count;
@@ -299,6 +314,24 @@ std::string check_completed(const run_outcome & o, const char * label) {
     if (o.prefill_rows_per_iter.empty()) {
         return std::string(label) +
                ": prefill diagnostics empty (LLAMA_HPX_DIAG_METRICS off?)";
+    }
+    if (o.steps.size() != o.prefill_rows_per_iter.size()) {
+        return std::string(label) + ": " + std::to_string(o.steps.size()) +
+               " steps reported, not " +
+               std::to_string(o.prefill_rows_per_iter.size());
+    }
+    for (size_t i = 0; i < o.steps.size(); i++) {
+        const step_report & step = o.steps[i];
+        if (step.prompt_tokens != o.prefill_rows_per_iter[i] ||
+            step.new_tokens != o.tokens_emitted_per_iter[i] ||
+            step.sequences != 1 || step.duration_us <= 0) {
+            return std::string(label) + ": wrong report of step " +
+                   std::to_string(i);
+        }
+    }
+    if (o.admitted_us < 0 || o.first_token_us <= o.admitted_us ||
+        o.complete_us < o.first_token_us) {
+        return std::string(label) + ": wrong time of the first token";
     }
     return "";
 }

@@ -265,6 +265,16 @@ struct admitted_stream_handoff {
     token_stream_receiver rx;
 };
 
+// What one step of the engine did (engine_options::lib.step_sink)
+struct step_report {
+    int32_t prompt_tokens = 0;  // computed for prompts
+    int32_t new_tokens    = 0;  // picked for replies, without their ends
+    int32_t sequences     = 0;  // had a token in the step
+    // the whole step, from building its batch on. Includes ending requests, for
+    // instance saving their sessions, as the other requests wait for that
+    int64_t duration_us   = 0;
+};
+
 // ---- Per-request snapshot (the only thing crossing the engine boundary) -
 struct request_result {
     uint64_t                 hash                 = 0;
@@ -282,7 +292,7 @@ struct request_result {
     // Semantics:
     //   t_admitted_us         set at admit_one bind site (live admission)
     //   t_first_publish_us    set at the first publish_token call for
-    //                         this seq (streaming requests only)
+    //                         this seq, also without a stream
     //   t_complete_us         set in finalize_and_fulfill, just before
     //                         the request_status::completed promise
     //   t_cancel_observed_us  set in cancel_and_fulfill (active cancel)
