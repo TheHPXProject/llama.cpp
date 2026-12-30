@@ -284,6 +284,16 @@ struct engine_options {
         // returns after every call has returned. Empty (default):
         // evictions aren't reported.
         std::function<void(std::string session_id, bool stored)> evict_sink;
+
+        // Called after each step with what it did, for instance to count
+        // the tokens while the requests are still running. Called on the
+        // engine task, so that the next step waits for it: it has to be
+        // short, and must not throw. A request that ends with the step can
+        // have its result before. Applies to the steps for requests from
+        // submit_request and the waiting queue, not to the first prompts of
+        // the preloaded ones. Empty (default): nothing is reported, and the
+        // clock isn't read for it.
+        std::function<void(const step_report &)> step_sink;
     } lib;
 
     // M4e: preload bucket. Ctor-time seeding for the gate / preload
@@ -738,6 +748,9 @@ private:
                         std::vector<eviction_report> * held = nullptr);
     void report_eviction(eviction_report r);
     std::function<void(std::string, bool)> evict_sink_;
+    // what the current step has done so far, for step_sink_
+    std::function<void(const step_report &)> step_sink_;
+    step_report step_;
     // gate_test.fail_resident_save, and the save_resident calls so far
     int32_t fail_resident_save_ = -1;
     int32_t resident_saves_     = 0;
