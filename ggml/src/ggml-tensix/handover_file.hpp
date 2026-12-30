@@ -32,7 +32,8 @@
 
 #pragma once
 
-#include "locks.hpp"    // first, see there
+#include "locks.hpp"    // these two first, see there
+#include "zones.hpp"
 
 #include "command_queue.hpp"    // tt_metal_replay
 #include "device_memory.hpp"
@@ -168,8 +169,9 @@ namespace ggml_tensix {
 
         // The same memory for the command queue, which still has to write its
         // last notes after stop_writes()
-        tt::tt_metal::replay::DeviceMemory& for_queue() noexcept
+        tt::tt_metal::replay::DeviceMemory& for_queue(tt::tt_metal::replay::CommandQueueSettings const& queue)
         {
+            for_queue_.set_place_of_queue(queue);
             return for_queue_;
         }
 
@@ -196,23 +198,47 @@ namespace ggml_tensix {
             void write(
                 std::uint32_t x, std::uint32_t y, std::uint64_t address, void const* src, std::size_t size) override
             {
+                space_.writes();
                 all_.write(x, y, address, src, size, true);
             }
             void read(std::uint32_t x, std::uint32_t y, std::uint64_t address, void* dst, std::size_t size) override
             {
-                all_.read(x, y, address, dst, size);
+                space_.reads(x, y, address);
+                end_wait_on_error([&] { all_.read(x, y, address, dst, size); });
             }
             void fence() override
             {
+                space_.writes();
                 all_.fence();
             }
             void yield() override
             {
-                all_.yield();
+                space_.yields();
+                end_wait_on_error([&] { all_.yield(); });
+            }
+            void set_place_of_queue(tt::tt_metal::replay::CommandQueueSettings const& queue)
+            {
+                space_.set_place(queue.prefetcher_noc_x, queue.prefetcher_noc_y, queue.prefetch_q_rd_addr);
             }
 
         private:
+            // nothing in the catch block suspends
+            template <typename F>
+            void end_wait_on_error(F&& f)
+            {
+                try
+                {
+                    f();
+                }
+                catch (...)
+                {
+                    space_.writes();
+                    throw;
+                }
+            }
+
             one_at_a_time& all_;
+            queue_space_wait space_;    // for Tracy
         };
 
         void write(std::uint32_t x, std::uint32_t y, std::uint64_t address, void const* src, std::size_t size,
@@ -313,7 +339,7 @@ namespace ggml_tensix {
                 known_ = false;
             }
             memory_ = std::make_unique<one_at_a_time>(memory);
-            queue_ = start_queue(memory_->for_queue(), current_, take_over_, time_limit);
+            queue_ = start_queue(memory_->for_queue(current_.cq), current_, take_over_, time_limit);
             std::lock_guard<mutex> lock(mutex_);
             known_ = true;
         }
