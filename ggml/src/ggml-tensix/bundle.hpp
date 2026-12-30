@@ -24,6 +24,9 @@
 //     factory's arithmetic;
 //   - named attributes the engine checks ggml's operation against (the
 //     norm's epsilon, attention's scale);
+//   - the sequences: several of these operations recorded again as one
+//     command list, which the engine replays instead where a graph has them in
+//     this order;
 //   - whether they were recorded in the simulator or on a card: tt-metal
 //     builds other kernels for the simulator, and nothing in the images says
 //     which ones they are.
@@ -45,7 +48,9 @@
 namespace ggml_tensix::bundle {
 
     inline constexpr char magic[8] = {'G', 'T', 'X', 'B', 'U', 'N', 'D', 'L'};
-    inline constexpr std::uint32_t version = 3;
+    // Version 3 has no sequences. A bundle without any is still written as one
+    inline constexpr std::uint32_t version = 4;
+    inline constexpr std::uint32_t version_without_sequences = 3;
 
     // Element types of the recordings' tensors
     enum class dtype : std::uint32_t
@@ -157,6 +162,27 @@ namespace ggml_tensix::bundle {
         }
     };
 
+    // Several operations in one command list. Its parameters are those of the
+    // recordings it stands for, with the operation's place in the list in
+    // front, see parameter_name(). The commands don't depend on where they are:
+    // the engine puts them where it has room, as often as it needs them, each
+    // time with other tensors. The binaries stay where they were recorded, and
+    // all copies use them.
+    struct sequence
+    {
+        std::string name;
+        std::vector<std::uint32_t> operations;    // indices of contents::recordings
+        region commands;                          // where they were recorded
+        std::vector<region> binaries;
+        std::string image;                        // the file of CommandList::save()
+    };
+
+    // "3.input" for the parameter input of the fourth operation
+    inline std::string parameter_name(std::size_t operation, std::string const& name)
+    {
+        return std::to_string(operation) + "." + name;
+    }
+
     struct contents
     {
         std::string description;    // what made it: tt-metal, settings
@@ -164,6 +190,7 @@ namespace ggml_tensix::bundle {
         std::uint32_t num_banks = 0;
         region dram;                // the banks' range the allocator may use
         std::vector<recording> recordings;
+        std::vector<sequence> sequences;
     };
 
     namespace detail {
@@ -173,10 +200,12 @@ namespace ggml_tensix::bundle {
         void put(std::ostream& out, runtime_parameter const& p);
         void put(std::ostream& out, attribute const& a);
         void put(std::ostream& out, recording const& r);
+        void put(std::ostream& out, sequence const& s);
         void get(std::istream& in, parameter& p);
         void get(std::istream& in, runtime_parameter& p);
         void get(std::istream& in, attribute& a);
         void get(std::istream& in, recording& r);
+        void get(std::istream& in, sequence& s);
 
         template <typename T>
         void put(std::ostream& out, T const& v)
@@ -231,6 +260,14 @@ namespace ggml_tensix::bundle {
             put(out, r.shape);
             put(out, r.runtime);
             put(out, r.attributes);
+        }
+        inline void put(std::ostream& out, sequence const& s)
+        {
+            put(out, s.name);
+            put(out, s.operations);
+            put(out, s.commands);
+            put(out, s.binaries);
+            put(out, s.image);
         }
 
         template <typename T>
@@ -293,17 +330,27 @@ namespace ggml_tensix::bundle {
             get(in, r.runtime);
             get(in, r.attributes);
         }
+        inline void get(std::istream& in, sequence& s)
+        {
+            get(in, s.name);
+            get(in, s.operations);
+            get(in, s.commands);
+            get(in, s.binaries);
+            get(in, s.image);
+        }
     }    // namespace detail
 
     inline void save(contents const& c, std::ostream& out)
     {
         out.write(magic, sizeof(magic));
-        detail::put(out, version);
+        detail::put(out, c.sequences.empty() ? version_without_sequences : version);
         detail::put(out, c.description);
         detail::put(out, c.recorded_on);
         detail::put(out, c.num_banks);
         detail::put(out, c.dram);
         detail::put(out, c.recordings);
+        if (!c.sequences.empty())
+            detail::put(out, c.sequences);
     }
 
     inline contents load(std::istream& in)
@@ -314,9 +361,10 @@ namespace ggml_tensix::bundle {
         if (!in || !std::equal(m, m + sizeof(m), magic))
             throw std::runtime_error("ggml-tensix: not a bundle of recordings");
         detail::get(in, v);
-        if (v != version)
+        if (v != version && v != version_without_sequences)
             throw std::runtime_error("ggml-tensix: a bundle of version " + std::to_string(v) +
-                ", this build reads version " + std::to_string(version));
+                ", this build reads versions " + std::to_string(version_without_sequences) + " and " +
+                std::to_string(version));
         contents c;
         detail::get(in, c.description);
         detail::get(in, c.recorded_on);
@@ -325,6 +373,15 @@ namespace ggml_tensix::bundle {
         detail::get(in, c.num_banks);
         detail::get(in, c.dram);
         detail::get(in, c.recordings);
+        if (v == version)
+            detail::get(in, c.sequences);
+        for (auto const& s : c.sequences)
+        {
+            if (s.operations.empty() ||
+                std::any_of(s.operations.begin(), s.operations.end(),
+                    [&](std::uint32_t i) { return i >= c.recordings.size(); }))
+                throw std::runtime_error("ggml-tensix: sequence " + s.name + " of operations the bundle hasn't");
+        }
         return c;
     }
 }    // namespace ggml_tensix::bundle
