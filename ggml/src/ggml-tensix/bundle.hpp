@@ -121,6 +121,9 @@ namespace ggml_tensix::bundle {
     //   SET_ROWS        the cache [1, kv heads, capacity, head size], a row of
     //                   the input [1, kv heads, 32, head size] into it;
     //                   "input", "cache"; runtime parameters of the position
+    //   SET_ROWS_BLOCK  the cache as for SET_ROWS, all 32 rows of the input
+    //                   into the cells from a multiple of 32 on; "input",
+    //                   "cache"; runtime parameters of the first cell
     //   FLASH_ATTN_EXT  the caches [1, kv heads, capacity, head size], decode
     //                   attention of q [1, 1, heads, head size] up to the
     //                   position in "cur_pos"; "q", "k", "v", "cur_pos",

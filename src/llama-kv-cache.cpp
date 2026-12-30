@@ -744,7 +744,12 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            // a sequence in a stream of its own has its tokens in the cells of their positions
+            auto ubatch = n_stream == n_seq_max ? balloc.split_aligned(n_ubatch) : llama_ubatch{};
+
+            if (ubatch.n_tokens == 0) {
+                ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            }
 
             if (ubatch.n_tokens == 0) {
                 break;

@@ -90,9 +90,11 @@
 //                    when decoding): a copy. A token's id by its index, for
 //                    llama.cpp's samplers, runs on the host
 //   SET_ROWS         K or V rows into the cache: a replay per row, the row
-//                    and the cell in runtime parameters; other forms (more
-//                    than 32 rows, an input in another layout) run on the
-//                    host, since the cache can only be written here
+//                    and the cell in runtime parameters, or one replay for
+//                    32 rows that fill a tile row of cells, if the bundle has
+//                    a recording for it; other forms (more than 32 rows, an
+//                    input in another layout) run on the host, since the
+//                    cache can only be written here
 //   FLASH_ATTN_EXT   attention over the cache: q transposed to heads as
 //                    rows, for all tokens at once, sdpa_decode for one token
 //                    after the other, each up to its position in a cur_pos
@@ -1806,6 +1808,24 @@ namespace ggml_tensix {
                     {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
             }
 
+            // Copies all tiles of the input, so 32 rows at a time. Older
+            // bundles don't have it.
+            loaded_recording* kv_block_recording() const
+            {
+                return find_recording("SET_ROWS_BLOCK",
+                    {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
+            }
+
+            // Whether the cells are a tile row of one stream, in order. The
+            // block isn't used for fewer than 32 rows: it would write the
+            // cells after them, which may be another sequence's.
+            static bool fills_tile_row(std::vector<std::int64_t> const& cells, std::int64_t stream_cells)
+            {
+                return cells.size() == layout::tile && cells.front() % stream_cells % std::int64_t(layout::tile) == 0 &&
+                    std::ranges::adjacent_find(cells, [](std::int64_t a, std::int64_t b) { return b != a + 1; }) ==
+                    cells.end();
+            }
+
             // Rows of an activation (kv heads * head size wide, up to 32) into
             // a cache, an index per row
             bool kv_write_recorded(ggml_tensor const* node) const
@@ -1818,10 +1838,11 @@ namespace ggml_tensix {
                     offset_in_root(node) == 0 && node->type == GGML_TYPE_F16;
             }
 
-            // A replay per row: the row of the input and the cell of its
-            // stream in runtime parameters (the cache's tile row per core, the
-            // row in the tile, the input's row), the stream by its address.
-            // llama.cpp counts the cells over all streams.
+            // One replay for a tile row of cells, otherwise a replay per row:
+            // the row of the input and the cell of its stream in runtime
+            // parameters (the cache's tile row per core, the row in the tile,
+            // the input's row), the stream by its address. llama.cpp counts
+            // the cells over all streams.
             void run_kv_write(ggml_tensor const* node)
             {
                 ggml_tensor const* const src = node->src[0];
@@ -1835,15 +1856,18 @@ namespace ggml_tensix {
                     auto const v = read_values<std::int32_t>(idx, rows);
                     std::copy(v.begin(), v.end(), cells.begin());
                 }
-                loaded_recording& r = *kv_recording();
                 std::uint32_t const input = address_of_tensor(src, kind::activations);
                 std::uint32_t const cache = address_of_tensor(node, kind::cache);
                 std::int64_t const stream_cells = root_of(node)->ne[1], streams = root_of(node)->ne[2];
+                if (std::ranges::any_of(
+                        cells, [&](std::int64_t cell) { return cell < 0 || cell >= stream_cells * streams; }))
+                    throw std::runtime_error("ggml-tensix: a KV index past the cache");
+                loaded_recording* const block =
+                    fills_tile_row(cells, stream_cells) ? kv_block_recording() : nullptr;
+                loaded_recording& r = block != nullptr ? *block : *kv_recording();
                 std::vector<std::pair<std::string, std::uint32_t>> runtime;
-                for (std::size_t row = 0; row != rows; ++row)
+                for (std::size_t row = 0; row != (block != nullptr ? 1 : rows); ++row)
                 {
-                    if (cells[row] < 0 || cells[row] >= stream_cells * streams)
-                        throw std::runtime_error("ggml-tensix: a KV index past the cache");
                     std::uint64_t const cell = std::uint64_t(cells[row] % stream_cells);
                     std::uint32_t const stream = std::uint32_t(cells[row] / stream_cells);
                     runtime.clear();
