@@ -70,6 +70,10 @@
 #include "ggml-blas.h"
 #endif
 
+#ifdef GGML_USE_TENSIX
+#include "ggml-tensix.h"
+#endif
+
 #ifdef GGML_USE_RPC
 #include "ggml-rpc.h"
 #endif
@@ -165,6 +169,9 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_BLAS
         register_backend(ggml_backend_blas_reg());
+#endif
+#ifdef GGML_USE_TENSIX
+        register_backend(ggml_backend_tensix_reg());
 #endif
 #ifdef GGML_USE_RPC
         register_backend(ggml_backend_rpc_reg());
@@ -591,6 +598,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("hrx",      silent, dir_path);
     ggml_backend_load_best("metal",    silent, dir_path);
     ggml_backend_load_best("rpc",      silent, dir_path);
+    ggml_backend_load_best("tensix",   silent, dir_path);  // Tensix cores of a Blackhole card
     ggml_backend_load_best("sycl",     silent, dir_path);
     ggml_backend_load_best("vulkan",   silent, dir_path);
     ggml_backend_load_best("virtgpu",  silent, dir_path);

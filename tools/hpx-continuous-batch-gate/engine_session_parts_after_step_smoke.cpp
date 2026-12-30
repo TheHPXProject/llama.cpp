@@ -22,6 +22,11 @@
 // cache of bfloat16, which the tiles have: the parts must then have tiles, and
 // a part with rows must be refused. Emulated Tensix cores offer tiles with
 // GGML_TENSIX_CACHE_HEADS set to the model's number of K/V heads.
+//
+// --tiles f16 is the same for recorded Tensix programs
+// (GGML_TENSIX_ENGINE=replay): they keep a cache in tiles that llama.cpp sees
+// as F16, and take up to 32 tokens at a time. The test uses 512 cells for each
+// sequence, so the programs have to be recorded for at least as many.
 
 #include "common.h"
 #include "llama.h"
@@ -108,7 +113,8 @@ std::vector<llama_token> concat(std::vector<llama_token> a,
 }
 
 // Whether parts with tiles have the values of the session's state, which
-// llama.cpp gives as rows of bfloat16. Both are compared as F16.
+// llama.cpp gives as rows of the cache's type, bfloat16 or F16. Both are
+// compared as F16.
 bool same_values(const session_part & with_tiles, const session_snapshot & snapshot, uint32_t n_head_kv) {
     const session_seq_state st = session_seq_state_parse(snapshot.kv.data(), snapshot.kv.size(), n_head_kv);
     const session_part_header & h = with_tiles.header;
@@ -121,12 +127,19 @@ bool same_values(const session_part & with_tiles, const session_snapshot & snaps
         return false;
     }
     bool any = false;  // not all of them zero
-    for (size_t at = ids; at < rows.payload.size(); at += sizeof(ggml_bf16_t)) {
-        ggml_bf16_t b;
+    const bool rows_are_f16 = rows.header.layout.k_type == GGML_TYPE_F16;  // V has the same type
+    for (size_t at = ids; at < rows.payload.size(); at += sizeof(ggml_fp16_t)) {
+        ggml_fp16_t r;
         ggml_fp16_t f;
-        std::memcpy(&b, rows.payload.data() + at, sizeof(b));
         std::memcpy(&f, f16.payload.data() + at, sizeof(f));
-        if (ggml_fp32_to_fp16(ggml_bf16_to_fp32(b)) != f) return false;
+        if (rows_are_f16) {
+            std::memcpy(&r, rows.payload.data() + at, sizeof(r));
+        } else {
+            ggml_bf16_t b;
+            std::memcpy(&b, rows.payload.data() + at, sizeof(b));
+            r = ggml_fp32_to_fp16(ggml_bf16_to_fp32(b));
+        }
+        if (r != f) return false;
         any = any || f != 0;
     }
     return any;
@@ -139,6 +152,7 @@ int main(int argc, char ** argv) {
     bool        unified_a = false;
     bool        unified_b = false;
     bool        tiles     = false;
+    bool        tiles_f16 = false;
     // every option has a value; a cache mode is 0 or 1
     bool usage_error = false;
     for (int i = 1; i < argc; i += 2) {
@@ -149,14 +163,15 @@ int main(int argc, char ** argv) {
         } else if ((arg == "--unified-a" || arg == "--unified-b") &&
                    (value == "0" || value == "1")) {
             (arg == "--unified-a" ? unified_a : unified_b) = value == "1";
-        } else if (arg == "--tiles" && (value == "0" || value == "1")) {
-            tiles = value == "1";
+        } else if (arg == "--tiles" && (value == "0" || value == "1" || value == "f16")) {
+            tiles     = value != "0";
+            tiles_f16 = value == "f16";
         } else {
             usage_error = true;
         }
     }
     if (usage_error || model_path.empty()) {
-        std::fprintf(stderr, "usage: %s --model <path> [--unified-a 0|1] [--unified-b 0|1] [--tiles 0|1]\n",
+        std::fprintf(stderr, "usage: %s --model <path> [--unified-a 0|1] [--unified-b 0|1] [--tiles 0|1|f16]\n",
                      argv[0]);
         return 2;
     }
@@ -195,9 +210,13 @@ int main(int argc, char ** argv) {
     cp.n_threads       = 2;
     cp.n_threads_batch = 2;
     if (tiles) {
-        cp.type_k          = GGML_TYPE_BF16;
-        cp.type_v          = GGML_TYPE_BF16;
+        cp.type_k          = tiles_f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+        cp.type_v          = cp.type_k;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;  // V isn't transposed
+    }
+    if (tiles_f16) {
+        cp.n_ctx    = 1024;  // 512 for each of the two sequences
+        cp.n_ubatch = 32;
     }
     cp.kv_unified      = unified_a;
     ctx_a = llama_init_from_model(model, cp);

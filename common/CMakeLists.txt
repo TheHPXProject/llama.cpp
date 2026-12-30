@@ -189,6 +189,16 @@ endif()
 
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
 
+# the locks of log.cpp
+if (GGML_HPX)
+    if (NOT TARGET HPX::hpx)
+        find_package(HPX REQUIRED)
+    endif()
+
+    target_compile_definitions(${TARGET} PRIVATE GGML_USE_HPX)
+    target_link_libraries(${TARGET} PRIVATE HPX::hpx)
+endif()
+
 if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a
     target_link_libraries(${TARGET} PRIVATE -lbsd)

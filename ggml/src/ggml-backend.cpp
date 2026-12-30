@@ -2835,6 +2835,15 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
         case GGML_OP_TOP_K:
         case GGML_OP_ARGMAX:
         case GGML_OP_CONV_2D:
+        // ggml-tensix: activations live in rows of 32 x 32 tiles of bfloat16,
+        // at least one tile row high, whatever the number of tokens
+        case GGML_OP_ADD:
+        case GGML_OP_MUL:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_ROPE:
+        case GGML_OP_GLU:
+        case GGML_OP_GET_ROWS:
+        case GGML_OP_PAD:
             return true;
         default:
             return false;
