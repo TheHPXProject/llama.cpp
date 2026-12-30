@@ -14,6 +14,7 @@ add_library(llama-hpx-engine STATIC
     hpx_runtime.cpp
     kv_cache_access.cpp
     session_parts.cpp
+    shared_prefixes.cpp
     token_guesser.cpp
     trace.cpp)
 target_compile_features(llama-hpx-engine PUBLIC cxx_std_17)
@@ -86,6 +87,7 @@ if(LLAMA_TOOLS_INSTALL AND LLAMA_BUILD_COMMON)
             hpx_runtime.h
             kv_cache_access.h
             session_parts.h
+            shared_prefixes.h
             token_guesser.h
             token_hash.h
             trace.h
@@ -263,6 +265,14 @@ target_link_libraries(llama-hpx-engine-session-id-plumbing-smoke PRIVATE llama-h
 add_executable(llama-hpx-engine-session-resident-finalize-smoke engine_session_resident_finalize_smoke.cpp)
 target_compile_features(llama-hpx-engine-session-resident-finalize-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-session-resident-finalize-smoke PRIVATE llama-hpx-engine)
+
+# The beginnings that prompts of different sessions share
+# (library_options::max_shared_prefixes): the same tokens with and without
+# them, for requests one after the other and at once. Needs --model, a real
+# one.
+add_executable(llama-hpx-engine-shared-prefix-smoke engine_shared_prefix_smoke.cpp)
+target_compile_features(llama-hpx-engine-shared-prefix-smoke PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-engine-shared-prefix-smoke PRIVATE llama-hpx-engine)
 
 # B1 Slice 3: exact-session reuse guard. Proves a same-session request that
 # exactly extends a resident slot is rebound onto that slot with the prefix

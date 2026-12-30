@@ -413,17 +413,6 @@ llama_sampler_ptr build_sampler_chain(const sampling_config & cfg,
     return owner;
 }
 
-// B1 Slice 3: token-level longest-common-prefix length. Used by the
-// exact-session reuse pre-pass to decide whether a resident slot's KV is
-// an exact prefix of a new prompt. Pure comparison; no llama call sites.
-size_t lcp_len(const std::vector<llama_token> & a,
-               const std::vector<llama_token> & b) {
-    const size_t n = std::min(a.size(), b.size());
-    size_t i = 0;
-    while (i < n && a[i] == b[i]) i++;
-    return i;
-}
-
 // B+1: minimum matched prefix length for a PARTIAL same-session LCP reuse
 // to be worthwhile. Below this, the seq_rm tail-trim + lost batch density
 // is not worth it, so the waiter falls back to a normal full prefill.
@@ -478,6 +467,22 @@ engine::engine(engine_options opts)
         kv_cache_.emplace(ctx_);
     } catch (const std::exception & ex) {
         kv_cache_problem_ = ex.what();  // only session parts need it
+    }
+    if (opts.lib.max_shared_prefixes < 0) {
+        throw std::invalid_argument(
+            "engine_options::lib.max_shared_prefixes must be >= 0");
+    }
+    if (opts.lib.max_shared_prefixes > 0) {
+        const std::string unsupported = kv_cache_
+            ? session_model_unsupported(llama_get_model(ctx_))
+            : kv_cache_problem_;
+        if (unsupported.empty()) {
+            shared_prefixes_.emplace(
+                ctx_, *kv_cache_,
+                static_cast<size_t>(opts.lib.max_shared_prefixes));
+        } else {
+            trace::event("shared_prefixes_off reason=%s", unsupported.c_str());
+        }
     }
     if (max_guessed_tokens_ < 0) {
         throw std::invalid_argument(
@@ -2319,7 +2324,7 @@ int32_t engine::find_best_lcp_resident_slot(
         const seq_state & rs = seqs_[s];
         if (!rs.resident_valid) continue;
         if (rs.resident_session_id != session_id) continue;  // same-session only
-        const size_t m = lcp_len(rs.resident_tokens, prompt);
+        const size_t m = common_prefix_length(rs.resident_tokens, prompt);
         if (m == 0) continue;
         const bool better =
             (best < 0)
@@ -3335,6 +3340,7 @@ bool engine::admit_one(int32_t              reuse_seq,
     // that already occupies [0, prefill_start).
     rseq.pos_next               = prefill_start;
     rseq.session_kept_prefix    = prefill_start;
+    rseq.share_prefix           = 0;
     rseq.end_session_on_finish  = false;
     // Slice B: a reused slot starts a fresh prefill. The admitted-prefill
     // pass in iter_build_batch sets these to (size, true) in the admission
@@ -3630,6 +3636,109 @@ bool engine::iter_observe_cancellations(int32_t iter,
     return true;
 }
 
+bool engine::wait_for_shared_prefix() {
+    if (!shared_prefixes_ || waiting_queue_consumable_.empty()) return false;
+    const std::vector<llama_token> & prompt =
+        waiting_queue_consumable_.front().prompt_tokens;
+
+    // The sequence that has the longest beginning in common with the prompt,
+    // and of those the one that has computed the most of it
+    const seq_state * best     = nullptr;
+    size_t            n        = 0;
+    size_t            computed = 0;
+    for (const seq_state & seq : seqs_) {
+        if (seq.done && !seq.resident_valid) continue;
+        const std::vector<llama_token> & tokens =
+            seq.done ? seq.resident_tokens : seq.prompt_tokens;
+        const size_t common = shared_prefixes::usable(
+            common_prefix_length(tokens, prompt), prompt);
+        const size_t have = seq.done
+            ? tokens.size() : static_cast<size_t>(seq.pos_next);
+        if (common > n || (common == n && have > computed)) {
+            best     = &seq;
+            n        = common;
+            computed = have;
+        }
+    }
+    // not worth it if a kept beginning gives nearly the same
+    if (n < shared_prefixes_->kept(prompt) + shared_prefixes::min_tokens) {
+        return false;
+    }
+    if (computed < n) return true;
+    keep_shared_prefix(
+        *best, best->done ? best->resident_tokens : best->prompt_tokens, n);
+    return false;
+}
+
+void engine::keep_shared_prefix(const seq_state &                seq,
+                                const std::vector<llama_token> & tokens,
+                                size_t                           n) {
+    hpx::tracing::mark_event const zone("engine: keep a shared beginning");
+    try {
+        shared_prefixes_->save(seq.seq_id, tokens, n);
+        result_.shared_prefixes_kept_count++;
+        trace::event("shared_prefix_kept seq=%d n_tokens=%zu", seq.seq_id, n);
+    } catch (const std::exception & ex) {
+        trace::event("shared_prefix_not_kept seq=%d n_tokens=%zu error=%s",
+                     seq.seq_id, n, ex.what());
+    }
+}
+
+void engine::keep_computed_prefixes() {
+    if (!shared_prefixes_) return;
+    for (seq_state & seq : seqs_) {
+        if (seq.done || seq.share_prefix == 0) continue;
+        if (seq.pos_next < seq.share_prefix) continue;
+        keep_shared_prefix(seq, seq.prompt_tokens,
+                           static_cast<size_t>(seq.share_prefix));
+        seq.share_prefix = 0;
+    }
+}
+
+bool engine::admit_fresh(int32_t          reuse_seq,
+                         admission_source src,
+                         const char *     src_label,
+                         int32_t          iter,
+                         llama_memory_t   mem) {
+    if (!shared_prefixes_) {
+        return admit_one(reuse_seq, src, src_label, iter, mem);
+    }
+
+    const std::vector<llama_token> & prompt =
+        waiting_queue_consumable_.front().prompt_tokens;
+    size_t start = 0;
+    try {
+        hpx::tracing::mark_event const zone("engine: copy a shared beginning");
+        start = shared_prefixes_->load(reuse_seq, prompt);
+    } catch (const std::exception & ex) {
+        // the sequence is empty, and the whole prompt is computed
+        trace::event("shared_prefix_not_copied seq=%d error=%s", reuse_seq,
+                     ex.what());
+    }
+    // More in common with a request that is no longer here: this one computes
+    // it, and keeps it for the next
+    const size_t recent = shared_prefixes_->in_recent(prompt);
+    const bool   share  = recent >= start + shared_prefixes::min_tokens;
+    shared_prefixes_->remember(prompt);
+
+    if (!admit_one(reuse_seq, src, src_label, iter, mem, /*waiter_idx=*/0,
+                   static_cast<int32_t>(start),
+                   /*skip_empty_kv_check=*/start != 0)) {
+        return false;
+    }
+    if (share) {
+        seqs_[static_cast<size_t>(reuse_seq)].share_prefix =
+            static_cast<int32_t>(recent);
+    }
+    if (start != 0) {
+        result_.shared_prefix_admitted_count++;
+        result_.shared_prefix_tokens += static_cast<int64_t>(start);
+        trace::event("shared_prefix_copied seq=%d n_tokens=%zu", reuse_seq,
+                     start);
+    }
+    return true;
+}
+
 // N3.0 P7: three-source admission priority drain. Order
 // cancel_freed → completion_freed → initial_idle is frozen
 // (Live Admission Slices 3 / 5 / M2f). The cancel_freed source
@@ -3735,12 +3844,13 @@ engine::iter_admission_result engine::iter_run_admissions(
         if (free_due_to_cancel_.empty()) break;
         if (waiting_queue_consumable_.empty()) break;
         if (!may_admit()) break;
+        if (wait_for_shared_prefix()) return r;
         if (!make_room(0, -1, mem)) return r;
         const int32_t reuse_seq = free_due_to_cancel_.front();
         free_due_to_cancel_.pop_front();
 
-        if (!admit_one(reuse_seq, admission_source::cancel_freed,
-                       "cancel_freed", iter, mem)) {
+        if (!admit_fresh(reuse_seq, admission_source::cancel_freed,
+                         "cancel_freed", iter, mem)) {
             r.ok = false;
             return r;
         }
@@ -3757,14 +3867,15 @@ engine::iter_admission_result engine::iter_run_admissions(
         while (!free_due_to_completion_.empty()
             && !waiting_queue_consumable_.empty()
             && may_admit()) {
+            if (wait_for_shared_prefix()) return r;
             if (!make_room(0, -1, mem)) return r;
             const int32_t reuse_seq =
                 free_due_to_completion_.front();
             free_due_to_completion_.pop_front();
 
-            if (!admit_one(reuse_seq,
-                           admission_source::completion_freed,
-                           "completion_freed", iter, mem)) {
+            if (!admit_fresh(reuse_seq,
+                             admission_source::completion_freed,
+                             "completion_freed", iter, mem)) {
                 r.ok = false;
                 return r;
             }
@@ -3783,13 +3894,14 @@ engine::iter_admission_result engine::iter_run_admissions(
     while (!free_idle_.empty()
         && !waiting_queue_consumable_.empty()
         && may_admit()) {
+        if (wait_for_shared_prefix()) return r;
         if (!make_room(0, -1, mem)) return r;
         const int32_t reuse_seq = free_idle_.front();
         free_idle_.pop_front();
 
-        if (!admit_one(reuse_seq,
-                       admission_source::initial_idle,
-                       "initial_idle", iter, mem)) {
+        if (!admit_fresh(reuse_seq,
+                         admission_source::initial_idle,
+                         "initial_idle", iter, mem)) {
             r.ok = false;
             return r;
         }
@@ -3814,6 +3926,7 @@ engine::iter_admission_result engine::iter_run_admissions(
         && may_admit()) {
         const int32_t evict_seq = find_evictable_resident_slot();
         if (evict_seq < 0) break;  // nothing reclaimable; leave waiters
+        if (wait_for_shared_prefix()) return r;
         // sends what the store lacks of the session first, and reports it
         evict_to_store(evict_seq, mem);
         result_.resident_slots_evicted_count++;
@@ -3823,9 +3936,9 @@ engine::iter_admission_result engine::iter_run_admissions(
         if (!make_room(0, -1, mem)) return r;
         const int32_t reuse_seq = free_idle_.front();
         free_idle_.pop_front();
-        if (!admit_one(reuse_seq,
-                       admission_source::evicted_reclaim,
-                       "evicted_reclaim", iter, mem)) {
+        if (!admit_fresh(reuse_seq,
+                         admission_source::evicted_reclaim,
+                         "evicted_reclaim", iter, mem)) {
             r.ok = false;
             return r;
         }
@@ -4254,6 +4367,9 @@ void engine::run_body() {
     result_.lcp_reuse_admitted_count              = 0;
     result_.lcp_reuse_matched_tokens              = 0;
     result_.lcp_reuse_trimmed_tokens              = 0;
+    result_.shared_prefixes_kept_count            = 0;
+    result_.shared_prefix_admitted_count          = 0;
+    result_.shared_prefix_tokens                  = 0;
     result_.sessions_exported_count               = 0;
     result_.sessions_imported_count               = 0;
     result_.sessions_ended_count                  = 0;
@@ -4787,6 +4903,9 @@ void engine::run_body() {
             finalize_wall_ms();
             return;
         }
+
+        // before a request that ends with its first token frees its cells
+        keep_computed_prefixes();
 
         // ---- Phase SAMPLE_PUBLISH_FINALIZE — per-seq sampler/argmax,
         // publish_token to per-request stream channel, finalize_and_fulfill
