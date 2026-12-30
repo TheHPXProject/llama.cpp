@@ -48,7 +48,10 @@ size_t shared_prefixes::in_recent(const std::string & session, const std::vector
     for (const recent_prompt & r : recent_) {
         if (!session.empty() && r.session == session) continue;
         const size_t common = common_prefix_length(r.tokens, prompt);
-        if (common == r.tokens.size()) continue;  // prompt continues it
+        // Without both sessions: a prompt that continues the other one may be
+        // the same conversation
+        const bool other_session = !session.empty() && !r.session.empty();
+        if (!other_session && common == r.tokens.size()) continue;
         n = std::max(n, usable(common, prompt));
     }
     return n;

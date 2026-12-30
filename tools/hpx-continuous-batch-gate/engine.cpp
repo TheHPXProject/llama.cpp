@@ -1167,6 +1167,26 @@ void engine::run() {
             // promise already satisfied; ignore.
         }
     }
+    // The same for requests that still wait for a sequence, for instance for a
+    // shared beginning that another request was computing, and for those that
+    // arrived during the last iteration. The loops below close their streams.
+    for (arrival_msg & msg : staged_arrivals_) {
+        const int32_t rid = msg.request_id;
+        external_promises_.insert_or_assign(rid, std::move(msg.promise));
+        if (msg.stream_channel) {
+            external_stream_channels_.insert_or_assign(
+                rid, std::move(*msg.stream_channel));
+        }
+    }
+    staged_arrivals_.clear();
+    for (auto & kv : external_promises_) {
+        const std::string msg = result_.error.empty()
+            ? "engine ended before the request was admitted"
+            : result_.error;
+        kv.second.set_exception(
+            std::make_exception_ptr(std::runtime_error(msg)));
+    }
+    external_promises_.clear();
     // Streaming Slice 8: drain any open token streams so the caller's
     // chain-walk cannot hang if the decode loop bailed out early.
     // Closes with reason=error — never reported as completed when the

@@ -24,7 +24,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -56,6 +55,11 @@ struct smoke {
     llama_context * ctx     = nullptr;
     int32_t         next_id = 1;
 
+    // The iterations of the next engine after which it stops, and goes on when
+    // the promise is set
+    std::vector<int32_t>                 stop_after;
+    std::vector<external_release_handle> stops;
+
     tokens prompt(const std::string & kind, const std::string & question) const {
         return common_tokenize(ctx, kind + question, true, true);
     }
@@ -85,8 +89,15 @@ struct smoke {
         opts.lib.max_shared_prefixes = max_shared_prefixes;
         opts.lib.part_sink           = std::move(part_sink);
         opts.preload.waiting_queue   = &none;
+        if (!stop_after.empty()) {
+            opts.gate_test.release_iter_set.insert(stop_after.begin(), stop_after.end());
+            opts.gate_test.max_decode_iters = stop_after.back();
+        }
 
         engine eng(std::move(opts));
+        stops.clear();
+        for (const int32_t i : stop_after) stops.push_back(eng.register_external_release_iter(i));
+        stop_after.clear();
         hpx::future<void> running = hpx::async([&] { eng.run(); });
         // the engine has to end before it is destroyed, also if a check fails
         std::exception_ptr failed;
@@ -94,6 +105,7 @@ struct smoke {
             use(eng);
         } catch (...) {
             failed = std::current_exception();
+            stops.clear();  // or the engine would wait there forever
         }
         eng.request_shutdown();
         running.get();
@@ -209,18 +221,18 @@ void run_cases(smoke & s) {
     check(r.shared_prefixes_kept_count >= 2 && r.shared_prefix_admitted_count >= 4, "a limit of one: not used");
 
     // The request that computes the beginning is cancelled while others wait
-    // for it: one of them computes it instead.
-    // With 4 rows at a time it takes far longer than the two pauses, which
-    // let the others arrive while it computes, and the cancel while they wait.
-    // This isn't an HPX thread, so it may block. A small model on a fast
-    // machine may be done too early; the case fails then.
-    r = s.run(2, 4, [&](engine & eng) {
+    // for it: one of them computes it instead. The others arrive after its
+    // first 16 tokens, and the cancel an iteration later.
+    s.stop_after = { 1, 2 };
+    r = s.run(2, 16, [&](engine & eng) {
         submit_handle cancelled = eng.submit_request(s.request(first[0]));
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        s.stops[0].release_future.get();
         std::vector<submit_handle> others;
         for (size_t i = 1; i < first.size(); i++) others.push_back(eng.submit_request(s.request(first[i])));
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        s.stops[0].ack_promise.set_value();
+        s.stops[1].release_future.get();
         eng.cancel_request(cancelled.token);
+        s.stops[1].ack_promise.set_value();
         const request_result c = cancelled.result.get();
         check(c.status == request_status::cancelled && c.n_decoded == 0, "after a cancel: it came too late");
         for (size_t i = 0; i < others.size(); i++) {
@@ -229,6 +241,46 @@ void run_cases(smoke & s) {
         }
     });
     check_counts(r, 1, 2, "after a cancel");
+
+    // The engine fails while a request waits for the beginning: that one gets
+    // the error, too
+    s.stop_after = { 1, 2 };
+    bool failed  = false;
+    try {
+        s.run(2, 16, [&](engine & eng) {
+            submit_handle computing = eng.submit_request(s.request(first[0]));
+            s.stops[0].release_future.get();
+            submit_handle waiting = eng.submit_request(s.request(first[1]));
+            s.stops[0].ack_promise.set_value();
+            s.stops[1].release_future.get();
+            s.stops[1].ack_promise.set_exception(std::make_exception_ptr(std::runtime_error("stopped by the test")));
+            for (submit_handle * h : { &computing, &waiting }) {
+                std::string error;
+                // also if it never comes: ending this function ends the engine
+                check(h->result.wait_for(std::chrono::seconds(60)) == hpx::future_status::ready,
+                      "a failed engine: a request got nothing");
+                try {
+                    h->result.get();
+                } catch (const std::exception & e) {
+                    error = e.what();
+                }
+                check(error.find("stopped by the test") != std::string::npos, "a failed engine: no error, but: " + error);
+            }
+        });
+    } catch (const std::exception & e) {
+        // from the check of the engine's result
+        failed = std::string(e.what()).find("the engine failed") == 0;
+        if (!failed) throw;
+    }
+    check(failed, "a failed engine: it has no error");
+    fprintf(stdout, "a failed engine: the waiting request got the error\n");
+
+    // The same prompt in different sessions
+    r = s.run(2, 0, [&](engine & eng) {
+        check(s.ask(eng, { first[0], first[0], first[0] }, false, true) == std::vector<uint64_t>(3, alone[0]),
+              "the same prompt: other tokens");
+    });
+    check_counts(r, 1, 1, "the same prompt");
 
     // A conversation that grows, without a session: its history isn't kept
     r = s.run(2, 0, [&](engine & eng) {

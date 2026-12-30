@@ -43,9 +43,9 @@ public:
     // The prompts of the last requests, of which only the tokens are
     // remembered: what this one has in common with one of them (as usable).
     // The history of a conversation isn't a beginning for others, so this
-    // leaves out prompts of the same session, and those that this prompt
-    // continues, as a conversation without a session does. `session` may be
-    // empty.
+    // leaves out prompts of the same session. If one of the two has no session
+    // (empty), it leaves out those that this prompt continues or repeats, as
+    // the next turn of a conversation does.
     size_t in_recent(const std::string & session, const std::vector<llama_token> & prompt) const;
     void remember(const std::string & session, const std::vector<llama_token> & prompt);
 

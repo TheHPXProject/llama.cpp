@@ -244,7 +244,9 @@ struct engine_options {
         // prompt. A session's own history doesn't count as a beginning.
         // Requests without a session_id that repeat their history can still
         // fill the places with it, if the template ends a prompt with tokens
-        // that the next one doesn't have there: give them a session_id.
+        // that the next one doesn't have there, and so can requests of one
+        // conversation with different session_ids: give all requests of a
+        // conversation the same one.
         // end_session doesn't drop them: they and the tokens of the last
         // prompts stay until others take their place.
         // If more are needed, the one that wasn't used for the longest time
