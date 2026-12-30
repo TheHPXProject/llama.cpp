@@ -33,7 +33,10 @@ void ggml_hpx_parallel(int n_threads, void (*f)(void *, int), void * data) {
     auto const run = [&]() {
         hpx::execution::experimental::num_cores const cores(n_threads);
         hpx::execution::experimental::static_chunk_size const one(1);
-        hpx::experimental::for_loop(hpx::execution::par.with(cores, one), 0, n_threads,
+        // the name of the loop's tasks, for profilers
+        auto const policy = hpx::execution::experimental::with_annotation(
+            hpx::execution::par.with(cores, one), "ggml: compute on the CPU");
+        hpx::experimental::for_loop(policy, 0, n_threads,
             [&](int ith) { f(data, ith); });
     };
 
