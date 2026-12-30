@@ -236,6 +236,9 @@ option(GGML_WEBGPU_CPU_PROFILE              "ggml: enable WebGPU profiling (CPU)
 option(GGML_WEBGPU_GPU_PROFILE              "ggml: enable WebGPU profiling (GPU)"             OFF)
 option(GGML_WEBGPU_JSPI                     "ggml: use JSPI for WebGPU"                       ON)
 option(GGML_ZDNN                            "ggml: use zDNN"                                  OFF)
+option(GGML_TENSIX                          "ggml: use the Tensix cores of a Blackhole card"  OFF)
+option(GGML_TENSIX_REPLAY                   "ggml: Tensix replay engine (needs tt_metal_replay)" OFF)
+option(GGML_TENSIX_NODE                     "ggml: Tensix replay engine on the card's own CPUs (needs HPX with async_tensix)" OFF)
 option(GGML_VIRTGPU                         "ggml: use the VirtGPU/Virglrenderer API Remoting frontend"     OFF)
 option(GGML_VIRTGPU_BACKEND                 "ggml: build the VirtGPU/Virglrenderer API Remoting backend"    OFF)
 option(GGML_METAL                           "ggml: use Metal"                                 ${GGML_METAL_DEFAULT})
@@ -248,7 +251,7 @@ set   (GGML_METAL_STD "" CACHE STRING       "ggml: metal standard version (-std 
 set   (GGML_METAL_TARGET_OS "macos" CACHE STRING
                                             "ggml: metal -mtargetos OS name (macos, ios, xros, tvos)")
 option(GGML_OPENMP                          "ggml: use OpenMP"                                ON)
-option(GGML_HPX                             "ggml: run the threads of a graph as HPX threads (needs GGML_OPENMP=OFF)" OFF)
+option(GGML_HPX                             "ggml: run the threads of a graph, and loops of the Tensix backend, as HPX threads, with the locks of HPX (needs GGML_OPENMP=OFF)" OFF)
 option(GGML_OPENMP_FETCH                    "ggml: fetch LLVM OpenMP"                         OFF)
 option(GGML_RPC                             "ggml: use RPC"                                   OFF)
 option(GGML_SYCL                            "ggml: use SYCL"                                  OFF)
@@ -338,6 +341,7 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-alloc.h
     include/ggml-backend.h
     include/ggml-blas.h
+    include/ggml-tensix.h
     include/ggml-cann.h
     include/ggml-cpp.h
     include/ggml-cuda.h

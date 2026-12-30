@@ -607,6 +607,7 @@ ggml_add_backend(MUSA)
 ggml_add_backend(RPC)
 ggml_add_backend(VirtGPU)
 ggml_add_backend(SYCL)
+ggml_add_backend(Tensix)
 ggml_add_backend(Vulkan)
 ggml_add_backend(WebGPU)
 ggml_add_backend(zDNN)
@@ -621,6 +622,16 @@ foreach (target ggml-base ggml)
 endforeach()
 
 target_link_libraries(ggml-base PRIVATE Threads::Threads)
+
+# the lock of ggml-threading.cpp
+if (GGML_HPX)
+    if (NOT TARGET HPX::hpx)
+        find_package(HPX REQUIRED)
+    endif()
+
+    target_compile_definitions(ggml-base PRIVATE GGML_USE_HPX)
+    target_link_libraries(ggml-base PRIVATE HPX::hpx)
+endif()
 
 if (MATH_LIBRARY)
     target_link_libraries(ggml-base PRIVATE ${MATH_LIBRARY})

@@ -32,6 +32,13 @@ if (NOT GGML_SHARED_LIB)
         list(APPEND GGML_CPU_INTERFACE_LINK_LIBRARIES ${GGML_OPENMP_INTERFACE_LINK_LIBRARIES})
     endif()
 
+    if (GGML_HPX)
+        find_dependency(HPX)
+        list(APPEND GGML_BASE_INTERFACE_LINK_LIBRARIES $<LINK_ONLY:HPX::hpx>)
+        list(APPEND GGML_CPU_INTERFACE_LINK_LIBRARIES $<LINK_ONLY:HPX::hpx>)
+        list(APPEND GGML_TENSIX_INTERFACE_LINK_LIBRARIES $<LINK_ONLY:HPX::hpx>)
+    endif()
+
     if (GGML_CPU_HBM)
         find_library(memkind memkind)
         if(NOT memkind)

@@ -230,6 +230,31 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+
+# weights in the layout of the Tensix cores (needs no chip)
+if (GGML_TENSIX)
+    set(TENSIX_DIR ${PROJECT_SOURCE_DIR}/ggml/src/ggml-tensix)
+    llama_build_and_test(test-tensix-weights.cpp ${TENSIX_DIR}/weights.cpp ${TENSIX_DIR}/parallel.cpp)
+    target_include_directories(test-tensix-weights PRIVATE ${TENSIX_DIR})
+    # The backend uses libggml, which depends on it and so can't be one of its own dependencies. This test uses nothing
+    # of libggml: linkers that drop such libraries by default (Ubuntu) would miss what the backend needs
+    if (UNIX AND NOT APPLE)
+        target_link_options(test-tensix-weights PRIVATE "LINKER:--no-as-needed")
+    endif()
+endif()
+
+# the Tensix backend's replay engine against the CPU backend (needs a chip: ttsim or the card)
+if (GGML_TENSIX_REPLAY)
+    llama_build(test-tensix-replay.cpp)
+    target_include_directories(test-tensix-replay PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-tensix)
+
+    # the files that pass a command queue between the host and a node of the card (needs no chip)
+    find_package(tt_metal_replay REQUIRED)
+    llama_build_and_test(test-tensix-handover.cpp)
+    target_include_directories(test-tensix-handover PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-tensix)
+    target_link_libraries(test-tensix-handover PRIVATE TT::Metalium::Replay)
+endif()
+
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
