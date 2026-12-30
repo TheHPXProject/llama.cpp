@@ -128,6 +128,10 @@ namespace ggml_tensix::bundle {
     //                   attention of q [1, 1, heads, head size] up to the
     //                   position in "cur_pos"; "q", "k", "v", "cur_pos",
     //                   "out"; attributes scale, exp_approx
+    //   FLASH_ATTN_EXT_BLOCK  the caches as for FLASH_ATTN_EXT, attention of q
+    //                   [1, heads, 32, head size], 32 tokens of a sequence;
+    //                   the position of the first, a multiple of 32, in
+    //                   "cur_pos"; parameters and attributes as there
     struct recording
     {
         std::string op;      // ggml's name of the operation, "MUL_MAT"
