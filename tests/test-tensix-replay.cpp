@@ -1823,7 +1823,7 @@ namespace {
         double before = 0;                                        // ms from begin to the first graph
         int on_host = 0;                                          // operations that the engine ran on the CPU
         int sequences = 0, singles = 0;                           // replays of several operations, and of one
-        sum graphs, waits, engine_reads;                          // the last two are within the graphs
+        sum graphs, waits, engine_reads, choices;                 // the last three are within the graphs
         sum reads, writes, after;                                 // copies outside the graphs, after: since the last
 
         static double ms(std::chrono::steady_clock::duration d)
@@ -1853,6 +1853,8 @@ namespace {
             }
             else if (std::sscanf(line, "ggml-tensix: engine waited %lf", &t) == 1)
                 waits.add(t);
+            else if (std::sscanf(line, "ggml-tensix: engine chose tokens in %lf", &t) == 1)
+                choices.add(t);
             else if (std::sscanf(line, "ggml-tensix: engine read %lf bytes in %lf", &bytes, &t) == 2)
                 engine_reads.add(t, bytes);
             else if (std::sscanf(line, "ggml-tensix: read %lf bytes in %lf", &bytes, &t) == 2)
@@ -1893,6 +1895,8 @@ namespace {
             std::printf("  in the graphs: %d waits for the card %.1f, %d values read %.1f, the rest %.1f; "
                         "%d operations on the CPU\n",
                 waits.n, waits.ms, engine_reads.n, engine_reads.ms, graphs.ms - waits.ms - engine_reads.ms, on_host);
+            if (choices.n != 0)    // with GGML_TENSIX_TIME_ARGMAX=1
+                std::printf("  %d ARGMAX apart from the rest %.3f\n", choices.n, choices.ms);
             std::printf("  outside of them: %d tensors read %.1f (%.0f bytes), %d written %.1f (%.0f bytes); of that "
                         "after the last graph %.1f\n",
                 reads.n, reads.ms, reads.bytes, writes.n, writes.ms, writes.bytes, after.ms);

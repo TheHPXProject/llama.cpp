@@ -17,6 +17,7 @@
 //                             tt-metal in this process, or on a node of the
 //                             card the library ggml-tensix-node
 //   GGML_TENSIX_CHIP_OPTIONS  its options, if any
+//   GGML_TENSIX_TIME_ARGMAX   1 to time ARGMAX apart from the rest of a step
 //
 // The memory. tt-metal's buffers in DRAM are interleaved: a buffer has the
 // same address in every bank, and its pages go round robin over the banks.
@@ -1862,6 +1863,24 @@ namespace ggml_tensix {
                 return offset_in_root(a) / bytes;
             }
 
+            // Replays an ARGMAX. With GGML_TENSIX_TIME_ARGMAX=1 it waits for
+            // the card before and after that, so that the time it takes there
+            // is seen apart from the output layer's. That makes a step longer.
+            void choose_tokens(loaded_recording& r, std::uint32_t input, std::uint32_t output)
+            {
+                static bool const timed = env("GGML_TENSIX_TIME_ARGMAX") == "1";
+                if (timed)
+                    finish();
+                zone const z(timed ? "choose tokens, timed" : "choose tokens");
+                stopwatch const watch;
+                replay_with(r, {{"input", input}, {"output", output}});
+                if (!timed)
+                    return;
+                finish();
+                if (log_times())
+                    GGML_LOG_DEBUG("ggml-tensix: engine chose tokens in %.3f ms\n", watch.ms());
+            }
+
             // The tokens of the first `rows` rows of the logits into picked_,
             // with the recording for the next power of two. Without one
             // picked_ is empty. Waits for the queue: a step's tokens are the
@@ -1878,8 +1897,7 @@ namespace ggml_tensix {
                 if (r == nullptr)
                     return;
                 // its output is one page, in bank 0, with an index for each row
-                replay_with(*r, {{"input", address_of_tensor(logits, kind::activations)},
-                                    {"output", address_of_own(tokens_)}});
+                choose_tokens(*r, address_of_tensor(logits, kind::activations), address_of_own(tokens_));
                 finish();
                 zone const z("read tokens");
                 stopwatch const watch;
@@ -1958,7 +1976,7 @@ namespace ggml_tensix {
                     std::uint32_t const input = address_of_tensor(a, kind::activations);
                     // one 32-bit word at the start of its buffer, in bank 0
                     auto const output = static_cast<std::uint32_t>(bank_address_of(address_of(node->data)));
-                    replay_with(*r, {{"input", input}, {"output", output}});
+                    choose_tokens(*r, input, output);
                     return;
                 }
                 finish();
