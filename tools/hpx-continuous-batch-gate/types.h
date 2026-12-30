@@ -270,7 +270,9 @@ struct step_report {
     int32_t prompt_tokens = 0;  // computed for prompts
     int32_t new_tokens    = 0;  // picked for replies, without their ends
     int32_t sequences     = 0;  // had a token in the step
-    int64_t duration_us   = 0;  // from building the batch to the last token
+    // the whole step, from building its batch on. Includes ending requests, for
+    // instance saving their sessions, as the other requests wait for that
+    int64_t duration_us   = 0;
 };
 
 // ---- Per-request snapshot (the only thing crossing the engine boundary) -
