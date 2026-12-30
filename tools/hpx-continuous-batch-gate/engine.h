@@ -242,6 +242,9 @@ struct engine_options {
         // Each takes as much memory on the host as its cells in the KV cache,
         // some 86 MB for 580 tokens of a 4B model, and can be as long as a
         // prompt. A session's own history doesn't count as a beginning.
+        // Requests without a session_id that repeat their history can still
+        // fill the places with it, if the template ends a prompt with tokens
+        // that the next one doesn't have there: give them a session_id.
         // end_session doesn't drop them: they and the tokens of the last
         // prompts stay until others take their place.
         // If more are needed, the one that wasn't used for the longest time

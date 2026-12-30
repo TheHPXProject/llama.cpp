@@ -51,7 +51,8 @@ public:
 
     // Keeps the first n tokens of a sequence whose cache has at least these;
     // `tokens` are the sequence's. First drops the beginning that wasn't used
-    // for the longest time if there are too many. Throws std::runtime_error.
+    // for the longest time if there are too many, which is gone also if the
+    // cells can't be read then. Throws std::runtime_error.
     void save(llama_seq_id seq_id, const std::vector<llama_token> & tokens, size_t n);
 
     // Puts what fits best into an empty sequence, which has the first tokens

@@ -212,7 +212,8 @@ void run_cases(smoke & s) {
     // for it: one of them computes it instead.
     // With 4 rows at a time it takes far longer than the two pauses, which
     // let the others arrive while it computes, and the cancel while they wait.
-    // This isn't an HPX thread, so it may block.
+    // This isn't an HPX thread, so it may block. A small model on a fast
+    // machine may be done too early; the case fails then.
     r = s.run(2, 4, [&](engine & eng) {
         submit_handle cancelled = eng.submit_request(s.request(first[0]));
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
