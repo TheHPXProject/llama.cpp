@@ -37,8 +37,9 @@
 //       backend. Twice more with a cell that the mask hides, which the
 //       recorded attention can't do. Intermediate results are compared with
 //       tolerances compounded from steps 10a, 10c and 10d, the caches cell by
-//       cell. Every batch also has to give, bit for bit, what its tokens
-//       give one by one on the backend (not with --one-by-one 0). Then
+//       cell. Every batch also has to give what its tokens give one by one
+//       on the backend (not with --one-by-one 0): bit for bit, or within the
+//       tolerances for 32 tokens that attention takes in one replay. Then
 //       views on whole tiles: an ADD of a view of columns. Sequences in
 //       streams of their own, in one step and alone, and parts of such a
 //       cache read and written. Last, llama.cpp's greedy sampler on random
@@ -561,6 +562,8 @@ namespace {
     };
     constexpr compared layer_results[] = {{"attn_norm", 0.0045}, {"Qcur", 0.0225}, {"Kcur", 0.045},
         {"attn", 0.0475}, {"attn_out", 0.060}, {"ffn_inp", 0.062}, {"ffn_out", 0.0915}, {"l_out", 0.0935}};
+    // the first of them that attention has a part in: attn
+    constexpr std::size_t first_attended = 3;
 
     struct layer_outputs
     {
@@ -1519,7 +1522,11 @@ namespace {
                     std::printf("  %-10s %s (tolerance %.2f %%), worst token %s: %s\n", layer_results[i].name,
                         str(e).c_str(), 100 * layer_results[i].tolerance, str(worst).c_str(), pass ? "pass" : "FAIL");
                 }
-                // the batch against its tokens one by one
+                // The batch against its tokens one by one: the same bits,
+                // except from attention on if the bundle has a recording of
+                // its own for 32 tokens that start at a multiple of 32
+                bool const block = tokens == int(layout::tile) && streams == 1 &&
+                    in.cell_of(0) % int(layout::tile) == 0;
                 if (one_by_one && tokens > 1 && hidden < 0)
                 {
                     layer_outputs const single = run_layer_one_by_one(tensix, weights, p, in);
@@ -1528,10 +1535,13 @@ namespace {
                         std::size_t different = 0;
                         for (std::size_t j = 0; j != single.results[i].size(); ++j)
                             different += out.results[i][j] != single.results[i][j];
-                        std::printf("  %-10s one by one: %zu of %zu values differ, %s\n", layer_results[i].name,
-                            different, single.results[i].size(),
-                            str(error_of(out.results[i], single.results[i])).c_str());
-                        ok = ok && different == 0;
+                        error const e = error_of(out.results[i], single.results[i]);
+                        bool const attended = i >= first_attended;
+                        bool const pass =
+                            different == 0 || (block && attended && e.norm <= layer_results[i].tolerance);
+                        std::printf("  %-10s one by one: %zu of %zu values differ, %s: %s\n", layer_results[i].name,
+                            different, single.results[i].size(), str(e).c_str(), pass ? "pass" : "FAIL");
+                        ok = ok && pass;
                     }
                     bool const same = out.k_cache == single.k_cache && out.v_cache == single.v_cache;
                     std::printf("  caches     one by one: %s\n", same ? "the same" : "DIFFERENT");

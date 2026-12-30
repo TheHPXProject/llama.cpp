@@ -95,7 +95,9 @@
 //                    a recording for it; other forms (more than 32 rows, an
 //                    input in another layout) run on the host, since the
 //                    cache can only be written here
-//   FLASH_ATTN_EXT   attention over the cache: q transposed to heads as
+//   FLASH_ATTN_EXT   attention over the cache. 32 tokens of one sequence that
+//                    start at a multiple of 32: one replay, if the bundle has
+//                    a recording for it. Others: q transposed to heads as
 //                    rows, for all tokens at once, sdpa_decode for one token
 //                    after the other, each up to its position in a cur_pos
 //                    tensor (data written once per step, the last cell the
@@ -1997,6 +1999,23 @@ namespace ggml_tensix {
                 return true;
             }
 
+            loaded_recording* attention_block_recording() const
+            {
+                return find_recording("FLASH_ATTN_EXT_BLOCK",
+                    {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
+            }
+
+            // Whether the last cells that the tokens see are a tile row of
+            // cells, in order. Of the tokens of a single stream: the
+            // recording takes one cache.
+            bool sees_tile_row() const
+            {
+                return cur_pos_values_.size() == layout::tile &&
+                    cur_pos_values_.front() % std::int32_t(layout::tile) == 0 &&
+                    std::ranges::adjacent_find(cur_pos_values_,
+                        [](std::int32_t a, std::int32_t b) { return b != a + 1; }) == cur_pos_values_.end();
+            }
+
             // The recorded transpose ([1, 32 heads, 32 rows, head] with
             // dimensions 1 and 2 swapped) makes each token's row of heads a
             // tile row of heads as rows, which is q as sdpa_decode reads it.
@@ -2008,19 +2027,31 @@ namespace ggml_tensix {
             // already has the cells of all tokens of the batch: each token
             // sees those up to its position, in its own stream. The tokens
             // are in the order of their streams.
+            //
+            // The block's recording takes the activations as they are, whose
+            // tiles are those of [1, 32 heads, 32 rows, head], and reads the
+            // position of the first token.
             void run_attention(ggml_tensor const* node)
             {
                 std::size_t const per_stream = std::size_t(node->src[0]->ne[1]);
                 std::size_t const tokens = per_stream * std::size_t(node->src[0]->ne[3]);
                 if (!write_cur_pos(node->src[3], tokens))
                     return run_on_host(node);
+                std::uint32_t const k = address_of_tensor(node->src[1], kind::cache);
+                std::uint32_t const v = address_of_tensor(node->src[2], kind::cache);
+                if (loaded_recording* const block = attention_block_recording();
+                    block != nullptr && per_stream == tokens && sees_tile_row())
+                {
+                    return replay_with(*block,
+                        {{"q", address_of_tensor(node->src[0], kind::activations)}, {"k", k}, {"v", v},
+                            {"cur_pos", address_of_own(cur_pos_)},
+                            {"out", address_of_tensor(node, kind::activations)}});
+                }
                 loaded_recording& transpose = *find_recording("TRANSPOSE", {1, 32, 32, std::uint32_t(head_size_)});
                 loaded_recording& attention = *find_recording("FLASH_ATTN_EXT",
                     {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
                 std::uint32_t const q_heads = address_of_own(attention_q_);
                 std::uint32_t const out_heads = address_of_own(attention_out_);
-                std::uint32_t const k = address_of_tensor(node->src[1], kind::cache);
-                std::uint32_t const v = address_of_tensor(node->src[2], kind::cache);
                 std::uint32_t const token_bytes = std::uint32_t(head_tiles() / banks_ * layout::bf16_tile_bytes);
                 replay_with(transpose, {{"input", address_of_tensor(node->src[0], kind::activations)},
                                            {"output", q_heads}});
