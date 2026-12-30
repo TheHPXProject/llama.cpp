@@ -2,7 +2,6 @@
 
 #include "ggml-cpu-hpx.h"
 
-#include <hpx/algorithm.hpp>
 #include <hpx/execution.hpp>
 #include <hpx/runtime_local/detail/runtime_local_fwd.hpp>
 #include <hpx/modules/threading_base.hpp>
@@ -12,10 +11,11 @@
 #include <thread>
 #include <vector>
 
-// The threads run on the pool of the calling HPX thread, all at the same time,
-// as they meet at barriers: each one is a chunk of its own. A caller outside
-// HPX gets an HPX thread first. Without a running HPX runtime, for instance in
-// llama.cpp's own tools, they are OS threads.
+// The threads run on the pool of the calling HPX thread. They meet at barriers,
+// so each one is an HPX thread of its own: there can be more of them than cores,
+// as the barriers yield. A caller outside HPX gets an HPX thread first. Without
+// a running HPX runtime, for instance in llama.cpp's own tools, they are OS
+// threads.
 void ggml_hpx_parallel(int n_threads, void (*f)(void *, int), void * data) {
     if (hpx::get_runtime_ptr() == nullptr) {
         std::vector<std::thread> threads;
@@ -31,13 +31,22 @@ void ggml_hpx_parallel(int n_threads, void (*f)(void *, int), void * data) {
     }
 
     auto const run = [&]() {
-        hpx::execution::experimental::num_cores const cores(n_threads);
-        hpx::execution::experimental::static_chunk_size const one(1);
-        // the name of the loop's tasks, for profilers
-        auto const policy = hpx::execution::experimental::with_annotation(
-            hpx::execution::par.with(cores, one), "ggml: compute on the CPU");
-        hpx::experimental::for_loop(policy, 0, n_threads,
-            [&](int ith) { f(data, ith); });
+        namespace ex = hpx::execution::experimental;
+
+        // The threads have the priority of the caller: other graphs can run on
+        // the pool as well, and a thread that waits at a barrier only yields, so
+        // it would never let threads with a lower priority run.
+        auto const parallel =
+            ex::with_priority(hpx::execution::parallel_executor(), hpx::this_thread::get_priority());
+
+        // Hierarchical spawning creates a thread for each index. Otherwise, one
+        // thread would run several of them, one after the other. The name of the
+        // threads, for profilers, has to come last: without thread descriptions
+        // in HPX, the named executor is a wrapper that ignores
+        // to_hierarchical_spawning.
+        auto const exec = ex::with_annotation(
+            hpx::execution::to_hierarchical_spawning(parallel), "ggml: compute on the CPU");
+        hpx::parallel::execution::bulk_sync_execute(exec, [f, data](int ith) { f(data, ith); }, n_threads);
     };
 
     if (hpx::threads::get_self_ptr() != nullptr) {
