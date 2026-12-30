@@ -268,8 +268,8 @@ target_link_libraries(llama-hpx-engine-session-resident-finalize-smoke PRIVATE l
 
 # The beginnings that prompts of different sessions share
 # (library_options::max_shared_prefixes): the same tokens with and without
-# them, for requests one after the other and at once. Needs --model, a real
-# one.
+# them, for requests one after the other and at once. Needs --model, one whose
+# tokens don't depend on how a prompt is cut into batches, like Qwen3-4B Q8_0.
 add_executable(llama-hpx-engine-shared-prefix-smoke engine_shared_prefix_smoke.cpp)
 target_compile_features(llama-hpx-engine-shared-prefix-smoke PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-engine-shared-prefix-smoke PRIVATE llama-hpx-engine)

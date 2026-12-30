@@ -6,6 +6,11 @@
 // library_options::max_shared_prefixes. Each case has to give the same tokens
 // as an engine without the option, and has to compute the shared beginning only
 // as often as expected.
+//
+// A copied beginning cuts the prompt into two batches, which changes the logits
+// slightly. So the model must not be too small: Qwen3-4B Q8_0 gives the same
+// tokens, TinyLlama 1.1B Q4_K_M gives others for other cuts, also without the
+// option.
 
 #include "common.h"
 #include "engine.h"
