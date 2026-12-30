@@ -3385,6 +3385,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         // Lets other HPX threads run between the nodes, also with one thread,
         // whose barrier doesn't wait: the threads of a graph can take all
         // worker threads of HPX, which also runs the heartbeat of supervision.
+        // (If they do, only threads with a high priority and those of other such
+        // graphs, see ggml_hpx_parallel().)
         ggml_hpx_yield();
 #endif
     }
