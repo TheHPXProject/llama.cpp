@@ -236,6 +236,11 @@ if (GGML_TENSIX)
     set(TENSIX_DIR ${PROJECT_SOURCE_DIR}/ggml/src/ggml-tensix)
     llama_build_and_test(test-tensix-weights.cpp ${TENSIX_DIR}/weights.cpp ${TENSIX_DIR}/parallel.cpp)
     target_include_directories(test-tensix-weights PRIVATE ${TENSIX_DIR})
+    # The backend uses libggml, which depends on it and so can't be one of its own dependencies. This test uses nothing
+    # of libggml: linkers that drop such libraries by default (Ubuntu) would miss what the backend needs
+    if (UNIX AND NOT APPLE)
+        target_link_options(test-tensix-weights PRIVATE "LINKER:--no-as-needed")
+    endif()
 endif()
 
 # the Tensix backend's replay engine against the CPU backend (needs a chip: ttsim or the card)

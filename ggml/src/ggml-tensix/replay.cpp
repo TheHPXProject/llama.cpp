@@ -1486,6 +1486,7 @@ namespace ggml_tensix {
                 if (p != rope_positions_ || freq_base != rope_freq_base_)
                 {
                     before_rewriting_data();
+                    zone const z("write positions");
                     std::size_t const half = head_size_ / 2;
                     std::vector<float> cos(layout::tile * head_size_, 0.0f), sin(cos.size(), 0.0f);
                     for (std::size_t r = 0; r != tokens; ++r)
@@ -1954,6 +1955,7 @@ namespace ggml_tensix {
                 if (positions != cur_pos_values_)
                 {
                     before_rewriting_data();
+                    zone const z("write positions");
                     // a page for each token, all in bank 0, one after the
                     // other: written as one page
                     std::vector<std::uint8_t> pages(tokens * page_, 0);
@@ -2018,6 +2020,7 @@ namespace ggml_tensix {
             void run_on_host(ggml_tensor const* node)
             {
                 finish();
+                zone const z("on the host");
                 if (log_times())
                     GGML_LOG_DEBUG("ggml-tensix: %s on the host (%s)\n", ggml_op_desc(node), node->name);
                 if (cpu_ == nullptr)
