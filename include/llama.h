@@ -428,6 +428,9 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool ubatch_aligned; // if possible, decode n_ubatch tokens of one sequence at a time, from a position that is a
+                             // multiple of n_ubatch, for devices that write such a block of the KV cache faster than its
+                             // rows; needs a KV cache with a stream for each sequence [EXPERIMENTAL]
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

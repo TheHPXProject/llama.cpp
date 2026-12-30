@@ -943,6 +943,80 @@ static void test_keep_tail(testing & t) {
     });
 }
 
+static void test_aligned(testing & t) {
+    llama_vocab vocab;
+
+    // n tokens of seq s from position p on
+    auto add = [](batch_builder & bb, llama_seq_id s, llama_pos p, int n) {
+        for (int i = 0; i < n; ++i) {
+            bb.add(p + i, {s}, i == n - 1);
+        }
+    };
+
+    auto check = [](testing & t, const llama_ubatch & ub, llama_seq_id s, llama_pos p, uint32_t n) {
+        t.assert_equal("tokens", n, ub.n_tokens);
+        t.assert_equal("one seq", 1u, ub.n_seqs);
+        for (uint32_t i = 0; i < std::min(n, ub.n_tokens); ++i) {
+            t.assert_equal("seq", s, ub.seq_id[i][0]);
+            t.assert_equal("pos", p + (llama_pos) i, ub.pos[i]);
+        }
+    };
+
+    t.test("lead_blocks_and_rest", [&](testing & t) {
+        mock_memory mem;
+        mem.ranges[0] = {0, 5};
+        mem.ranges[1] = {0, 9};
+        mem.ranges[2] = {0, 2};
+        batch_builder bb(2, &mem);
+        add(bb, 0,  6, 11); // 2 before a block, blocks at 8 and 12, 1 after them
+        add(bb, 1, 10,  1); // a single token
+        add(bb, 2,  3,  4); // 1 before position 4, but no full block after it
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_aligned(true);
+
+        check(t, ba.split_aligned(4), 0,  6, 2);
+        check(t, ba.split_aligned(4), 0,  8, 4);
+        check(t, ba.split_aligned(4), 0, 12, 4);
+        t.assert_equal("no more blocks", 0u, ba.split_aligned(4).n_tokens);
+
+        // the other splits take the rest
+        llama_ubatch ub = ba.split_equal(4, true, 0);
+        t.assert_equal("a token of each seq", 3u, ub.n_tokens);
+        t.assert_equal(3u, ub.n_seqs);
+        t.assert_equal(16, ub.pos[0]);
+        check(t, ba.split_equal(4, true, 0), 2, 4, 3);
+        t.assert_equal("all used", ba.get_n_tokens(), ba.get_n_used());
+
+        // again after a reset
+        ba.split_reset();
+        check(t, ba.split_aligned(4), 0, 6, 2);
+    });
+
+    t.test("off_by_default", [&](testing & t) {
+        batch_builder bb;
+        add(bb, 0, 0, 8);
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        t.assert_equal(0u, ba.split_aligned(4).n_tokens);
+        t.assert_equal(0u, ba.get_n_used());
+    });
+
+    t.test("not_with_coupled_seqs", [&](testing & t) {
+        batch_builder bb;
+        for (int i = 0; i < 8; ++i) {
+            bb.add(i, {0, 1}, i == 7);
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_aligned(true);
+        t.assert_equal(0u, ba.split_aligned(4).n_tokens);
+    });
+}
+
 static void test_mrope(testing & t) {
     llama_vocab vocab;
 
@@ -1277,6 +1351,7 @@ int main(int argc, char ** argv) {
     t.test("split",          test_split);
     t.test("spans",          test_spans);
     t.test("keep_tail",      test_keep_tail);
+    t.test("aligned",        test_aligned);
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);
 

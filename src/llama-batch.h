@@ -214,6 +214,13 @@ public:
     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
     llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
 
+    // the next n_ubatch tokens of a sequence that start at a position that is a multiple of n_ubatch, or the tokens before
+    // them. Returns an empty ubatch if no sequence has such tokens left, or without set_aligned(true): the rest of the
+    // batch is for the other splits
+    llama_ubatch split_aligned(uint32_t n_ubatch);
+
+    void set_aligned(bool value);
+
     // sequence-set-wise split - each ubatch contains a single sequence-set
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
@@ -272,6 +279,8 @@ private:
 
     // helper flag to quickly determine if there are any coupled sequences in the batch
     bool has_cpl = false;
+
+    bool aligned = false; // see split_aligned()
 
     std::vector<pos_set_t> seq_pos; // seq_pos[s]: the set of positions in sequence s
     std::vector<seq_cpl_t> seq_cpl; // seq_cpl[s0][s1]: if sequence s0 is coupled to sequence s1

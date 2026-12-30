@@ -1653,6 +1653,7 @@ namespace {
         cp.n_ctx = context * std::uint32_t(sequences);
         cp.n_seq_max = std::uint32_t(sequences);
         cp.kv_unified = false;
+        cp.ubatch_aligned = true;    // blocks of the cache in one replay
         cp.n_batch = max_batch;
         cp.n_ubatch = max_batch;
         // the KV cache on the backend, in sdpa_decode's tiles; decode

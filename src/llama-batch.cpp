@@ -892,6 +892,51 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     return ubatch_add(idxs, n_seqs, true);
 }
 
+void llama_batch_allocr::set_aligned(bool value) {
+    aligned = value;
+}
+
+llama_ubatch llama_batch_allocr::split_aligned(uint32_t n_ubatch) {
+    // with several positions per token, a token's position doesn't tell its cell
+    if (!aligned || has_cpl || n_pos_per_embd > 1) {
+        return {};
+    }
+
+    for (const llama_seq_id s : seq_id_unq) {
+        const auto it = seq_set_map.find(seq_set_t(1) << s);
+        if (it == seq_set_map.end()) {
+            continue;
+        }
+
+        const idx_vec_t & all = it->second;
+
+        const auto first = std::find_if(all.begin(), all.end(), [&](int32_t idx) { return !used[idx]; });
+        if (first == all.end()) {
+            continue;
+        }
+
+        const uint32_t n_left = all.end() - first;
+        const uint32_t n_lead = (n_ubatch - batch.pos[*first] % n_ubatch) % n_ubatch;
+        const uint32_t n_all  = n_lead + n_ubatch;
+
+        // a full block has to follow, without a gap
+        if (n_left < n_all || batch.pos[first[n_all - 1]] != batch.pos[*first] + (llama_pos) n_all - 1) {
+            continue;
+        }
+
+        const std::vector<int32_t> idxs(first, first + (n_lead > 0 ? n_lead : n_ubatch));
+
+        for (const int32_t idx : idxs) {
+            used[idx] = true;
+        }
+        n_used += idxs.size();
+
+        return ubatch_add(idxs, 1, true);
+    }
+
+    return {};
+}
+
 llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
     // find the first unused token
     uint32_t cur_idx = 0;
