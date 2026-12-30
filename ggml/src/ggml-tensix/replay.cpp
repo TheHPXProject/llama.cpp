@@ -1621,6 +1621,7 @@ namespace ggml_tensix {
                 std::size_t const rows = std::size_t(node->src[0]->ne[1]);
                 if (rows != rows_in_use_value_)
                 {
+                    zone const z("write rows in use");
                     before_rewriting_data();
                     std::vector<float> values(layout::tile * layout::tile, 0.0f);
                     for (std::size_t i = 0; i != rows; ++i)
