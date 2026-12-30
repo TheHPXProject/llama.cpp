@@ -11,6 +11,7 @@
 #include <hpx/lcos_local/channel.hpp>
 #include <hpx/modules/resource_partitioner.hpp>
 #include <hpx/modules/topology.hpp>
+#include <hpx/modules/tracing.hpp>
 
 #if defined(__linux__)
 #include <sched.h>
@@ -117,13 +118,20 @@ ggml_threadpool * attach_compute_threads(llama_context * ctx) {
     return threadpool;
 }
 
-// llama_decode, which can also throw: it plans its graphs again if the samplers
-// on the device have changed, and their memory may not be there. The engine has
-// to end with an error then, so that the requests get an answer.
+// llama_decode, and the wait for its results. Both can also throw:
+// llama_decode plans its graphs again if the samplers on the device have
+// changed, and their memory may not be there. The engine has to end with an
+// error then, so that the requests get an answer.
 bool decode_batch(llama_context * ctx, const llama_batch & batch,
                   std::string & error) {
+    // The zones of the engine are for a profiler. In an HPX that was built
+    // without support for one they do nothing.
+    hpx::tracing::mark_event const zone("engine: compute the graph");
     try {
-        if (llama_decode(ctx, batch) == 0) return true;
+        if (llama_decode(ctx, batch) == 0) {
+            llama_synchronize(ctx);
+            return true;
+        }
         error = "llama_decode failed";
     } catch (const std::exception & e) {
         error = std::string("llama_decode failed: ") + e.what();
@@ -968,9 +976,9 @@ hpx::future<session_part> engine::export_range(
     post_session_op(std::move(im));
     // Runs in the caller's pool, not on the engine task. Does not touch
     // the engine.
-    return hpx::async([fut = std::move(fut)]() mutable {
+    return hpx::async(hpx::annotated_function([fut = std::move(fut)]() mutable {
         return build_part(fut.get());
-    });
+    }, "engine: build part"));
 }
 
 void engine::export_after_step(const seq_state & seq, llama_memory_t mem) {
@@ -1000,9 +1008,10 @@ void engine::export_after_step(const seq_state & seq, llama_memory_t mem) {
     e.end       = to;
 
     // built and sent on another HPX task, after the session's previous part
-    e.last = hpx::async([r = std::move(r), prev = e.last, sink = part_sink_,
-                         failed = e.failed, sent = &parts_sent_,
-                         lost = &parts_failed_]() mutable {
+    e.last = hpx::async(hpx::annotated_function(
+        [r = std::move(r), prev = e.last, sink = part_sink_,
+         failed = e.failed, sent = &parts_sent_,
+         lost = &parts_failed_]() mutable {
         if (prev.valid()) prev.wait();
         try {
             sink(build_part(std::move(r))).get();
@@ -1011,7 +1020,7 @@ void engine::export_after_step(const seq_state & seq, llama_memory_t mem) {
             failed->store(true);
             lost->fetch_add(1, std::memory_order_relaxed);
         }
-    }).share();
+    }, "engine: send part")).share();
 }
 
 void engine::wait_for_parts() {
@@ -2443,9 +2452,10 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem,
             if (exported) {
                 e.end = to;
                 result_.eviction_parts_count++;
-                e.last = hpx::async([r = std::move(r), sink = part_sink_, failed = e.failed,
-                                     stored, sent_count = &parts_sent_,
-                                     lost = &parts_failed_]() mutable {
+                e.last = hpx::async(hpx::annotated_function(
+                    [r = std::move(r), sink = part_sink_, failed = e.failed,
+                     stored, sent_count = &parts_sent_,
+                     lost = &parts_failed_]() mutable {
                     try {
                         sink(build_part(std::move(r))).get();
                         sent_count->fetch_add(1, std::memory_order_relaxed);
@@ -2454,7 +2464,7 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem,
                         stored->store(false);
                         lost->fetch_add(1, std::memory_order_relaxed);
                     }
-                }).share();
+                }, "engine: send evicted part")).share();
             }
         }
         sent = e.last;
@@ -2475,10 +2485,10 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem,
 void engine::report_eviction(eviction_report r) {
     // after the part, if any: then the store holds the whole session
     hpx::shared_future<void> report =
-        hpx::async([r, sink = evict_sink_]() {
+        hpx::async(hpx::annotated_function([r, sink = evict_sink_]() {
             if (r.sent.valid()) r.sent.wait();
             sink(r.session_id, r.stored->load());
-        }).share();
+        }, "engine: report eviction")).share();
     // A later part of the session follows the report. The session may be
     // resident again (an import put it back): then its parts go on as
     // they are.
@@ -2785,11 +2795,12 @@ void engine::apply_session_ops(llama_memory_t mem) {
                 if (sending.valid() && !sending.is_ready()) {
                     // done once the session's last part is sent; not on
                     // the engine task, which goes on
-                    hpx::post([done = std::move(op.done),
-                               sending = std::move(sending)]() mutable {
+                    hpx::post(hpx::annotated_function(
+                        [done = std::move(op.done),
+                         sending = std::move(sending)]() mutable {
                         sending.wait();
                         done.set_value();
-                    });
+                    }, "engine: end session"));
                 } else {
                     op.done.set_value();
                 }
@@ -3831,6 +3842,7 @@ engine::iter_admission_result engine::iter_run_admissions(
 // defensively. No bail path.
 int32_t engine::iter_build_batch(int32_t iter, llama_batch & batch,
                                  std::vector<int32_t> & active_idx) {
+    hpx::tracing::mark_event const zone("engine: build the batch");
     batch_clear(batch);
     // M2f: walk the full slot set so admitted-into-idle slots get
     // picked up for prefill/decode. Initial active loops at engine
@@ -4042,7 +4054,6 @@ bool engine::iter_run_decode(llama_batch & batch,
         result_.error = error + " during decode loop";
         return false;
     }
-    llama_synchronize(ctx_);
     if (diag_enabled()
      && !result_.metrics.llama_decode_wall_us_per_iter.empty()) {
         const auto t1 = std::chrono::steady_clock::now();
@@ -4061,6 +4072,7 @@ bool engine::iter_run_decode(llama_batch & batch,
 // same-seed reproducibility.
 bool engine::pick_token(seq_state & seq, int32_t i_batch,
                         llama_token & token) {
+    hpx::tracing::mark_event const zone("engine: take the token");
     if (seq.sampler_chain) {
         token = llama_sampler_sample(seq.sampler_chain.get(), ctx_, i_batch);
     } else if (device_samplers_ && device_samplers_->has(seq.seq_id)) {
@@ -4511,7 +4523,6 @@ void engine::run_body() {
             finalize_wall_ms();
             return;
         }
-        llama_synchronize(ctx_);
 
         const int32_t prefill_iter = 0;
         for (int32_t s = 0; s < n_seqs; s++) {
@@ -4788,6 +4799,11 @@ void engine::run_body() {
             finalize_wall_ms();
             return;
         }
+
+        // One frame per iteration: the profiler then shows the time of each
+        // token, and how it is spread. The first one after the engine was idle
+        // has that time in it.
+        hpx::tracing::frame_mark("engine: token");
 
         // ---- Phase RELEASE — gate-test release/ack barrier (no-op
         // when the release_iter set is empty) and iter-wall diagnostic
