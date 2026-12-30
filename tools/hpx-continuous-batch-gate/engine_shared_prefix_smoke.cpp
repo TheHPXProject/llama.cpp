@@ -16,11 +16,15 @@
 
 #include <hpx/hpx.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -66,7 +70,8 @@ struct smoke {
     }
 
     // Runs `use` with an engine and returns the engine's results
-    engine_result run(int32_t max_shared_prefixes, int32_t prefill_rows, const std::function<void(engine &)> & use) {
+    engine_result run(int32_t max_shared_prefixes, int32_t prefill_rows, const std::function<void(engine &)> & use,
+                      std::function<hpx::future<void>(session_part)> part_sink = {}) {
         const std::vector<waiting_request> none;
         engine_options opts;
         opts.lib.ctx                 = ctx;
@@ -78,13 +83,21 @@ struct smoke {
         opts.lib.keep_alive          = true;
         opts.lib.prefill_budget_rows = prefill_rows;
         opts.lib.max_shared_prefixes = max_shared_prefixes;
+        opts.lib.part_sink           = std::move(part_sink);
         opts.preload.waiting_queue   = &none;
 
         engine eng(std::move(opts));
         hpx::future<void> running = hpx::async([&] { eng.run(); });
-        use(eng);
+        // the engine has to end before it is destroyed, also if a check fails
+        std::exception_ptr failed;
+        try {
+            use(eng);
+        } catch (...) {
+            failed = std::current_exception();
+        }
         eng.request_shutdown();
         running.get();
+        if (failed) std::rethrow_exception(failed);
 
         const engine_result & r = eng.result();
         if (!r.error.empty() || r.decode_failures != 0) throw std::runtime_error("the engine failed: " + r.error);
@@ -197,18 +210,62 @@ void run_cases(smoke & s) {
 
     // The request that computes the beginning is cancelled while others wait
     // for it: one of them computes it instead.
-    r = s.run(2, 16, [&](engine & eng) {
+    // With 4 rows at a time it takes far longer than the two pauses, which
+    // let the others arrive while it computes, and the cancel while they wait.
+    // This isn't an HPX thread, so it may block.
+    r = s.run(2, 4, [&](engine & eng) {
         submit_handle cancelled = eng.submit_request(s.request(first[0]));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         std::vector<submit_handle> others;
         for (size_t i = 1; i < first.size(); i++) others.push_back(eng.submit_request(s.request(first[i])));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
         eng.cancel_request(cancelled.token);
-        cancelled.result.get();
+        const request_result c = cancelled.result.get();
+        check(c.status == request_status::cancelled && c.n_decoded == 0, "after a cancel: it came too late");
         for (size_t i = 0; i < others.size(); i++) {
             const request_result o = others[i].result.get();
             check(o.status == request_status::completed && o.hash == alone[i + 1], "after a cancel: other tokens");
         }
     });
     check_counts(r, 1, 2, "after a cancel");
+
+    // A conversation that grows, without a session: its history isn't kept
+    r = s.run(2, 0, [&](engine & eng) {
+        tokens history = first[0];
+        for (int i = 0; i < 3; i++) {
+            struct submit_request turn = s.request(history);
+            turn.session_id.clear();
+            check(eng.submit_request(std::move(turn)).result.get().status == request_status::completed,
+                  "a growing conversation: a request didn't complete");
+            history.insert(history.end(), second[0].begin(), second[0].begin() + 80);
+        }
+    });
+    check_counts(r, 0, 0, "a growing conversation");
+
+    // A session begins anew with the prompt of a kind that is kept. A store
+    // has other tokens of the session at these positions, so the engine has to
+    // send them again.
+    std::vector<std::pair<uint32_t, uint32_t>> sent;
+    hpx::spinlock                              sent_lock;
+    r = s.run(2, 0, [&](engine & eng) {
+        const auto ask_same = [&](const tokens & p) {
+            struct submit_request turn = s.request(p);
+            turn.session_id = "the same";
+            return eng.submit_request(std::move(turn)).result.get().hash;
+        };
+        ask_same(tokens(second[0].rbegin(), second[0].rend()));
+        s.ask(eng, { first[0], first[1] }, false, true);
+        check(ask_same(first[2]) == alone[2], "a session that begins anew: other tokens");
+    }, [&](session_part part) {
+        if (part.header.session_id == "the same") {
+            std::lock_guard<hpx::spinlock> l(sent_lock);
+            sent.emplace_back(part.header.from, part.header.to);
+        }
+        return hpx::make_ready_future();
+    });
+    check_counts(r, 1, 1, "a session that begins anew");
+    check(sent.size() == 2 && sent[1].first == 0 && sent[1].second >= first[2].size(),
+          "a session that begins anew: its parts don't begin at 0");
 }
 
 }  // namespace

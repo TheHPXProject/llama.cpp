@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <string>
 #include <vector>
 
 class shared_prefixes {
@@ -40,13 +41,17 @@ public:
     size_t kept(const std::vector<llama_token> & prompt) const;
 
     // The prompts of the last requests, of which only the tokens are
-    // remembered: what this one has in common with one of them (as usable)
-    size_t in_recent(const std::vector<llama_token> & prompt) const;
-    void remember(const std::vector<llama_token> & prompt);
+    // remembered: what this one has in common with one of them (as usable).
+    // The history of a conversation isn't a beginning for others, so this
+    // leaves out prompts of the same session, and those that this prompt
+    // continues, as a conversation without a session does. `session` may be
+    // empty.
+    size_t in_recent(const std::string & session, const std::vector<llama_token> & prompt) const;
+    void remember(const std::string & session, const std::vector<llama_token> & prompt);
 
     // Keeps the first n tokens of a sequence whose cache has at least these;
-    // `tokens` are the sequence's. Drops the beginning that wasn't used for the
-    // longest time if there are too many. Throws std::runtime_error.
+    // `tokens` are the sequence's. First drops the beginning that wasn't used
+    // for the longest time if there are too many. Throws std::runtime_error.
     void save(llama_seq_id seq_id, const std::vector<llama_token> & tokens, size_t n);
 
     // Puts what fits best into an empty sequence, which has the first tokens
@@ -63,7 +68,13 @@ private:
         uint64_t                  used = 0;
     };
 
-    // The index of the one that fits best, and how many tokens of it do
+    struct recent_prompt {
+        std::string              session;
+        std::vector<llama_token> tokens;
+    };
+
+    // The index of the one that fits best, and how many tokens of it do. Of
+    // several that give the same, it is the shortest: load copies all of it.
     size_t find(const std::vector<llama_token> & prompt, size_t & n) const;
 
     llama_context *                      ctx_;
@@ -71,7 +82,7 @@ private:
     size_t                               limit_;
     uint64_t                             uses_ = 0;
     std::vector<prefix>                  kept_;
-    std::deque<std::vector<llama_token>> recent_;
+    std::deque<recent_prompt>            recent_;
 };
 
 // How many tokens the two have in common at their beginning

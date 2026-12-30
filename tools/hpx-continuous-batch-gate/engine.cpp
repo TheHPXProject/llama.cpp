@@ -473,15 +473,13 @@ engine::engine(engine_options opts)
             "engine_options::lib.max_shared_prefixes must be >= 0");
     }
     if (opts.lib.max_shared_prefixes > 0) {
-        const std::string unsupported = kv_cache_
-            ? session_model_unsupported(llama_get_model(ctx_))
-            : kv_cache_problem_;
-        if (unsupported.empty()) {
+        if (kv_cache_) {
             shared_prefixes_.emplace(
                 ctx_, *kv_cache_,
                 static_cast<size_t>(opts.lib.max_shared_prefixes));
         } else {
-            trace::event("shared_prefixes_off reason=%s", unsupported.c_str());
+            trace::event("shared_prefixes_off reason=%s",
+                         kv_cache_problem_.c_str());
         }
     }
     if (max_guessed_tokens_ < 0) {
@@ -3638,35 +3636,42 @@ bool engine::iter_observe_cancellations(int32_t iter,
 
 bool engine::wait_for_shared_prefix() {
     if (!shared_prefixes_ || waiting_queue_consumable_.empty()) return false;
-    const std::vector<llama_token> & prompt =
-        waiting_queue_consumable_.front().prompt_tokens;
+    const waiting_request &          waiter = waiting_queue_consumable_.front();
+    const std::vector<llama_token> & prompt = waiter.prompt_tokens;
 
-    // The sequence that has the longest beginning in common with the prompt,
-    // and of those the one that has computed the most of it
-    const seq_state * best     = nullptr;
-    size_t            n        = 0;
-    size_t            computed = 0;
+    // The longest beginning that a sequence has computed already, and the
+    // longest one that will be there
+    const seq_state * ready   = nullptr;
+    size_t            n_ready = 0;
+    size_t            n       = 0;
     for (const seq_state & seq : seqs_) {
         if (seq.done && !seq.resident_valid) continue;
+        // not the history of the waiter's own session
+        const std::string & session =
+            seq.done ? seq.resident_session_id : seq.owning_session_id;
+        if (!session.empty() && session == waiter.session_id) continue;
+
         const std::vector<llama_token> & tokens =
             seq.done ? seq.resident_tokens : seq.prompt_tokens;
         const size_t common = shared_prefixes::usable(
             common_prefix_length(tokens, prompt), prompt);
         const size_t have = seq.done
             ? tokens.size() : static_cast<size_t>(seq.pos_next);
-        if (common > n || (common == n && have > computed)) {
-            best     = &seq;
-            n        = common;
-            computed = have;
+        n = std::max(n, common);
+        if (have >= common && common > n_ready) {
+            ready   = &seq;
+            n_ready = common;
         }
     }
-    // not worth it if a kept beginning gives nearly the same
-    if (n < shared_prefixes_->kept(prompt) + shared_prefixes::min_tokens) {
-        return false;
+
+    // A longer beginning is worth it only if it has min_tokens more
+    const size_t kept = shared_prefixes_->kept(prompt);
+    if (n >= std::max(kept, n_ready) + shared_prefixes::min_tokens) return true;
+    if (n_ready >= kept + shared_prefixes::min_tokens) {
+        keep_shared_prefix(
+            *ready, ready->done ? ready->resident_tokens : ready->prompt_tokens,
+            n_ready);
     }
-    if (computed < n) return true;
-    keep_shared_prefix(
-        *best, best->done ? best->resident_tokens : best->prompt_tokens, n);
     return false;
 }
 
@@ -3689,9 +3694,13 @@ void engine::keep_computed_prefixes() {
     for (seq_state & seq : seqs_) {
         if (seq.done || seq.share_prefix == 0) continue;
         if (seq.pos_next < seq.share_prefix) continue;
-        keep_shared_prefix(seq, seq.prompt_tokens,
-                           static_cast<size_t>(seq.share_prefix));
+        const auto n = static_cast<size_t>(seq.share_prefix);
         seq.share_prefix = 0;
+        // a waiter may have made the engine keep it in the meantime
+        if (n >= shared_prefixes_->kept(seq.prompt_tokens)
+                    + shared_prefixes::min_tokens) {
+            keep_shared_prefix(seq, seq.prompt_tokens, n);
+        }
     }
 }
 
@@ -3704,8 +3713,8 @@ bool engine::admit_fresh(int32_t          reuse_seq,
         return admit_one(reuse_seq, src, src_label, iter, mem);
     }
 
-    const std::vector<llama_token> & prompt =
-        waiting_queue_consumable_.front().prompt_tokens;
+    const waiting_request &          waiter = waiting_queue_consumable_.front();
+    const std::vector<llama_token> & prompt = waiter.prompt_tokens;
     size_t start = 0;
     try {
         hpx::tracing::mark_event const zone("engine: copy a shared beginning");
@@ -3717,19 +3726,20 @@ bool engine::admit_fresh(int32_t          reuse_seq,
     }
     // More in common with a request that is no longer here: this one computes
     // it, and keeps it for the next
-    const size_t recent = shared_prefixes_->in_recent(prompt);
+    const size_t recent = shared_prefixes_->in_recent(waiter.session_id, prompt);
     const bool   share  = recent >= start + shared_prefixes::min_tokens;
-    shared_prefixes_->remember(prompt);
+    shared_prefixes_->remember(waiter.session_id, prompt);
 
     if (!admit_one(reuse_seq, src, src_label, iter, mem, /*waiter_idx=*/0,
                    static_cast<int32_t>(start),
                    /*skip_empty_kv_check=*/start != 0)) {
         return false;
     }
-    if (share) {
-        seqs_[static_cast<size_t>(reuse_seq)].share_prefix =
-            static_cast<int32_t>(recent);
-    }
+    seq_state & seq = seqs_[static_cast<size_t>(reuse_seq)];
+    // Nothing of its own session: whoever keeps the session's parts may have
+    // other tokens at these positions, so all of them are sent again
+    seq.session_kept_prefix = 0;
+    if (share) seq.share_prefix = static_cast<int32_t>(recent);
     if (start != 0) {
         result_.shared_prefix_admitted_count++;
         result_.shared_prefix_tokens += static_cast<int64_t>(start);

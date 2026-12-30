@@ -238,8 +238,12 @@ struct engine_options {
         // the rest is computed. The engine finds them by comparing the
         // prompts (shared_prefixes.h): the first two requests with a common
         // beginning compute it, except that a request waits while another
-        // one is just computing it. Each takes as much memory on the host as
-        // its cells in the KV cache, some 86 MB for 580 tokens of a 4B model.
+        // one is just computing it, and so do those behind it in the queue.
+        // Each takes as much memory on the host as its cells in the KV cache,
+        // some 86 MB for 580 tokens of a 4B model, and can be as long as a
+        // prompt. A session's own history doesn't count as a beginning.
+        // end_session doesn't drop them: they and the tokens of the last
+        // prompts stay until others take their place.
         // If more are needed, the one that wasn't used for the longest time
         // is dropped. The logits can differ slightly from those of a prompt
         // that was computed as a whole, as with other batches. Ignored if the

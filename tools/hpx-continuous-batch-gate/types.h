@@ -479,7 +479,8 @@ struct seq_state {
     int32_t                  done_iter                    = -1;
     llama_pos                pos_max_at_clear             = -1;
     // The KV a session_id request reused, [0, session_kept_prefix): the
-    // prefill_start of its admission, 0 for a full prefill.
+    // prefill_start of its admission, 0 for a full prefill and for one that
+    // starts with a beginning of other sessions.
     int32_t                  session_kept_prefix          = 0;
     // How many of the prompt's first tokens to keep for other requests once
     // they are computed (library_options::max_shared_prefixes), 0 for none

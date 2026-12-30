@@ -28,7 +28,8 @@ size_t shared_prefixes::find(const std::vector<llama_token> & prompt, size_t & n
     n           = 0;
     for (size_t i = 0; i < kept_.size(); i++) {
         const size_t m = usable(common_prefix_length(kept_[i].tokens, prompt), prompt);
-        if (m > n) {
+        const bool   shorter = m != 0 && m == n && kept_[i].tokens.size() < kept_[best].tokens.size();
+        if (m > n || shorter) {
             best = i;
             n    = m;
         }
@@ -42,27 +43,36 @@ size_t shared_prefixes::kept(const std::vector<llama_token> & prompt) const {
     return n;
 }
 
-size_t shared_prefixes::in_recent(const std::vector<llama_token> & prompt) const {
+size_t shared_prefixes::in_recent(const std::string & session, const std::vector<llama_token> & prompt) const {
     size_t n = 0;
-    for (const std::vector<llama_token> & r : recent_) {
-        n = std::max(n, usable(common_prefix_length(r, prompt), prompt));
+    for (const recent_prompt & r : recent_) {
+        if (!session.empty() && r.session == session) continue;
+        const size_t common = common_prefix_length(r.tokens, prompt);
+        if (common == r.tokens.size()) continue;  // prompt continues it
+        n = std::max(n, usable(common, prompt));
     }
     return n;
 }
 
-void shared_prefixes::remember(const std::vector<llama_token> & prompt) {
+void shared_prefixes::remember(const std::string & session, const std::vector<llama_token> & prompt) {
     // Two for each beginning that can be kept, so that the kinds of prompts
     // may alternate
     if (recent_.size() >= 2 * limit_) recent_.pop_front();
-    recent_.push_back(prompt);
+    recent_.push_back({ session, prompt });
 }
 
 void shared_prefixes::save(llama_seq_id seq_id, const std::vector<llama_token> & tokens, size_t n) {
-    // Whole rows of tiles only: the rest of a row would be zeros, and is
-    // computed with the prompt
+    // Whole rows of tiles only: the rest of the last row is computed with the
+    // prompt
     if (cache_.has_tiles()) n -= n % session_tile;
     if (n < min_tokens || n > tokens.size()) {
         throw std::runtime_error("a shared beginning can't have " + std::to_string(n) + " tokens");
+    }
+
+    // before the new one is made, so that there are never more than limit_
+    if (kept_.size() >= limit_) {
+        kept_.erase(std::min_element(kept_.begin(), kept_.end(),
+                                     [](const prefix & a, const prefix & b) { return a.used < b.used; }));
     }
 
     prefix p;
@@ -80,10 +90,6 @@ void shared_prefixes::save(llama_seq_id seq_id, const std::vector<llama_token> &
         }
     }
 
-    if (kept_.size() >= limit_) {
-        kept_.erase(std::min_element(kept_.begin(), kept_.end(),
-                                     [](const prefix & a, const prefix & b) { return a.used < b.used; }));
-    }
     kept_.push_back(std::move(p));
 }
 
