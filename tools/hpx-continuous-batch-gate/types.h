@@ -479,8 +479,12 @@ struct seq_state {
     int32_t                  done_iter                    = -1;
     llama_pos                pos_max_at_clear             = -1;
     // The KV a session_id request reused, [0, session_kept_prefix): the
-    // prefill_start of its admission, 0 for a full prefill.
+    // prefill_start of its admission, 0 for a full prefill and for one that
+    // starts with a beginning of other sessions.
     int32_t                  session_kept_prefix          = 0;
+    // How many of the prompt's first tokens to keep for other requests once
+    // they are computed (library_options::max_shared_prefixes), 0 for none
+    int32_t                  share_prefix                 = 0;
 
     // ---- live admission data model (Live Admission Slice 1: not
     //      exercised). `request_id` is initialized to `seq_id` by the
@@ -910,6 +914,12 @@ struct engine_result {
     int32_t        lcp_reuse_admitted_count              = 0;
     int64_t        lcp_reuse_matched_tokens              = 0;
     int64_t        lcp_reuse_trimmed_tokens              = 0;
+    // Beginnings kept for other sessions (library_options::
+    // max_shared_prefixes), requests that started with one, and the tokens
+    // that they didn't compute because of it. All 0 without that option.
+    int32_t        shared_prefixes_kept_count            = 0;
+    int32_t        shared_prefix_admitted_count          = 0;
+    int64_t        shared_prefix_tokens                  = 0;
     // Tokens picked by the device that computed the logits
     // (library_options::sample_on_device), end-of-generation tokens
     // included. 0 without that option.

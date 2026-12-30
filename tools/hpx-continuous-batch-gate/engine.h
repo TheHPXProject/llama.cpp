@@ -36,6 +36,7 @@
 #include "device_sampler.h"
 #include "kv_cache_access.h"
 #include "session_parts.h"
+#include "shared_prefixes.h"
 #include "token_guesser.h"
 #include "types.h"
 
@@ -229,6 +230,30 @@ struct engine_options {
         // treated as unbounded. See
         // docs/hpx/prefill_budget_policy_design.md §4.
         int32_t             prefill_budget_rows = 0;
+        // How many beginnings that the prompts of different sessions have in
+        // common the engine keeps, 0 (default) for none: for instance the
+        // instructions and tools of each kind of agent. A request that gets
+        // a sequence without anything of its own session then starts with a
+        // copy of the longest kept beginning that fits its prompt, and only
+        // the rest is computed. The engine finds them by comparing the
+        // prompts (shared_prefixes.h): the first two requests with a common
+        // beginning compute it, except that a request waits while another
+        // one is just computing it, and so do those behind it in the queue.
+        // Each takes as much memory on the host as its cells in the KV cache,
+        // some 86 MB for 580 tokens of a 4B model, and can be as long as a
+        // prompt. A session's own history doesn't count as a beginning.
+        // Requests without a session_id that repeat their history can still
+        // fill the places with it, if the template ends a prompt with tokens
+        // that the next one doesn't have there, and so can requests of one
+        // conversation with different session_ids: give all requests of a
+        // conversation the same one.
+        // end_session doesn't drop them: they and the tokens of the last
+        // prompts stay until others take their place.
+        // If more are needed, the one that wasn't used for the longest time
+        // is dropped. The logits can differ slightly from those of a prompt
+        // that was computed as a whole, as with other batches. Ignored if the
+        // KV cache isn't a single plain one (kv_cache_access.h).
+        int32_t             max_shared_prefixes = 0;
         // Where the parts of the sessions go. If set, the engine exports
         // what each request with a session_id added to its session's KV,
         // when the request completes: a part of the session's positions
@@ -612,6 +637,30 @@ private:
                    size_t               waiter_idx          = 0,
                    int32_t              prefill_start       = 0,
                    bool                 skip_empty_kv_check = false);
+
+    // Whether the waiter at the front of the queue should wait, as an active
+    // request is computing a beginning that both prompts have. If a sequence
+    // has it already, it is kept in shared_prefixes_ first.
+    bool wait_for_shared_prefix();
+
+    // admit_one for a sequence without anything of the waiter's session: the
+    // waiter at the front of the queue starts with a kept beginning if one
+    // fits its prompt.
+    bool admit_fresh(int32_t          reuse_seq,
+                     admission_source src,
+                     const char *     src_label,
+                     int32_t          iter,
+                     llama_memory_t   mem);
+
+    // Keeps the first n tokens of a sequence for others. An error is only
+    // traced: the prompts are computed as a whole then.
+    void keep_shared_prefix(const seq_state &                seq,
+                            const std::vector<llama_token> & tokens,
+                            size_t                           n);
+
+    // After a decode: keeps the beginnings that admit_fresh has asked for
+    // (seq_state::share_prefix) and that are computed now
+    void keep_computed_prefixes();
 
     // B1 Slice 3: linear scan for a resident slot whose session matches
     // `session_id`. Returns the seq_id (== slot index) of the most-recent
@@ -1114,6 +1163,8 @@ private:
     // can't be made of. Set by the constructor.
     std::optional<kv_cache_access>                  kv_cache_;
     std::string                                     kv_cache_problem_;
+    // Empty without library_options::max_shared_prefixes
+    std::optional<shared_prefixes>                  shared_prefixes_;
     std::optional<uint64_t>                         model_id_;
     hpx::spinlock                                   submit_publish_mtx_;
     // M3a: keep-alive latch, copied once from engine_options::
