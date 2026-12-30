@@ -199,16 +199,21 @@ namespace ggml_tensix {
                 std::uint32_t x, std::uint32_t y, std::uint64_t address, void const* src, std::size_t size) override
             {
                 space_.writes();
+                optional_zone const part(parts_.write(x, y, address, size));
                 all_.write(x, y, address, src, size, true);
             }
             void read(std::uint32_t x, std::uint32_t y, std::uint64_t address, void* dst, std::size_t size) override
             {
                 space_.reads(x, y, address);
-                end_wait_on_error([&] { all_.read(x, y, address, dst, size); });
+                end_wait_on_error([&] {
+                    optional_zone const part(parts_.read(x, y, address));
+                    all_.read(x, y, address, dst, size);
+                });
             }
             void fence() override
             {
                 space_.writes();
+                optional_zone const part(parts_.fence());
                 all_.fence();
             }
             void yield() override
@@ -219,6 +224,8 @@ namespace ggml_tensix {
             void set_place_of_queue(tt::tt_metal::replay::CommandQueueSettings const& queue)
             {
                 space_.set_place(queue.prefetcher_noc_x, queue.prefetcher_noc_y, queue.prefetch_q_rd_addr);
+                parts_.set_places(queue.prefetcher_noc_x, queue.prefetcher_noc_y, queue.prefetch_q_rd_addr,
+                    queue.journal_addr, queue.journal_addr == 0 ? 0 : tt::tt_metal::replay::Journal::size_B);
             }
 
         private:
@@ -238,7 +245,10 @@ namespace ggml_tensix {
             }
 
             one_at_a_time& all_;
-            queue_space_wait space_;    // for Tracy
+
+            // for Tracy
+            queue_space_wait space_;
+            queue_write_parts parts_;
         };
 
         void write(std::uint32_t x, std::uint32_t y, std::uint64_t address, void const* src, std::size_t size,
