@@ -13,7 +13,8 @@
 // operations it doesn't support run on the CPU, with ggml copying their
 // inputs and outputs.
 
-#include "locks.hpp"    // first, see there
+#include "locks.hpp"    // these two first, see there
+#include "zones.hpp"
 
 #include "ggml-tensix.h"
 
@@ -37,6 +38,7 @@ namespace {
     using ggml_tensix::log_times;
     using ggml_tensix::pointer_to;
     using ggml_tensix::stopwatch;
+    using ggml_tensix::zone;
 
     ///////////////////////////////////////////////////////////////////////////
     // The device's context: the engine, made on first use and kept for the
@@ -101,6 +103,7 @@ namespace {
     void buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
         void const* data, size_t offset, size_t size)
     {
+        zone const z("tensix: write tensor");
         stopwatch const watch;
         engine_of(buffer).write_tensor(tensor, data, offset, size);
         if (log_times())
@@ -110,6 +113,7 @@ namespace {
     void buffer_get_tensor(ggml_backend_buffer_t buffer,
         ggml_tensor const* tensor, void* data, size_t offset, size_t size)
     {
+        zone const z("tensix: read tensor");
         stopwatch const watch;
         engine_of(buffer).read_tensor(tensor, data, offset, size);
         if (log_times())
@@ -243,6 +247,7 @@ namespace {
             }
             return GGML_STATUS_FAILED;
         };
+        zone const all("tensix: graph");
         stopwatch const watch;
         try
         {
@@ -260,6 +265,7 @@ namespace {
                         ggml_op_desc(node));
                     return failed();
                 }
+                zone const one(ggml_op_desc(node));
                 i += engine->start(graph, i);
             }
             engine->finish();
@@ -468,6 +474,7 @@ namespace {
         {
             if (!is_ours(t))
                 throw std::runtime_error(std::string(t->name) + " isn't in the memory of this backend");
+            zone const z("tensix: copy tiles");
             stopwatch const watch;
             f(engine_of(t->buffer));
             if (log_times())

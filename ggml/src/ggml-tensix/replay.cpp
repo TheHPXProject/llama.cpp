@@ -112,7 +112,8 @@
 // positions change (rope's rows and cur_pos are data the queued replays may
 // still read, written directly).
 
-#include "locks.hpp"    // first, see there
+#include "locks.hpp"    // these two first, see there
+#include "zones.hpp"
 
 #include "bundle.hpp"
 #include "chip.hpp"
@@ -636,6 +637,7 @@ namespace ggml_tensix {
                     throw std::runtime_error(broken_message);
                 if (!pending_)
                     return;
+                zone const z("wait for the card");
                 stopwatch const watch;
                 use_queue([&] { cq_->wait_for_marker(cq_->record_marker(device_, workers_)); });
                 chip_->note_state(cq_->state(), workers_);
@@ -1260,6 +1262,7 @@ namespace ggml_tensix {
             std::vector<T> read_values(ggml_tensor const* t, std::size_t n) const
             {
                 std::vector<T> v(n);
+                zone const z("read values");
                 stopwatch const watch;
                 read(v.data(), address_of(t->data), n * sizeof(T));
                 if (log_times())
@@ -1326,12 +1329,14 @@ namespace ggml_tensix {
                 {
                     // what the device holds is remembered once the patch is
                     // queued, so a failure can't leave a value it doesn't have
+                    zone const z("write arguments");
                     use_queue([&] { r.list.update_args(*cq_, patch); });
                     for (auto const& [name, address] : changed)
                         r.patched[name] = address;
                     for (auto const& [name, value] : patch.runtime_args)
                         r.patched_runtime[name] = value;
                 }
+                zone const z("write commands");
                 use_queue([&] { r.list.replay(*cq_, workers_); });
             }
 
@@ -1683,6 +1688,7 @@ namespace ggml_tensix {
                 replay_with(*r, {{"input", address_of_tensor(logits, kind::activations)},
                                     {"output", address_of_own(tokens_)}});
                 finish();
+                zone const z("read tokens");
                 stopwatch const watch;
                 picked_.resize(rows);
                 std::size_t const bytes = rows * sizeof(std::int32_t);
@@ -1764,11 +1770,14 @@ namespace ggml_tensix {
                 }
                 finish();
                 std::vector<float> values(std::size_t(a->ne[0]));
-                stopwatch const watch;
-                read_tensor(a, values.data(), 0, values.size() * sizeof(float));
-                if (log_times())
-                    GGML_LOG_DEBUG("ggml-tensix: engine read %zu bytes in %.3f ms (%s)\n",
-                        values.size() * sizeof(float), watch.ms(), a->name);
+                {
+                    zone const z("read logits");
+                    stopwatch const watch;
+                    read_tensor(a, values.data(), 0, values.size() * sizeof(float));
+                    if (log_times())
+                        GGML_LOG_DEBUG("ggml-tensix: engine read %zu bytes in %.3f ms (%s)\n",
+                            values.size() * sizeof(float), watch.ms(), a->name);
+                }
                 std::int32_t const index =
                     std::int32_t(std::max_element(values.begin(), values.end()) - values.begin());
                 write_tensor(node, &index, 0, sizeof(index));

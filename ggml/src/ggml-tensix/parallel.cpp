@@ -50,7 +50,10 @@ namespace ggml_tensix {
         if (hpx::get_runtime_ptr() != nullptr)
         {
             auto const run = [&] {
-                hpx::experimental::for_loop(hpx::execution::par, std::size_t(0), n, [&](std::size_t i) { f(i); });
+                // the name of the loop's tasks, for profilers
+                auto const policy =
+                    hpx::execution::experimental::with_annotation(hpx::execution::par, "tensix: convert values");
+                hpx::experimental::for_loop(policy, std::size_t(0), n, [&](std::size_t i) { f(i); });
             };
             // an algorithm of HPX has to be called from one of its threads
             if (hpx::threads::get_self_ptr() != nullptr)

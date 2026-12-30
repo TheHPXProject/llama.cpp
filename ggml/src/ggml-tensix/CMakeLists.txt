@@ -22,6 +22,7 @@ ggml_add_backend_library(ggml-tensix
                          locks.hpp
                          memory.hpp
                          times.hpp
+                         zones.hpp
                          emulated.cpp
                         )
 
@@ -69,6 +70,7 @@ if (GGML_TENSIX_REPLAY)
                     chip.hpp
                     handover_file.hpp
                     locks.hpp
+                    zones.hpp
                    )
         # this library always has HPX, whatever GGML_HPX is
         target_compile_definitions(ggml-tensix-node PRIVATE GGML_TENSIX_HPX)
