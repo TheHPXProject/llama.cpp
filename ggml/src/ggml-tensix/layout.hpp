@@ -77,6 +77,8 @@ namespace ggml_tensix::layout {
             return static_cast<std::uint16_t>((b >> 16) & 0x8000u);
         if (exp != 0xffu)
             b += 0x7fffu + ((b >> 16) & 1u);
+        else if ((b & 0x7fffffu) != 0)
+            b |= 0x400000u;    // or a NaN with only low bits becomes infinity
         return static_cast<std::uint16_t>(b >> 16);
     }
     inline float from_bf16(std::uint16_t h) noexcept

@@ -23,10 +23,12 @@
 #include "memory.hpp"
 #include "times.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -48,15 +50,21 @@ namespace {
         ggml_tensix::once_flag once;
         std::unique_ptr<ggml_tensix::engine> engine;
         std::string error;
-        std::string description;
+
+        // Says which engine there is once it was made, see
+        // device_get_description
+        std::string made_description;
+        std::atomic<char const*> description{"Tensix cores"};
 
         ggml_tensix::engine* get()
         {
             ggml_tensix::call_once(once, [this] {
                 engine = ggml_tensix::make_engine(error);
-                description = engine ?
+                made_description = engine ?
                     std::string("Tensix cores (") + engine->name() + ")" :
                     std::string("Tensix cores (unavailable: ") + error + ")";
+                description.store(
+                    made_description.c_str(), std::memory_order_release);
                 if (!engine)
                     GGML_LOG_WARN("ggml-tensix: %s\n", error.c_str());
             });
@@ -157,8 +165,17 @@ namespace {
             static_cast<device_context*>(buft->device->context)->get();
         if (engine == nullptr)
             return nullptr;
-        // ggml asks for empty buffers too; they still need an address
-        device_address const a = engine->allocate(size == 0 ? 1 : size);
+        // ggml asks for empty buffers too; they still need an address. The
+        // emulated engine's memory is a vector on the host, which throws if
+        // there isn't enough, and ggml frees its other buffers only for null.
+        device_address a = 0;
+        try
+        {
+            a = engine->allocate(size == 0 ? 1 : size);
+        }
+        catch (std::bad_alloc const&)
+        {
+        }
         if (a == 0)
         {
             GGML_LOG_ERROR("ggml-tensix: can't allocate %zu bytes in the card's "
@@ -313,11 +330,13 @@ namespace {
         return "Tensix";
     }
 
+    // Doesn't make the engine: ggml's registry logs the descriptions in debug
+    // builds while it is made itself, and the emulated engine needs the
+    // registry for the CPU backend.
     char const* device_get_description(ggml_backend_dev_t dev)
     {
         auto* const context = static_cast<device_context*>(dev->context);
-        context->get();
-        return context->description.c_str();
+        return context->description.load(std::memory_order_acquire);
     }
 
     void device_get_memory(ggml_backend_dev_t dev, size_t* free, size_t* total)

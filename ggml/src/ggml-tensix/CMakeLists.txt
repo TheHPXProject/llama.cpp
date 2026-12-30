@@ -17,6 +17,13 @@
 # on HPX need GGML_HPX, too: without it the backend converts the weights with
 # threads of its own, which share one core if an HPX thread starts them.
 
+# The emulated engine calls ggml, which itself links to this library, and
+# llama-tensix-weights an internal function of llama. The linkers of Windows and
+# macOS refuse both in shared libraries.
+if (BUILD_SHARED_LIBS AND (WIN32 OR APPLE))
+    message(FATAL_ERROR "GGML_TENSIX needs BUILD_SHARED_LIBS=OFF on Windows and macOS")
+endif()
+
 ggml_add_backend_library(ggml-tensix
                          ggml-tensix.cpp
                          locks.hpp

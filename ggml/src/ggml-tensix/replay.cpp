@@ -1375,6 +1375,10 @@ namespace ggml_tensix {
                 // a product with a computed tensor isn't in bfloat8_b
                 if (layout_of(root) != kind::weights || node->type != GGML_TYPE_F32)
                     return false;
+                // Nor is a part of a weight: the tiles are those of the whole
+                if (a != root && (a->data != root->data || !ggml_are_same_shape(a, root) ||
+                                     !ggml_are_same_stride(a, root)))
+                    return false;
                 auto const x = activation_shape(b);
                 return x && b->ne[0] == a->ne[0] && x->cols == std::size_t(a->ne[0]) &&
                     b->ne[1] <= std::int64_t(r->recording->m) &&
@@ -1480,7 +1484,7 @@ namespace ggml_tensix {
             // tokens are zero, so what rope makes of those rows is, too.
             void write_rope_rows(ggml_tensor const* pos, std::size_t tokens, float freq_base)
             {
-                if (positions_checked_ == pos)
+                if (positions_checked_ == pos && freq_base == rope_freq_base_)
                     return;
                 std::vector<std::int32_t> const p = read_values<std::int32_t>(pos, tokens);
                 if (p != rope_positions_ || freq_base != rope_freq_base_)
