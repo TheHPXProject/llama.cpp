@@ -26,8 +26,13 @@ public:
     const session_kv_layout & layout() const { return layout_; }
     bool has_tiles() const { return layout_.tile != 0; }
 
-    // The other functions are for a cache with tiles, and for the thread that
-    // uses the context. They throw std::runtime_error.
+    // The other functions are for the thread that uses the context.
+
+    // Whether read() can give this sequence's tiles: the cache has tiles, and
+    // the sequence's positions are in the cells with the same numbers
+    bool has_tiles_of(llama_seq_id seq_id) const;
+
+    // These are for a cache with tiles, and throw std::runtime_error.
 
     // The tiles of positions [from, to) in a part without token ids, which
     // session_part_finish_tiles completes

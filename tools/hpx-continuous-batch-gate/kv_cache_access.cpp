@@ -99,6 +99,10 @@ bool kv_cache_access::find_tiles() {
     });
 }
 
+bool kv_cache_access::has_tiles_of(llama_seq_id seq_id) const {
+    return has_tiles() && llama_kv_cache_seq_stream(ctx_, seq_id) >= 0;
+}
+
 size_t kv_cache_access::stream_of(llama_seq_id seq_id) const {
     const int32_t stream = llama_kv_cache_seq_stream(ctx_, seq_id);
     if (stream < 0) {

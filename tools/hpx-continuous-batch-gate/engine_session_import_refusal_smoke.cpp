@@ -3,9 +3,12 @@
 //
 // Engine A (2048 cells) holds a session "big" longer than engine B's whole
 // KV cache. B has one slot, used by the resident session "victim".
-//   1. B refuses big's parts and big's snapshot: llama.cpp cannot load
-//      them. Both imports evicted the victim first; it must be resident
-//      again, with its tokens, and no eviction counted.
+//   1. B refuses big's parts and big's snapshot: they don't fit into its
+//      cache, and the victim isn't touched. Then it refuses the snapshot of
+//      a third session "mid", which fits but names one token more than it has
+//      cells. That shows only once llama.cpp has loaded it over the victim's
+//      cells, so the victim has to be put back. After all of them it must
+//      be resident, with its tokens and values, and no eviction counted.
 // Engine C (one slot) imports big's first part [0, k), then a request of
 // another session evicts it, then C imports a snapshot of [0, k) again.
 //   2. big's second part [k, n) must be refused: it continued the evicted
@@ -13,6 +16,11 @@
 // After B has stopped:
 //   3. an export fails at once instead of waiting for an engine that is
 //      gone.
+//
+// --tiles 1 and --tiles f16 are those of engine_session_parts_after_step_smoke:
+// a device that keeps the KV cache in tiles, emulated Tensix cores or recorded
+// Tensix programs. A session that an import evicts is then kept and put back as
+// tiles, which the engine has to count in its result.
 
 #include "common.h"
 #include "llama.h"
@@ -37,6 +45,9 @@ namespace {
 const char * const SHARED =
     "You are a careful, concise assistant. Always answer truthfully and "
     "briefly. Do not speculate beyond the provided context. ";
+const char * const DIFFERENT =
+    "Write a short story about a fox and a river. Use plain words, and give "
+    "each of the animals a name. ";
 
 void emit_fail(const std::string & reason) {
     std::fprintf(stdout, "HPX_SESSION_IMPORT_REFUSAL_SMOKE: FAIL: %s\n",
@@ -88,13 +99,16 @@ bool refused(F && f) {
 
 int main(int argc, char ** argv) {
     std::string model_path;
+    std::string tiles = "0";
     for (int i = 1; i + 1 < argc; i += 2) {
         if (std::string(argv[i]) == "--model") model_path = argv[i + 1];
+        if (std::string(argv[i]) == "--tiles") tiles = argv[i + 1];
     }
-    if (model_path.empty()) {
-        std::fprintf(stderr, "usage: %s --model <path>\n", argv[0]);
+    if (model_path.empty() || (tiles != "0" && tiles != "1" && tiles != "f16")) {
+        std::fprintf(stderr, "usage: %s --model <path> [--tiles 0|1|f16]\n", argv[0]);
         return 2;
     }
+    const bool with_tiles = tiles != "0";
 
     trace::init();
     if (!hpx_runtime::start_once(/*os_threads=*/2)) {
@@ -132,6 +146,12 @@ int main(int argc, char ** argv) {
         cp.n_seq_max       = 1;
         cp.n_threads       = 2;
         cp.n_threads_batch = 2;
+        if (with_tiles) {
+            cp.type_k          = tiles == "f16" ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+            cp.type_v          = cp.type_k;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;  // V isn't transposed
+        }
+        if (tiles == "f16") cp.n_ubatch = 32;  // what the programs take
         return llama_init_from_model(model, cp);
     };
     ctx_a = context(2048);
@@ -149,7 +169,14 @@ int main(int argc, char ** argv) {
     std::string long_text;
     while (tokens(long_text).size() < n_ctx_b + 64) long_text += SHARED;
     const std::vector<llama_token> p_big    = tokens(long_text + "The topic is alpha.");
-    const std::vector<llama_token> p_victim = tokens(std::string(SHARED) + "The topic is beta.");
+    // More than one row of tiles
+    const std::vector<llama_token> p_victim =
+        tokens(std::string(SHARED) + SHARED + "The topic is beta.");
+    // Longer than the victim and with another text from the start on, so that
+    // it writes other values into all of the victim's cells
+    std::string mid_text = DIFFERENT;
+    while (tokens(mid_text).size() < p_victim.size() + 32) mid_text += DIFFERENT;
+    const std::vector<llama_token> p_mid    = tokens(mid_text);
     const std::vector<llama_token> p_other  = tokens(std::string(SHARED) + "The topic is gamma.");
 
     std::vector<waiting_request> empty_a, empty_b, empty_c;
@@ -157,6 +184,10 @@ int main(int argc, char ** argv) {
         engine a(options(ctx_a, vocab, &empty_a, 1));
         engine b(options(ctx_b, vocab, &empty_b, 1));
         engine c(options(ctx_c, vocab, &empty_c, 1));
+        for (const engine * e : {&a, &b, &c}) {
+            if (!e->kv_layout() || (e->kv_layout()->tile != 0) != with_tiles)
+                return fail(with_tiles ? "the KV cache isn't in tiles" : "the KV cache isn't in rows");
+        }
         hpx::future<void> run_a = hpx::async([&] { a.run(); });
         hpx::future<void> run_b = hpx::async([&] { b.run(); });
         hpx::future<void> run_c = hpx::async([&] { c.run(); });
@@ -178,14 +209,21 @@ int main(int argc, char ** argv) {
         session_part     first  = a.export_range("big", 0, k).get();
         session_part     second = a.export_range("big", k, n).get();
         session_snapshot snap   = a.export_session("big").get();
+        ask(a, 4, p_mid, "mid");  // evicts big
+        session_snapshot wrong  = a.export_session("mid").get();
+        wrong.tokens.push_back(wrong.tokens.back());
+        if (wrong.tokens.size() > n_ctx_b || p_victim.size() <= session_tile)
+            return fail("mid or the victim has the wrong length for this test");
 
-        // 1. B refuses big; the victim survives both refusals
+        // 1. B refuses big and mid; the victim survives all refusals
         ask(b, 2, p_victim, "victim");
         session_part victim_before = b.export_range("victim", 0, p_victim.size()).get();
         if (!refused(b.import_parts("big", {whole})))
             return fail("B accepted parts longer than its KV cache");
         if (!refused(b.import_session(snap)))
             return fail("B accepted a snapshot longer than its KV cache");
+        if (!refused(b.import_session(wrong)))
+            return fail("B accepted a snapshot with a token more than cells");
         session_part victim_after = b.export_range("victim", 0, p_victim.size()).get();
         if (session_part_tokens(victim_after) != session_part_tokens(victim_before) ||
             victim_after.payload != victim_before.payload)
@@ -214,6 +252,10 @@ int main(int argc, char ** argv) {
             return fail("B's refused imports counted " +
                         std::to_string(b.result().resident_slots_evicted_count) +
                         " evictions");
+        // B kept the victim for mid's import, C "other" for snap_k's
+        if (b.result().resident_saves_as_tiles_count != (with_tiles ? 1 : 0) ||
+            c.result().resident_saves_as_tiles_count != (with_tiles ? 1 : 0))
+            return fail("evicted sessions weren't saved in the cache's own layout");
         if (c.result().resident_slots_evicted_count != 2)
             return fail("C evicted " +
                         std::to_string(c.result().resident_slots_evicted_count) +
@@ -221,7 +263,8 @@ int main(int argc, char ** argv) {
         if (!a.result().residual_kv_ok || !b.result().residual_kv_ok ||
             !c.result().residual_kv_ok)
             return fail("residual KV after teardown");
-        std::fprintf(stdout, "big n=%u k=%u, B n_ctx=%u\n", n, k, n_ctx_b);
+        std::fprintf(stdout, "big n=%u k=%u, mid n=%zu, victim n=%zu, B n_ctx=%u\n", n, k,
+                     p_mid.size(), p_victim.size(), n_ctx_b);
         std::fprintf(stdout, "HPX_SESSION_IMPORT_REFUSAL_SMOKE: ALL_COMPLETED\n");
         std::fflush(stdout);
         return cleanup(0);

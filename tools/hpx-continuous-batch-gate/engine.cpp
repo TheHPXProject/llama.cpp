@@ -2572,11 +2572,21 @@ engine::evicted_resident engine::save_resident(int32_t seq_id) {
     const seq_state & rs = seqs_[static_cast<size_t>(seq_id)];
     evicted_resident v;
     v.seq_id     = rs.seq_id;
-    v.kv         = seq_state_bytes(rs.seq_id);
+    if (kv_cache_ && rs.resident_pos_max >= 0 &&
+        kv_cache_->has_tiles_of(rs.seq_id)) {
+        v.tiles.push_back(kv_cache_->read(
+            rs.seq_id, 0, static_cast<uint32_t>(rs.resident_pos_max + 1)));
+        result_.resident_saves_as_tiles_count++;
+    } else {
+        v.kv = seq_state_bytes(rs.seq_id);
+    }
     v.session_id = rs.resident_session_id;
     v.tokens     = rs.resident_tokens;
     v.pos_max    = rs.resident_pos_max;
     v.lru        = rs.resident_lru;
+    trace::event("resident_slot_saved seq=%d session=%s tiles=%d bytes=%zu",
+                 v.seq_id, v.session_id.c_str(), v.tiles.empty() ? 0 : 1,
+                 v.tiles.empty() ? v.kv.size() : v.tiles.front().payload.size());
     if (auto it = pending_imports_.find(v.session_id);
         it != pending_imports_.end()) {
         v.import = it->second;
@@ -2630,10 +2640,21 @@ void engine::restore_evicted(std::optional<evicted_resident> & victim,
     evicted_resident & v = *victim;
     const auto idle = std::find(free_idle_.begin(), free_idle_.end(), v.seq_id);
     if (idle == free_idle_.end()) return;
-    const size_t read = llama_state_seq_set_data(ctx_, v.kv.data(),
-                                                 v.kv.size(), v.seq_id);
-    if (read != v.kv.size()
-     || llama_memory_seq_pos_max(mem, v.seq_id) != v.pos_max) {
+    bool loaded = false;
+    if (v.tiles.empty()) {
+        loaded = llama_state_seq_set_data(ctx_, v.kv.data(), v.kv.size(),
+                                          v.seq_id) == v.kv.size();
+    } else {
+        try {
+            kv_cache_->append(v.seq_id, v.tiles);
+            loaded = true;
+        } catch (const std::exception & ex) {
+            // The import's own error is the one its caller gets
+            trace::event("resident_slot_restore_error seq=%d error=%s",
+                         v.seq_id, ex.what());
+        }
+    }
+    if (!loaded || llama_memory_seq_pos_max(mem, v.seq_id) != v.pos_max) {
         llama_memory_seq_rm(mem, v.seq_id, /*p0=*/-1, /*p1=*/-1);
         trace::event("resident_slot_restore_failed seq=%d", v.seq_id);
         return;

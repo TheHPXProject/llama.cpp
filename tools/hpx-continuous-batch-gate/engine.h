@@ -940,6 +940,10 @@ private:
     // A resident session an import evicted, kept until the import is in
     // place.
     struct evicted_resident {
+        // Its cells: one part if the cache gives them as tiles, which are
+        // copied as they are, otherwise llama.cpp's state in kv, for which
+        // a device with tiles has to convert all of them
+        std::vector<session_part>     tiles;
         session_bytes                 kv;
         std::string                   session_id;
         std::vector<llama_token>      tokens;
