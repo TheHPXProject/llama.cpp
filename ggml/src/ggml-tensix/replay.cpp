@@ -275,6 +275,7 @@ namespace ggml_tensix {
                     auto& l = recordings_.emplace_back(
                         loaded_recording{&r, {replay::CommandList(image_of(r.image), device_), {}}});
                     l.list.list.write_to_device(chip_->memory());
+                    l.list.list.release_host_copies();
                     // the geometry of the layer the recordings were made for
                     if (r.op == "RMS_NORM" && r.shape.size() == 4 && r.shape[1] > 1)
                         head_size_ = r.shape[3];
@@ -1449,6 +1450,7 @@ namespace ggml_tensix {
                         auto& copy = s.copies.emplace_back(loaded_list{std::move(list), {}});
                         // the first one brings the kernels for all
                         copy.list.write_to_device(chip_->memory(), s.copies.size() == 1);
+                        copy.list.release_host_copies();
                     }
                 }
                 return s.used == s.copies.size() ? nullptr : &s.copies[s.used++];
