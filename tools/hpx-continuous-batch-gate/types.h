@@ -903,6 +903,10 @@ struct engine_result {
     int32_t        cell_evictions_count                  = 0;
     int32_t        eviction_parts_count                  = 0;
     int32_t        requests_refused_cells_count          = 0;
+    // Evicted sessions that were kept as the KV cache's own tiles until the
+    // import that evicted them was in place, so without a conversion. 0 for a
+    // cache in rows.
+    int32_t        resident_saves_as_tiles_count         = 0;
     // B+1: same-session longest-common-prefix reuse counters.
     // lcp_reuse_admitted_count is bumped each time a partial same-session
     // LCP match (matched < resident length, matched >= LCP_MIN_TOKENS) is
