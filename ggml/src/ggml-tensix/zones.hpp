@@ -92,11 +92,32 @@ namespace ggml_tensix {
 #endif
     };
 
+    // A zone to the end of the scope if there is a name, none if it is null
+    class optional_zone
+    {
+    public:
+#if defined(HPX_GGML_TENSIX_ZONES)
+        explicit optional_zone(char const* name)
+        {
+            if (name != nullptr)
+                zone_.emplace(name);
+        }
+
+    private:
+        std::optional<zone> zone_;
+#else
+        explicit constexpr optional_zone(char const*) noexcept {}
+        ~optional_zone() {}    // as that of zone
+#endif
+    };
+
     // The parts of a write to the command queue as zones of their own: the
     // commands, the copy of the write pointer, reading how far the prefetcher
     // is, the record in the journal, the fences, and the entry that announces
-    // the commands. What is left of the zone around them (write arguments,
-    // write commands) is building the commands.
+    // the commands. Each is one access to the card's memory. What is left of
+    // the zone around them (write arguments, write commands, or wait for the
+    // card for a marker) is building the commands, making the record with its
+    // checksum, and the time of these zones themselves.
     //
     // A write takes 10 to 20 us on a node of the card, and a zone about 2 us.
     // Zones in every write would mostly show themselves, so only one write in

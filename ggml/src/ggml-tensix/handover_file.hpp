@@ -51,7 +51,6 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -200,27 +199,21 @@ namespace ggml_tensix {
                 std::uint32_t x, std::uint32_t y, std::uint64_t address, void const* src, std::size_t size) override
             {
                 space_.writes();
-                std::optional<zone> part;
-                if (char const* const name = parts_.write(x, y, address, size))
-                    part.emplace(name);
+                optional_zone const part(parts_.write(x, y, address, size));
                 all_.write(x, y, address, src, size, true);
             }
             void read(std::uint32_t x, std::uint32_t y, std::uint64_t address, void* dst, std::size_t size) override
             {
                 space_.reads(x, y, address);
                 end_wait_on_error([&] {
-                    std::optional<zone> part;
-                    if (char const* const name = parts_.read(x, y, address))
-                        part.emplace(name);
+                    optional_zone const part(parts_.read(x, y, address));
                     all_.read(x, y, address, dst, size);
                 });
             }
             void fence() override
             {
                 space_.writes();
-                std::optional<zone> part;
-                if (char const* const name = parts_.fence())
-                    part.emplace(name);
+                optional_zone const part(parts_.fence());
                 all_.fence();
             }
             void yield() override
