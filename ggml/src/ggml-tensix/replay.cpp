@@ -1448,10 +1448,11 @@ namespace ggml_tensix {
                     else
                     {
                         replay::CommandList list(image_of(s.sequence->image), device_, {0, 0}, bank_address_of(at));
-                        auto& copy = s.copies.emplace_back(loaded_list{std::move(list), {}});
                         // the first one brings the kernels for all
-                        copy.list.write_to_device(chip_->memory(), s.copies.size() == 1);
-                        copy.list.release_host_copies();
+                        list.write_to_device(chip_->memory(), s.copies.empty());
+                        list.release_host_copies();
+                        // only now: one that failed halfway must not be replayed
+                        s.copies.push_back(loaded_list{std::move(list), {}});
                     }
                 }
                 return s.used == s.copies.size() ? nullptr : &s.copies[s.used++];
