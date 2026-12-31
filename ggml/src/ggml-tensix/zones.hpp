@@ -18,6 +18,10 @@
 #if defined(HPX_HAVE_TRACY)
 #include <hpx/modules/tracing.hpp>
 #define HPX_GGML_TENSIX_ZONES
+// HPX's device_timeline came later than its zones
+#if __has_include(<hpx/tracing/backends/empty_device_timeline.hpp>)
+#define HPX_GGML_TENSIX_PROGRAM_ZONES
+#endif
 #endif
 #endif
 
@@ -91,6 +95,21 @@ namespace ggml_tensix {
         void writes() {}
 #endif
     };
+
+    // The timeline of the programs on the Tensix cores, see program_zones.hpp
+#if defined(HPX_GGML_TENSIX_PROGRAM_ZONES)
+    using device_timeline = hpx::tracing::device_timeline;
+#else
+    struct device_timeline
+    {
+        explicit constexpr device_timeline(char const*) noexcept {}
+        static constexpr bool is_recording() noexcept
+        {
+            return false;
+        }
+        void zone(char const*, std::uint64_t, std::uint64_t) noexcept {}
+    };
+#endif
 
     // A zone to the end of the scope if there is a name, none if it is null
     class optional_zone

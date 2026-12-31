@@ -256,6 +256,11 @@ if (GGML_TENSIX_REPLAY)
     llama_build_and_test(test-tensix-handover.cpp)
     target_include_directories(test-tensix-handover PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-tensix)
     target_link_libraries(test-tensix-handover PRIVATE TT::Metalium::Replay)
+
+    # the programs on the Tensix cores on a timeline (needs no chip)
+    llama_build_and_test(test-tensix-program-zones.cpp)
+    target_include_directories(test-tensix-program-zones PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-tensix)
+    target_link_libraries(test-tensix-program-zones PRIVATE TT::Metalium::Replay)
 endif()
 
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
