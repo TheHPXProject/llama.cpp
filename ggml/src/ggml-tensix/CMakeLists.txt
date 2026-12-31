@@ -56,6 +56,7 @@ if (GGML_TENSIX_REPLAY)
                    layout.hpp
                    parallel.cpp
                    parallel.hpp
+                   program_zones.hpp
                    weights.cpp
                    weights.hpp
                   )

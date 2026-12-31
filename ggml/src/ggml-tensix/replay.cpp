@@ -137,6 +137,7 @@
 
 #include "locks.hpp"    // these two first, see there
 #include "zones.hpp"
+#include "program_zones.hpp"
 
 #include "bundle.hpp"
 #include "chip.hpp"
@@ -253,6 +254,7 @@ namespace ggml_tensix {
                 device_ = handover.device;
                 workers_ = handover.workers;
                 cq_ = &chip_->queue();
+                program_zones_.emplace(chip_->memory(), handover.program_times);
                 banks_ = device_.dram_banks.size();
                 page_ = device_.dram_alignment;
                 if (banks_ != bundle_.num_banks)
@@ -712,7 +714,16 @@ namespace ggml_tensix {
                 zone const z("wait for the card");
                 doing const wait(work::waiting);
                 stopwatch const watch;
-                use_queue([&] { cq_->wait_for_marker(cq_->record_marker(device_, workers_)); });
+                use_queue([&] {
+                    std::uint32_t const marker = cq_->record_marker(device_, workers_);
+                    while (program_zones_->active() && !cq_->marker_reached(marker))
+                    {
+                        if (!program_zones_->show_some())
+                            chip_->memory().yield();
+                    }
+                    cq_->wait_for_marker(marker);
+                });
+                program_zones_->all_done();
                 chip_->note_state(cq_->state(), workers_);
                 pending_ = false;
                 if (log_times())
@@ -1509,8 +1520,17 @@ namespace ggml_tensix {
                 // what the device holds is remembered once the patch is queued,
                 // so a failure can't leave a value it doesn't have
                 l.patched = std::move(replays);
-                zone const z(sequence ? "write commands of a sequence" : "write commands");
-                use_queue([&] { l.list.replay(*cq_, workers_); });
+                {
+                    zone const z(sequence ? "write commands of a sequence" : "write commands");
+                    use_queue([&] { l.list.replay(*cq_, workers_); });
+                }
+                if (program_zones_->active())
+                {
+                    std::vector<char const*> names;
+                    for (planned_replay const& p : l.patched)
+                        names.push_back(p.recording->recording->name.c_str());
+                    program_zones_->sent(names, l.list.num_programs());
+                }
                 all_times().add_replay(sequence);
             }
 
@@ -2492,6 +2512,7 @@ namespace ggml_tensix {
             replay::DeviceSettings device_;
             replay::WorkerState workers_;
             replay::CommandQueue* cq_ = nullptr;    // the chip's
+            std::optional<program_zones<device_timeline>> program_zones_;
             std::vector<loaded_recording> recordings_;
             std::vector<loaded_sequence> sequences_;
             std::deque<planned_replay> planned_;    // not sent yet
