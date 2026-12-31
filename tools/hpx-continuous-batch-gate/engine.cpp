@@ -1,7 +1,10 @@
 #include "engine.h"
 
+#include "guess_fillers.h"
 #include "token_hash.h"
 #include "trace.h"
+
+#include "../../src/llama-ext.h" // llama_ubatch_aligned
 
 #include "common.h"
 #include "ggml-cpu.h"
@@ -498,6 +501,7 @@ engine::engine(engine_options opts)
     if (llama_n_ctx_seq(opts.lib.ctx) == llama_n_ctx(opts.lib.ctx)) {
         cell_pool_ = llama_n_ctx(opts.lib.ctx);
     }
+    pad_guesses_ = opts.lib.pad_guesses && cell_pool_ == 0;
     if (opts.lib.vocab == nullptr) {
         throw std::invalid_argument(
             "engine_options::lib.vocab must be non-null");
@@ -3404,6 +3408,7 @@ bool engine::admit_one(int32_t              reuse_seq,
     // resulting prefill rows are byte-identical to M1b / M0.
     rseq.prompt_tokens          = std::move(w.prompt_tokens);
     rseq.guesses.clear();
+    rseq.n_fillers = 0;
     rseq.text.clear();
     if (max_guessed_tokens_ != 0) rseq.text = rseq.prompt_tokens;
     // M6a: move the waiter's sampling_config into the bound slot.
@@ -4123,28 +4128,37 @@ void engine::add_guesses(llama_batch & batch,
     const int32_t capacity = std::min(
         batch_capacity_, static_cast<int32_t>(llama_n_batch(ctx_)));
     const int32_t n_ctx_seq = static_cast<int32_t>(llama_n_ctx_seq(ctx_));
+    int32_t       n_tokens  = batch.n_tokens;    // with the guesses so far
     for (const int32_t s : active_idx) {
         seq_state & seq = seqs_[s];
+        seq.guesses.clear();
+        seq.n_fillers = 0;
         if (!seq.prefill_complete || seq.text.empty()) continue;
 
         // the step gives one token more than there are right guesses
         const int32_t room = std::min({
             max_guessed_tokens_,
-            capacity - batch.n_tokens,
+            capacity - n_tokens,
             seq.decode_budget - seq.n_decoded - 1,
             n_ctx_seq - seq.pos_next,
         });
         if (room <= 0) continue;
 
-        seq.guesses   = guesser_.guess(seq.text, static_cast<size_t>(room));
-        seq.i_guesses = batch.n_tokens;
+        seq.guesses = guesser_.guess(seq.text, static_cast<size_t>(room));
+        n_tokens += static_cast<int32_t>(seq.guesses.size());
+        result_.guessed_tokens += static_cast<int64_t>(seq.guesses.size());
+    }
+    if (pad_guesses_) pad_guesses(batch, active_idx);
+
+    for (const int32_t s : active_idx) {
+        seq_state & seq = seqs_[s];
+        seq.i_guesses   = batch.n_tokens;
         for (size_t g = 0; g != seq.guesses.size(); ++g) {
             batch_add(batch, seq.guesses[g],
                              /*pos=*/seq.pos_next + static_cast<int32_t>(g),
                              /*seq_ids=*/{seq.seq_id},
                              /*logits=*/true);
         }
-        result_.guessed_tokens += static_cast<int64_t>(seq.guesses.size());
         if (diag_enabled()) {
             result_.metrics.cur_iter_diag.decode_rows +=
                 static_cast<int32_t>(seq.guesses.size());
@@ -4152,12 +4166,59 @@ void engine::add_guesses(llama_batch & batch,
     }
 }
 
+void engine::pad_guesses(const llama_batch & batch,
+                         const std::vector<int32_t> & active_idx) {
+    std::vector<llama_seq_id> rows(static_cast<size_t>(batch.n_tokens));
+    for (size_t i = 0; i != rows.size(); ++i) rows[i] = batch.seq_id[i][0];
+
+    // the position of the first token of each sequence, for aligned passes
+    std::vector<llama_pos> first_pos;
+    if (llama_ubatch_aligned(ctx_)) {
+        first_pos.resize(seqs_.size());
+        for (size_t i = rows.size(); i-- != 0;) {
+            first_pos[static_cast<size_t>(rows[i])] = batch.pos[i];
+        }
+    }
+
+    const int32_t n_ctx_seq = static_cast<int32_t>(llama_n_ctx_seq(ctx_));
+    std::vector<sequence_guesses> sequences;
+    sequences.reserve(active_idx.size());
+    for (const int32_t s : active_idx) {
+        const seq_state & seq  = seqs_[s];
+        size_t            most = seq.guesses.size();
+        // More than the decode budget is no problem, as the request ends before
+        // them. Those without guesses of their own (see seq_state::text), or
+        // that still read their prompt, get no fillers either.
+        if (seq.prefill_complete && !seq.text.empty()) {
+            most = static_cast<size_t>(std::clamp(
+                n_ctx_seq - seq.pos_next, static_cast<int32_t>(most),
+                max_guessed_tokens_));
+        }
+        sequences.push_back({seq.seq_id, seq.guesses.size(), most});
+    }
+
+    const std::vector<size_t> fillers = guess_fillers(
+        rows, first_pos, sequences,
+        std::min(static_cast<size_t>(batch_capacity_),
+                 static_cast<size_t>(llama_n_batch(ctx_))),
+        llama_n_ubatch(ctx_));
+    for (size_t i = 0; i != fillers.size(); ++i) {
+        seq_state & seq = seqs_[active_idx[i]];
+        // any token will do (0 in the step with the end of the prompt)
+        seq.guesses.insert(seq.guesses.end(), fillers[i], seq.last_token);
+        seq.n_fillers = fillers[i];
+        result_.guess_fillers += static_cast<int64_t>(fillers[i]);
+    }
+}
+
 bool engine::settle_guesses(seq_state & seq, std::size_t right,
                             llama_memory_t mem) {
     const bool all_right = right == seq.guesses.size();
+    result_.guessed_right_tokens += static_cast<int64_t>(
+        std::min(right, seq.guesses.size() - seq.n_fillers));
     seq.guesses.clear();
+    seq.n_fillers = 0;
     seq.pos_next += static_cast<int32_t>(right);
-    result_.guessed_right_tokens += static_cast<int64_t>(right);
     if (!all_right &&
         !llama_memory_seq_rm(mem, seq.seq_id, seq.pos_next, /*p1=*/-1)) {
         result_.error = "the cache can't drop wrong guesses";
@@ -4402,6 +4463,7 @@ void engine::run_body() {
     result_.device_sampled_tokens            = 0;
     result_.guessed_tokens                   = 0;
     result_.guessed_right_tokens             = 0;
+    result_.guess_fillers                    = 0;
     result_.queued_count                     = 0;
     result_.waiting_queue_size_at_engine_end = 0;
     result_.admitted_count                   = 0;
@@ -4573,6 +4635,7 @@ void engine::run_body() {
         seq.generated_tokens.clear();
         seq.text.clear();
         seq.guesses.clear();
+        seq.n_fillers = 0;
         seq.admitted_at_iter     = -1;
         seq.previous_request_id  = -1;
         seq.admission_src        = admission_source::none;

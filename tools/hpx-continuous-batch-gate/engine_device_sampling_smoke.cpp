@@ -15,6 +15,9 @@
 // which have to be right, and have to give the same tokens again. The guesses
 // change the size of the batches, and with it the rounding of the logits: a
 // request may go on with another token where that decides between two.
+// With fillers for requests with fewer guesses than others
+// (engine_options::lib.pad_guesses) the tokens have to be the same, too, and
+// llama.cpp has to compute the batches in fewer passes.
 // Requests with a grammar, a seed, a session or a prompt in several batches
 // also run alone, to see that each of them got right guesses.
 
@@ -34,6 +37,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <numeric>
 #include <stdexcept>
@@ -46,6 +50,11 @@ namespace {
 constexpr int32_t n_sequences    = 3;
 constexpr int32_t batch_capacity = 256;
 constexpr int32_t max_guessed    = 7;
+
+// Few tokens in a pass, so that prompts are split, or enough for all sequences
+// with all guesses
+constexpr uint32_t small_ubatch = 8;
+constexpr uint32_t large_ubatch = n_sequences * (1 + max_guessed);
 
 // llama.cpp's compute threads, and HPX's: with GGML_HPX the first run on the
 // second and wait for each other
@@ -73,8 +82,18 @@ struct run_result {
     int64_t greedy_sampled = 0;    // by the engine or the device
     int64_t guessed        = 0;
     int64_t guessed_right  = 0;
+    int64_t fillers        = 0;
     int32_t decode_calls   = 0;
 };
+
+// ggml's callback for each tensor before it is computed: counts the graphs,
+// each of which has one tensor of this name
+bool count_passes(ggml_tensor * t, bool ask, void * passes) {
+    if (ask && std::strcmp(t->name, "result_norm") == 0) {
+        ++*static_cast<int32_t *>(passes);
+    }
+    return !ask;    // no need to see the results
+}
 
 bool parse_args(int argc, char ** argv, smoke_args & out) {
     for (int i = 1; i < argc; i++) {
@@ -105,16 +124,22 @@ void add_rpc_devices(const std::string & endpoint) {
 }
 
 llama_context_ptr make_context(llama_model * model, uint32_t outputs_per_seq,
-                               bool kv_unified) {
+                               bool kv_unified,
+                               uint32_t n_ubatch = small_ubatch,
+                               int32_t * passes = nullptr) {
     llama_context_params params = llama_context_default_params();
     params.n_ctx                 = 2048;
     params.n_batch               = batch_capacity;
-    params.n_ubatch              = 8;
+    params.n_ubatch              = n_ubatch;
     params.kv_unified            = kv_unified;
     params.n_seq_max             = n_sequences;
     params.n_outputs_max_per_seq = outputs_per_seq;
     params.n_threads             = n_threads;
     params.n_threads_batch       = n_threads;
+    if (passes != nullptr) {
+        params.cb_eval           = count_passes;
+        params.cb_eval_user_data = passes;
+    }
     llama_context_ptr ctx(llama_init_from_model(model, params));
     if (!ctx) throw std::runtime_error("context create failed");
     return ctx;
@@ -170,10 +195,14 @@ void check(bool ok, const char * what) {
 }
 
 run_result run(llama_model * model, bool sample_on_device, bool kv_unified,
-               int32_t guesses) {
+               int32_t guesses, uint32_t n_ubatch = small_ubatch,
+               bool pad_guesses = false, int32_t * passes = nullptr) {
     const llama_context_ptr ctx = make_context(
-        model, static_cast<uint32_t>(1 + guesses), kv_unified);
-    engine eng(make_options(ctx.get(), sample_on_device, guesses));
+        model, static_cast<uint32_t>(1 + guesses), kv_unified, n_ubatch,
+        passes);
+    engine_options opts = make_options(ctx.get(), sample_on_device, guesses);
+    opts.lib.pad_guesses = pad_guesses;
+    engine eng(std::move(opts));
 
     run_result out;
     const auto collect = [&out](submit_handle & h, bool greedy,
@@ -237,6 +266,7 @@ run_result run(llama_model * model, bool sample_on_device, bool kv_unified,
     out.device_sampled = eng.result().device_sampled_tokens;
     out.guessed        = eng.result().guessed_tokens;
     out.guessed_right  = eng.result().guessed_right_tokens;
+    out.fillers        = eng.result().guess_fillers;
     out.decode_calls   = eng.result().decode_calls;
     return out;
 }
@@ -373,6 +403,40 @@ void check_single_requests(llama_model * model) {
     check(wrong > 0, "no wrong guesses");
 }
 
+// Fillers for requests with fewer guesses than others: the same tokens in
+// fewer passes. None with a unified cache.
+void check_fillers(llama_model * model, bool on_device) {
+    int32_t plain_passes  = 0;
+    int32_t padded_passes = 0;
+    const run_result plain = run(model, on_device, false, max_guessed,
+                                 large_ubatch, false, &plain_passes);
+    const run_result padded = run(model, on_device, false, max_guessed,
+                                  large_ubatch, true, &padded_passes);
+    fprintf(stdout, "fillers, on_device=%d: %lld, guessed=%lld "
+                    "guessed_right=%lld decode_calls=%d passes=%d (without: "
+                    "guessed=%lld guessed_right=%lld decode_calls=%d "
+                    "passes=%d)\n",
+            on_device ? 1 : 0, static_cast<long long>(padded.fillers),
+            static_cast<long long>(padded.guessed),
+            static_cast<long long>(padded.guessed_right), padded.decode_calls,
+            padded_passes, static_cast<long long>(plain.guessed),
+            static_cast<long long>(plain.guessed_right), plain.decode_calls,
+            plain_passes);
+    check(plain.fillers == 0, "fillers without pad_guesses");
+    check(padded.fillers > 0, "no fillers");
+    check(same_tokens(model, plain, padded), "the tokens differ with fillers");
+    if (padded.tokens == plain.tokens) {
+        check(padded_passes < plain_passes, "the fillers saved no passes");
+    } else {
+        fprintf(stdout, "passes not compared: a request went on with another "
+                        "token, and so with other steps\n");
+    }
+
+    check(run(model, on_device, true, max_guessed, large_ubatch, true)
+                  .fillers == 0,
+          "fillers with a unified cache");
+}
+
 // A context with more outputs for each sequence is refused, if there is a
 // device to sample on
 bool refuses_more_outputs(llama_model * model) {
@@ -428,6 +492,9 @@ void smoke(const smoke_args & args) {
                       "the guesses saved no steps");
             }
         }
+    }
+    for (const bool on_device : {false, true}) {
+        check_fillers(model.get(), on_device);
     }
     check_single_requests(model.get());
     check(refuses_more_outputs(model.get()) == args.on_device,

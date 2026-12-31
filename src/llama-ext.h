@@ -37,6 +37,9 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
 LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 
+// whether the context was created with llama_context_params::ubatch_aligned
+LLAMA_API bool llama_ubatch_aligned(const struct llama_context * ctx);
+
 // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);

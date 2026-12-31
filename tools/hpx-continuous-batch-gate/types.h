@@ -345,10 +345,12 @@ struct seq_state {
     std::vector<llama_token> generated_tokens;
     // With library_options::max_guessed_tokens: the prompt and the tokens
     // generated so far, to look up guesses in (empty for a request without
-    // guesses), the guesses in the current batch, and the batch index of the
+    // guesses), the guesses in the current batch, how many of them at the end
+    // are fillers (library_options::pad_guesses), and the batch index of the
     // first of them.
     std::vector<llama_token> text;
     std::vector<llama_token> guesses;
+    size_t                   n_fillers                    = 0;
     int32_t                  i_guesses                    = -1;
     // B1 Slice 1: exact-session identity of the request currently bound
     // to this slot, copied from `waiting_request::session_id` by
@@ -940,9 +942,11 @@ struct engine_result {
     int64_t        device_sampled_tokens                 = 0;
     // Guesses the model has checked (library_options::max_guessed_tokens),
     // and those of them that were right: each saved a step. 0 without that
-    // option.
+    // option. Fillers (library_options::pad_guesses) count in neither, but on
+    // their own, also if one of them happened to be right.
     int64_t        guessed_tokens                        = 0;
     int64_t        guessed_right_tokens                  = 0;
+    int64_t        guess_fillers                         = 0;
     // Live Admission Slice 4: structural counter incremented next to
     // the admitted_prefilled trace site (unconditionally, regardless
     // of trace gating). Main asserts admitted_prefill_events ==

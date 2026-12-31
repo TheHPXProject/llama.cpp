@@ -1230,6 +1230,10 @@ uint32_t llama_context::n_ubatch() const {
     return cparams.n_ubatch;
 }
 
+bool llama_context::ubatch_aligned() const {
+    return cparams.ubatch_aligned;
+}
+
 uint32_t llama_context::n_seq_max() const {
     return cparams.n_seq_max;
 }
@@ -5065,6 +5069,10 @@ uint32_t llama_n_batch(const llama_context * ctx) {
 
 uint32_t llama_n_ubatch(const llama_context * ctx) {
     return ctx->n_ubatch();
+}
+
+bool llama_ubatch_aligned(const llama_context * ctx) {
+    return ctx->ubatch_aligned();
 }
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {
