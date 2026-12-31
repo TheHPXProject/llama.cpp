@@ -2936,8 +2936,9 @@ int main(int argc, char** argv)
     // compared with single tokens, picked in the graph
     usage = usage ||
         (guesses != 0 && (model.empty() || !conversations.empty() || !written.empty() || !given.empty()));
-    // steps with 0, 1, ... and all guesses right, each once
-    if (guesses != 0 && tokens < (guesses + 1) * (guesses + 2) / 2)
+    // steps with 0, 1, ... and all guesses right, each once. A number that was
+    // refused above could overflow here.
+    if (!usage && guesses != 0 && tokens < (guesses + 1) * (guesses + 2) / 2)
     {
         std::fprintf(stderr, "--guesses %d needs --tokens %d or more\n", guesses, (guesses + 1) * (guesses + 2) / 2);
         usage = true;
