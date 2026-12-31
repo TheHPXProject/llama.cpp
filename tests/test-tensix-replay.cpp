@@ -39,8 +39,9 @@
 //       tolerances compounded from steps 10a, 10c and 10d, the caches cell by
 //       cell. Every batch also has to give what its tokens give one by one
 //       on the backend (not with --one-by-one 0): bit for bit, or within the
-//       tolerances for 32 tokens that attention takes in one replay. Then
-//       views on whole tiles: an ADD of a view of columns. Sequences in
+//       tolerances for 32 tokens that attention takes in one replay, if the
+//       bundle has no recording for any tokens (in the caches -0 counts as 0).
+//       Then views on whole tiles: an ADD of a view of columns. Sequences in
 //       streams of their own, in one step and alone, and parts of such a
 //       cache read and written. Last, llama.cpp's greedy sampler on random
 //       logits, if the bundle has it; with --greedy 1 it has to, and has to
@@ -77,6 +78,12 @@
 //       the capital of another country, TEXT comes before that. On the card
 //       each one takes the memory of a whole stream (4096 cells, 576 MiB for
 //       Qwen3-4B), however long it is.
+//   --model FILE --guesses 3 --tokens 10 [--prompt TEXT]
+//           [--layers-on-device N]
+//       a whole model whose steps have guesses of the next tokens, 0, 1, ...
+//       or all of them right in turn; the cells of the wrong ones are removed.
+//       The reply has to be that of one token at a time. Compares nothing
+//       with the CPU.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -520,6 +527,10 @@ namespace {
         // (as many each, a sequence's tokens one after the other), and the
         // first of them
         int cache_streams = 1, streams = 1, first_stream = 0;
+        // A free cell before the others that the first token goes into, as
+        // llama.cpp may choose one after cells were given up; its position and
+        // what it sees are the same. -1: none
+        int first_into = -1;
         // The cells of a stream that attention gets, from the first on:
         // llama.cpp passes those in use, rounded up, and not all of them
         std::int64_t n_kv = kv_size;
@@ -541,7 +552,8 @@ namespace {
         }
         std::int64_t index_of(int t) const
         {
-            return std::int64_t(first_stream + t / per_stream()) * kv_size + cell_of(t);
+            int const cell = t == 0 && first_into >= 0 ? first_into : cell_of(t);
+            return std::int64_t(first_stream + t / per_stream()) * kv_size + cell;
         }
     };
 
@@ -584,6 +596,21 @@ namespace {
     {
         auto const& recordings = bundle().recordings;
         return std::any_of(recordings.begin(), recordings.end(), [&](auto const& r) { return r.op == op; });
+    }
+
+    // Whether the bundle has a list of a whole layer with the recordings that
+    // take any tokens. Then each layer of any step is to be replayed as a
+    // whole, but for the last one, which has the output row
+    bool has_lists_for_any_step()
+    {
+        auto const& all = bundle();
+        return std::any_of(all.sequences.begin(), all.sequences.end(), [&](auto const& sequence) {
+            auto const has = [&](char const* op) {
+                return std::any_of(sequence.operations.begin(), sequence.operations.end(),
+                    [&](std::uint32_t i) { return all.recordings.at(i).op == op; });
+            };
+            return has("SET_ROWS_PARTS") && has("FLASH_ATTN_EXT_PARTS");
+        });
     }
 
     // The same bits give the same number (FNV-1a), to compare two runs
@@ -726,8 +753,11 @@ namespace {
         ggml_tensor* const results[] = {attn_norm, q, k, attn, attn_out, ffn_inp, ffn_out, l_out};
 
         ggml_cgraph* const graph = ggml_new_graph(gctx);
-        // the cache is written before attention reads it (llama.cpp
-        // expands the copies first, too)
+        // llama.cpp's order, which a bundle's list of a whole layer has: q, v
+        // and k, then the cache is written before attention reads it
+        ggml_build_forward_expand(graph, q);
+        ggml_build_forward_expand(graph, v);
+        ggml_build_forward_expand(graph, k);
         ggml_build_forward_expand(graph, set_k);
         ggml_build_forward_expand(graph, set_v);
         for (auto* r : results)
@@ -1144,6 +1174,7 @@ namespace {
         {
             one.length = in.cell_of(t) + 1;
             one.first_stream = in.first_stream + t / in.per_stream();
+            one.first_into = t == 0 ? in.first_into : -1;
             one.x.assign(in.x.begin() + t * width, in.x.begin() + (t + 1) * width);
             layer_outputs step = run_layer(backend, w, p, one, false);
             for (std::size_t i = 0; i != all.results.size(); ++i)
@@ -1162,6 +1193,8 @@ namespace {
     int on_the_host = 0;
     // How many bytes it has read back for its own use, also since then
     long long engine_read = 0;
+    // How many command lists it has replayed, of one or of many operations
+    std::size_t replays = 0, whole_layers = 0;
     bool show_times = false;    // the user has asked for the engine's lines
 
     void count_on_the_host(ggml_log_level level, char const* text, void*)
@@ -1171,6 +1204,12 @@ namespace {
         long long bytes = 0;
         if (std::sscanf(text, "ggml-tensix: engine read %lld bytes", &bytes) == 1)
             engine_read += bytes;
+        std::size_t sequences = 0, singles = 0;
+        if (std::sscanf(text, "ggml-tensix: engine replayed %zu sequences and %zu single", &sequences, &singles) == 2)
+        {
+            replays += sequences + singles;
+            whole_layers += sequences;
+        }
         if (level != GGML_LOG_LEVEL_DEBUG || show_times)
             std::fputs(text, stderr);
     }
@@ -1413,11 +1452,12 @@ namespace {
         std::vector<int> const& row_counts, bool one_by_one, bool greedy)
     {
         // the cells after the step, the tokens in it, a cell they don't see,
-        // and the streams (layer_inputs)
+        // the streams, and the first token's cell (layer_inputs)
         struct step
         {
             int length, tokens, hidden;
             int cache_streams = 1, streams = 1, first_stream = 0;
+            int first_into = -1;
         };
         std::vector<step> steps;
         // a batch that fits into no length would not be tested at all
@@ -1443,12 +1483,22 @@ namespace {
         steps.push_back({33, 7, 5});
         steps.push_back({33, 1, 5});
         // sequences in streams of their own: one that isn't in the first
-        // stream, several in one step, as many tokens as a step can have, and
-        // several with a hidden cell, on the CPU again
+        // stream, with one token and with several, several in one step, as many
+        // tokens as a step can have, and several with a hidden cell, on the CPU
+        // again
         steps.push_back({33, 1, -1, 3, 1, 2});
+        steps.push_back({33, 7, -1, 3, 1, 2});
         steps.push_back({35, 6, -1, 4, 3, 1});
         steps.push_back({45, 32, -1, 4, 4, 0});
         steps.push_back({35, 6, 5, 4, 3, 1});
+        // tokens whose cells don't follow each other: the cache is written in
+        // other parts than attention reads
+        steps.push_back({22, 3, -1, 1, 1, 0, 5});
+        // attention reads the cache in chunks of 128 cells: the first tokens
+        // need one of them, the others two
+        steps.push_back({130, 5, -1});
+        // as many parts as a step can have, more than are computed at a time
+        steps.push_back({40, 32, -1, 32, 32, 0});
 
         ggml_context* meta = nullptr;
         gguf_init_params const gip = {true, &meta};
@@ -1483,7 +1533,7 @@ namespace {
             std::vector<weight> weights;
             for (char const* name : names)
                 weights.push_back(read_weight(g, meta, file, "blk." + std::to_string(layer) + "." + name + ".weight"));
-            for (auto const& [length, tokens, hidden, cache_streams, streams, first_stream] : steps)
+            for (auto const& [length, tokens, hidden, cache_streams, streams, first_stream, first_into] : steps)
             {
                 layer_inputs in;
                 in.length = length;
@@ -1492,6 +1542,7 @@ namespace {
                 in.cache_streams = cache_streams;
                 in.streams = streams;
                 in.first_stream = first_stream;
+                in.first_into = first_into;
                 if (cache_streams > 1)
                     in.n_kv = 256;    // as llama.cpp rounds up a short sequence
                 in.x.resize(weights[0].k * tokens);
@@ -1516,7 +1567,9 @@ namespace {
                 bool const last = layer == n_layer - 1 && tokens == 1;
                 layer_outputs const ref = run_layer(cpu, weights, p, in, last);
                 on_the_host = 0;
+                replays = whole_layers = 0;
                 layer_outputs const out = run_layer(tensix, weights, p, in, last);
+                std::size_t const lists = replays, whole = whole_layers;
                 // only attention with a hidden cell, and always that one
                 bool const placed = on_the_host == (hidden < 0 ? 0 : 1);
                 ok = ok && placed;
@@ -1524,9 +1577,19 @@ namespace {
                     hidden < 0 ? "" : ", one of them hidden");
                 if (cache_streams > 1)
                     std::printf(", %d of %d streams from %d on", streams, cache_streams, first_stream);
+                if (first_into >= 0)
+                    std::printf(", the first token in cell %d", first_into);
                 std::printf(": %d operations in one graph on the Tensix backend, %.1f s (CPU %.3f s)\n", out.nodes,
                     out.seconds, ref.seconds);
                 std::printf("  %d of them on the host: %s\n", on_the_host, placed ? "pass" : "FAIL");
+                // attention on the host and the output row aren't in a list
+                if (has_lists_for_any_step() && hidden < 0 && !last)
+                {
+                    bool const pass = whole == 1 && lists == 1;
+                    std::printf("  %zu command lists replayed, %zu of them of a whole layer: %s\n", lists, whole,
+                        pass ? "pass" : "FAIL");
+                    ok = ok && pass;
+                }
                 for (std::size_t i = 0; i != std::size(layer_results); ++i)
                 {
                     // of the whole step, and of the token with the largest
@@ -1544,21 +1607,36 @@ namespace {
                     }
                     // a single token's error varies more: seen up to 1.9
                     // times the tolerance (attn in layer 0), the same with
-                    // the token in a step of its own
-                    bool const pass = e.norm <= layer_results[i].tolerance &&
-                        worst.norm <= 2 * layer_results[i].tolerance;
+                    // the token in a step of its own (Kcur in layer 0: 5.03 %)
+                    double const of_token = 2 * layer_results[i].tolerance;
+                    double const of_step = tokens == 1 ? of_token : layer_results[i].tolerance;
+                    bool const pass = e.norm <= of_step && worst.norm <= of_token;
                     ok = ok && pass;
                     std::printf("  %-10s %s (tolerance %.2f %%), worst token %s: %s\n", layer_results[i].name,
-                        str(e).c_str(), 100 * layer_results[i].tolerance, str(worst).c_str(), pass ? "pass" : "FAIL");
+                        str(e).c_str(), 100 * of_step, str(worst).c_str(), pass ? "pass" : "FAIL");
                 }
                 // The batch against its tokens one by one: the same bits,
-                // except from attention on if the bundle has a recording of
-                // its own for 32 tokens that start at a multiple of 32
-                bool const block = tokens == int(layout::tile) && streams == 1 &&
-                    in.cell_of(0) % int(layout::tile) == 0 && bundle_has("FLASH_ATTN_EXT_BLOCK");
+                // except from attention on if the bundle has a recording for
+                // 32 tokens that start at a multiple of 32, but not the one
+                // for any tokens, which a single one also takes
+                bool const tile_row =
+                    tokens == int(layout::tile) && in.cell_of(0) % int(layout::tile) == 0;
+                bool const block = streams == 1 && tile_row && bundle_has("FLASH_ATTN_EXT_BLOCK") &&
+                    !bundle_has("FLASH_ATTN_EXT_PARTS");
                 if (one_by_one && tokens > 1 && hidden < 0)
                 {
+                    replays = 0;
                     layer_outputs const single = run_layer_one_by_one(tensix, weights, p, in);
+                    // With recordings for any tokens, a step takes as many
+                    // command lists as one of its tokens. If one was replayed
+                    // token by token, the results would be right as well.
+                    if (bundle_has("SET_ROWS_PARTS") && bundle_has("FLASH_ATTN_EXT_PARTS"))
+                    {
+                        bool const once = lists != 0 && replays == lists * std::size_t(tokens);
+                        std::printf("  %zu command lists replayed, one by one %zu: %s\n", lists, replays,
+                            once ? "pass" : "FAIL");
+                        ok = ok && once;
+                    }
                     for (std::size_t i = 0; i != std::size(layer_results); ++i)
                     {
                         std::size_t different = 0;
@@ -1572,8 +1650,25 @@ namespace {
                             different, single.results[i].size(), str(e).c_str(), pass ? "pass" : "FAIL");
                         ok = ok && pass;
                     }
-                    bool const same = out.k_cache == single.k_cache && out.v_cache == single.v_cache;
-                    std::printf("  caches     one by one: %s\n", same ? "the same" : "DIFFERENT");
+                    // Values, not bits, with older bundles: their recording for
+                    // a single row writes -0 as 0, the others copy it
+                    bool const bits = bundle_has("SET_ROWS_PARTS");
+                    std::size_t differing = 0;
+                    for (auto const& [name, a, b] : {std::tuple{"K", &out.k_cache, &single.k_cache},
+                             std::tuple{"V", &out.v_cache, &single.v_cache}})
+                    {
+                        for (std::size_t i = 0; i != a->size(); ++i)
+                        {
+                            bool const equal = bits ? (*a)[i] == (*b)[i] :
+                                                      ggml_fp16_to_fp32((*a)[i]) == ggml_fp16_to_fp32((*b)[i]);
+                            if (!equal && ++differing <= 5)
+                                std::printf("  cache %s, cell %zu, value %zu: 0x%04x, one by one 0x%04x\n", name,
+                                    i / std::size_t(kv_width), i % std::size_t(kv_width), unsigned((*a)[i]),
+                                    unsigned((*b)[i]));
+                        }
+                    }
+                    bool const same = differing == 0;
+                    std::printf("  caches     one by one: %zu values differ: %s\n", differing, same ? "pass" : "FAIL");
                     ok = ok && same;
                 }
                 // the tokens' cells against the CPU's, every other cell as written
@@ -1597,7 +1692,9 @@ namespace {
                     for (std::size_t i = 0; i != o->size(); ++i)
                         changed += !written_now[i] && (*o)[i] != (*written)[i];
                     // K is Kcur; V is the product alone (10a), both stored in bfloat16
-                    bool const pass = e.norm <= (*name == 'K' ? 0.045 : 0.0145) && changed == 0;
+                    // As above, a single token's K may be further off
+                    double const tolerance = *name != 'K' ? 0.0145 : tokens == 1 ? 0.09 : 0.045;
+                    bool const pass = e.norm <= tolerance && changed == 0;
                     ok = ok && pass;
                     std::printf("  cache %s: the tokens' cells %s, %zu other values changed: %s\n", name,
                         str(e).c_str(), changed, pass ? "pass" : "FAIL");
@@ -1675,9 +1772,10 @@ namespace {
     }
 
     // greedy: with llama.cpp's greedy sampler in the graph. context: the cells
-    // of each sequence, which has a stream of the cache of its own
+    // of each sequence, which has a stream of the cache of its own. outputs: of
+    // how many tokens of a sequence the sampler picks the next one in a step
     void open(model_run& m, std::string const& file, bool tensix, int layers_on_device, std::uint32_t context,
-        bool greedy = false, int sequences = 1)
+        bool greedy = false, int sequences = 1, int outputs = 1)
     {
         llama_model_params mp = llama_model_default_params();
         static ggml_backend_dev_t tensix_devices[2] = {ggml_backend_dev_by_name("Tensix"), nullptr};
@@ -1703,12 +1801,12 @@ namespace {
         // not more than there are cores: ggml's threads wait for each other
         // in busy loops, which is slow if they have to share cores
         cp.n_threads = cp.n_threads_batch = std::int32_t(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
-        // only the last token's logits are asked for: with a sampler in the
-        // graph, llama.cpp samples once for every output there may be
+        // no more than the test asks for: with a sampler in the graph,
+        // llama.cpp samples once for every output there may be
         if (greedy)
         {
-            cp.n_outputs_max = std::uint32_t(sequences);
-            cp.n_outputs_max_per_seq = 1;
+            cp.n_outputs_max = std::uint32_t(sequences * outputs);
+            cp.n_outputs_max_per_seq = std::uint32_t(outputs);
         }
         m.ctx = llama_init_from_model(m.model, cp);
         if (m.ctx == nullptr)
@@ -1885,7 +1983,7 @@ namespace {
                 return;
             double const until_end = ms(last_end - begin);
             // "before" has the building of the graph in it, which this test
-            // does for each step (LLAMA_GRAPH_REUSE_DISABLE). The rest of the
+            // does for each step with LLAMA_GRAPH_REUSE_DISABLE. The rest of the
             // graphs' time: preparing and writing the commands, waiting for
             // space in the queue, and operations that the engine runs on the
             // CPU.
@@ -2266,35 +2364,55 @@ namespace {
         return note && same_tokens && one_split && whole_layers && !logits_read && !read_back;
     }
 
+    // Whether a step of one pass did on the device all that it should, for the
+    // modes that compare only tokens: no operation on the host, and each layer
+    // replayed as a whole if the bundle can do that, but for the last one,
+    // which has the output rows in between. layers_on_device as in open().
+    bool replayed_whole(model_run const& m, step_times const& step, int layers_on_device)
+    {
+        int const most = llama_model_n_layer(m.model) + 1;    // the output layer, too
+        int const asked = layers_on_device < 0 ? most : std::min(layers_on_device, most);
+        int const layers = std::max(asked - 2, 0);
+        bool const on_device = step.on_host == 0;
+        if (!on_device)
+            std::printf("%d operations on the host: FAIL\n", step.on_host);
+        bool const whole = !has_lists_for_any_step() || step.sequences == layers;
+        if (!whole)
+            std::printf("%d layers replayed as a whole, not %d: FAIL\n", step.sequences, layers);
+        return on_device && whole;
+    }
+
     // One step for several conversations: tokens[i] are the next ones of the
-    // conversation in sequence first + i, equally many of each, at most max_batch together. Returns
-    // the token that the sampler in the graph takes for each, or without
-    // output (not the end of the prompts) nothing. The sequences follow each
-    // other and are in order: otherwise llama.cpp makes several passes of it.
+    // conversation in sequence first + i, equally many of each, at most
+    // max_batch together. Returns the token that the sampler in the graph takes
+    // for each conversation, with every also after each of its tokens before
+    // the last one, or without output (not the end of the prompts) nothing. The
+    // sequences follow each other and are in order: otherwise llama.cpp makes
+    // several passes of it.
     std::vector<llama_token> decode_together(model_run& m, std::vector<std::vector<llama_token>> const& tokens,
-        llama_seq_id first, std::size_t pos, bool output, double* seconds)
+        llama_seq_id first, std::size_t pos, bool output, double* seconds, bool every = false)
     {
         auto const t0 = std::chrono::steady_clock::now();
         llama_batch_ext_clear(m.batch);
-        std::vector<std::int32_t> last;    // the batch's index of each conversation's last token
+        std::vector<std::int32_t> outputs;    // the batch's indices of the tokens with a result
         for (std::size_t s = 0; s != tokens.size(); ++s)
         {
             for (std::size_t i = 0; i != tokens[s].size(); ++i)
             {
                 std::int32_t const idx = llama_batch_ext_add_token(m.batch, first + llama_seq_id(s), tokens[s][i]);
                 llama_pos const p = llama_pos(pos + i);
-                bool const wanted = output && i + 1 == tokens[s].size();
+                bool const wanted = output && (every || i + 1 == tokens[s].size());
                 if (idx < 0 || !llama_batch_ext_set_pos(m.batch, idx, &p) ||
                     !llama_batch_ext_set_output_logits(m.batch, idx, wanted))
                     throw std::runtime_error("can't make the batch");
                 if (wanted)
-                    last.push_back(idx);
+                    outputs.push_back(idx);
             }
         }
         if (llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, m.batch) != 0)
             throw std::runtime_error("llama_process failed");
         std::vector<llama_token> picked;
-        for (std::int32_t const idx : last)
+        for (std::int32_t const idx : outputs)
         {
             picked.push_back(llama_get_sampled_token_ith(m.ctx, idx));
             if (picked.back() == LLAMA_TOKEN_NULL)
@@ -2494,6 +2612,7 @@ namespace {
                         std::printf("a step took %d graphs on the backend, not 1 or 2: FAIL\n", step_times_.graphs.n);
                         ok = false;
                     }
+                    ok = replayed_whole(m, step_times_, layers_on_device) && ok;
                     if (std::max(step_times_.reads.largest, step_times_.engine_reads.largest) >= logits)
                     {
                         std::printf("the logits were read, though the tokens were picked in the graph: FAIL\n");
@@ -2573,6 +2692,114 @@ namespace {
         return ok;
     }
 
+    // A reply with guessed tokens in its steps, as the HPX engine makes it: a
+    // step has the token before and some guesses of the next ones, from any
+    // cell on. The cells of wrong guesses are removed and written again. The
+    // reply has to be the same as one token at a time. In turn none, one, ...,
+    // all of the guesses are right. Compares nothing with the CPU.
+    bool test_guesses(std::string const& file, std::string const& prompt, int n_tokens, int layers_on_device,
+        int guesses)
+    {
+        setenv("GGML_TENSIX_TIMES", "1", 1);
+        llama_log_set(count_splits, nullptr);
+        llama_backend_init();
+        bool ok = true;
+        {
+            tensix_device();
+            model_run m;
+            // room for the guesses after the last token
+            open(m, file, true, layers_on_device, context_size(prompt, n_tokens + guesses), true, 1, 1 + guesses);
+            std::vector<llama_token> const tokens = tokenized(m.model, prompt, n_tokens + guesses);
+            int const vocabulary = llama_vocab_n_tokens(llama_model_get_vocab(m.model));
+            double const logits = double(vocabulary) * double(sizeof(float));
+            // frees the cells, and puts these tokens into the first ones
+            auto const fill = [&](std::vector<llama_token> const& all, bool output) {
+                llama_memory_clear(llama_get_memory(m.ctx), false);
+                std::size_t pos = 0;
+                std::vector<llama_token> picked;
+                double t = 0;
+                for (auto const& part : parts_of(all))
+                {
+                    pos += part.size();
+                    picked = decode_together(m, {part}, 0, pos - part.size(), output && pos == all.size(), &t);
+                }
+                return picked;
+            };
+
+            std::vector<llama_token> reply = {fill(tokens, true).at(0)};
+            double t = 0, t_single = 0;
+            for (int i = 0; i != n_tokens; ++i)
+            {
+                times = {};
+                times.begin = std::chrono::steady_clock::now();
+                reply.push_back(
+                    decode_together(m, {{reply.back()}}, 0, tokens.size() + std::size_t(i), true, &t)[0]);
+                t_single += t;
+                ok = replayed_whole(m, times, layers_on_device) && ok;
+            }
+            std::string text;
+            for (llama_token const token : reply)
+                text += piece(m.model, token);
+            std::printf("one token at a time: \"%s\", %.1f ms for a step\n", text.c_str(),
+                t_single * 1000 / std::max(n_tokens, 1));
+
+            // The cells still have the K and V of the reply. Other tokens' there
+            // first, so that a cell that isn't written shows
+            std::vector<llama_token> others(tokens.size() + std::size_t(n_tokens + guesses));
+            for (std::size_t i = 0; i != others.size(); ++i)
+                others[i] = llama_token((1000 + 7 * i) % std::size_t(vocabulary));
+            fill(others, false);
+            bool const same_prompt = fill(tokens, true).at(0) == reply[0];
+            ok = ok && same_prompt;
+            if (!same_prompt)
+                std::printf("the prompt's token isn't the same the second time: FAIL\n");
+            // known: the tokens of the reply so far, the last of which hasn't
+            // been decoded
+            std::size_t known = 1;
+            for (int step = 0; known < reply.size(); ++step)
+            {
+                std::size_t const right =
+                    std::min(std::size_t(step % (guesses + 1)), reply.size() - known);
+                std::vector<llama_token> in = {reply[known - 1]};
+                for (std::size_t i = 0; i != std::size_t(guesses); ++i)
+                {
+                    // after a wrong guess all others are of no use, too
+                    llama_token const next = known + i < reply.size() ? reply[known + i] : 0;
+                    in.push_back(i < right ? next : (next + 1 + llama_token(i)) % vocabulary);
+                }
+                std::size_t const pos = tokens.size() + known - 1;
+                times = {};
+                times.begin = std::chrono::steady_clock::now();
+                std::vector<llama_token> const picked = decode_together(m, {in}, 0, pos, true, &t, true);
+                step_times const step_times_ = times;
+                // what follows the token before and each right guess
+                bool same = true;
+                for (std::size_t i = 0; i <= right && known + i < reply.size(); ++i)
+                {
+                    if (picked.at(i) == reply[known + i])
+                        continue;
+                    same = false;
+                    std::printf("\nin row %d: token %d \"%s\", one at a time %d \"%s\"", int(i), picked[i],
+                        piece(m.model, picked[i]).c_str(), reply[known + i], piece(m.model, reply[known + i]).c_str());
+                }
+                std::printf("\n== %d guesses from cell %d on, %d of them right: %.1f ms, the tokens %s\n", guesses,
+                    int(pos + 1), int(right), t * 1000, same ? "as one at a time: pass" : "differ: FAIL");
+                step_times_.print(t * 1000);
+                ok = replayed_whole(m, step_times_, layers_on_device) && ok && same;
+                if (std::max(step_times_.reads.largest, step_times_.engine_reads.largest) >= logits)
+                {
+                    std::printf("the logits were read, though the tokens were picked in the graph: FAIL\n");
+                    ok = false;
+                }
+                if (!llama_memory_seq_rm(llama_get_memory(m.ctx), 0, llama_pos(pos + 1 + right), -1))
+                    throw std::runtime_error("the cells of wrong guesses can't be removed");
+                known += 1 + right;
+            }
+        }
+        llama_backend_free();
+        return ok;
+    }
+
     // written: only write the CPU's results there. given: take them from there
     bool test_model(std::string const& file, std::string const& prompt, int n_tokens, int layers_on_device,
         std::string const& written, std::string const& given, bool greedy)
@@ -2635,7 +2862,7 @@ int main(int argc, char** argv)
     std::string gguf, model, layer, written, given, prompt;
     std::vector<std::string> tensors;
     std::vector<int> layers = {0, 35}, rows = {32, 7, 1}, lengths = {1, 33, 140, 1000}, conversations;
-    int tokens = 1, layers_on_device = -1;    // all
+    int tokens = 1, guesses = 0, layers_on_device = -1;    // all
     // an option without a value or an unknown one is an error: without its
     // --reference the test would load the whole model on the CPU
     bool usage = argc % 2 == 0, layers_given = false, one_by_one = true, greedy = false;
@@ -2683,6 +2910,12 @@ int main(int argc, char** argv)
                 layers_on_device = std::stoi(v);
             else if (a == "--conversations")
                 conversations = int_list(v);
+            else if (a == "--guesses")
+            {
+                guesses = std::stoi(v);
+                // a step has one more token, and the logits a row of zeros
+                usage = usage || guesses < 1 || guesses > int(max_batch) - 2;
+            }
             else if (a == "--write-reference")
                 written = v;
             else if (a == "--reference")
@@ -2700,6 +2933,15 @@ int main(int argc, char** argv)
     // they are compared with each other, not with a reference; the tokens are
     // always picked in the graph
     usage = usage || (!conversations.empty() && (model.empty() || !written.empty() || !given.empty()));
+    // compared with single tokens, picked in the graph
+    usage = usage ||
+        (guesses != 0 && (model.empty() || !conversations.empty() || !written.empty() || !given.empty()));
+    // steps with 0, 1, ... and all guesses right, each once
+    if (guesses != 0 && tokens < (guesses + 1) * (guesses + 2) / 2)
+    {
+        std::fprintf(stderr, "--guesses %d needs --tokens %d or more\n", guesses, (guesses + 1) * (guesses + 2) / 2);
+        usage = true;
+    }
     usage = usage || std::any_of(conversations.begin(), conversations.end(),
                          [](int n) { return n < 1 || n > max_conversations; });
     // llama.cpp plans its graphs for 32 tokens, rounded up to a multiple of the
@@ -2718,6 +2960,8 @@ int main(int argc, char** argv)
             "       test-tensix-replay --model FILE [--tokens N] [--prompt TEXT] [--layers-on-device N]\n"
             "                          [--write-reference FILE | --reference FILE] [--greedy 1]\n"
             "       test-tensix-replay --model FILE --conversations 1,4,8 [--tokens N] [--prompt TEXT]\n"
+            "                          [--layers-on-device N]\n"
+            "       test-tensix-replay --model FILE --guesses 3 --tokens 10 [--prompt TEXT]\n"
             "                          [--layers-on-device N]\n");
         return 2;
     }
@@ -2726,6 +2970,7 @@ int main(int argc, char** argv)
         bool const ok = !gguf.empty() ? test_products(gguf, layers, tensors, rows) :
             !layer.empty()            ? test_layer(layer, layers, lengths, rows, one_by_one, greedy) :
             !conversations.empty()    ? test_conversations(model, prompt, tokens, layers_on_device, conversations) :
+            guesses != 0              ? test_guesses(model, prompt, tokens, layers_on_device, guesses) :
                                         test_model(model, prompt, tokens, layers_on_device, written, given, greedy);
         std::printf("\nVERDICT %s\n", ok ? "passed" : "FAILED");
         return ok ? 0 : 1;

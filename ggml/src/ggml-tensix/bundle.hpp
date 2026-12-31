@@ -129,6 +129,12 @@ namespace ggml_tensix::bundle {
     //   SET_ROWS_BLOCK  the cache as for SET_ROWS, all 32 rows of the input
     //                   into the cells from a multiple of 32 on; "input",
     //                   "cache"; runtime parameters of the first cell
+    //   SET_ROWS_PARTS  the cache as for SET_ROWS, any rows of the input into
+    //                   any streams of the cache: "input", "cache" (the first
+    //                   stream), "cells": 129 int32, the number of parts, then
+    //                   for each its stream, first cell, first row and number
+    //                   of rows: at most 32 parts, each with at least one row.
+    //                   Nothing checks that the cache has the stream
     //   FLASH_ATTN_EXT  the caches [1, kv heads, capacity, head size], decode
     //                   attention of q [1, 1, heads, head size] up to the
     //                   position in "cur_pos"; "q", "k", "v", "cur_pos",
@@ -137,6 +143,16 @@ namespace ggml_tensix::bundle {
     //                   [1, heads, 32, head size], 32 tokens of a sequence;
     //                   the position of the first, a multiple of 32, in
     //                   "cur_pos"; parameters and attributes as there
+    //   FLASH_ATTN_EXT_PARTS  as FLASH_ATTN_EXT_BLOCK, for up to 32 tokens of
+    //                   any streams, "k" and "v" being the first one. "cells"
+    //                   as for SET_ROWS_PARTS instead of "cur_pos": row i of a
+    //                   part sees the cells of its stream up to the part's
+    //                   first cell + i. Attribute chunk, required: the number of
+    //                   cells read at a time. The engine ends parts before its
+    //                   multiples, so a token's result is the same whatever
+    //                   else is in the step.
+    // The engine needs SET_ROWS, FLASH_ATTN_EXT and TRANSPOSE also in a bundle
+    // with the recordings for parts
     struct recording
     {
         std::string op;      // ggml's name of the operation, "MUL_MAT"
