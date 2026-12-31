@@ -4,6 +4,8 @@
 #include "token_hash.h"
 #include "trace.h"
 
+#include "../../src/llama-ext.h" // llama_ubatch_aligned
+
 #include "common.h"
 #include "ggml-cpu.h"
 #include "llama.h"
