@@ -241,6 +241,9 @@ if (GGML_TENSIX)
     if (UNIX AND NOT APPLE)
         target_link_options(test-tensix-weights PRIVATE "LINKER:--no-as-needed")
     endif()
+
+    # where the backend's time goes, with the emulated engine
+    llama_build_and_test(test-tensix-times.cpp)
 endif()
 
 # the Tensix backend's replay engine against the CPU backend (needs a chip: ttsim or the card)

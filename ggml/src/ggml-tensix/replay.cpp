@@ -703,6 +703,7 @@ namespace ggml_tensix {
                 if (!pending_)
                     return;
                 zone const z("wait for the card");
+                doing const wait(work::waiting);
                 stopwatch const watch;
                 use_queue([&] { cq_->wait_for_marker(cq_->record_marker(device_, workers_)); });
                 chip_->note_state(cq_->state(), workers_);
@@ -1339,6 +1340,7 @@ namespace ggml_tensix {
             {
                 std::vector<T> v(n);
                 zone const z("read values");
+                doing const reading(work::reading);
                 stopwatch const watch;
                 read(v.data(), address_of(t->data), n * sizeof(T));
                 if (log_times())
@@ -1489,6 +1491,7 @@ namespace ggml_tensix {
                 if (broken_)
                     throw std::runtime_error(broken_message);
                 pending_ = true;    // from here on, so that a failure halfway counts
+                doing const sending(work::sending);
                 if (!patch.tensor_args.empty() || !patch.runtime_args.empty())
                 {
                     zone const z("write arguments");
@@ -1499,6 +1502,7 @@ namespace ggml_tensix {
                 l.patched = std::move(replays);
                 zone const z(sequence ? "write commands of a sequence" : "write commands");
                 use_queue([&] { l.list.replay(*cq_, workers_); });
+                all_times().add_replay(sequence);
             }
 
             // Says it once for each kind of step that none of the sequences
@@ -1901,6 +1905,7 @@ namespace ggml_tensix {
                 choose_tokens(*r, address_of_tensor(logits, kind::activations), address_of_own(tokens_));
                 finish();
                 zone const z("read tokens");
+                doing const reading(work::reading);
                 stopwatch const watch;
                 picked_.resize(rows);
                 std::size_t const bytes = rows * sizeof(std::int32_t);
@@ -1984,6 +1989,7 @@ namespace ggml_tensix {
                 std::vector<float> values(std::size_t(a->ne[0]));
                 {
                     zone const z("read logits");
+                    doing const reading(work::reading);
                     stopwatch const watch;
                     read_tensor(a, values.data(), 0, values.size() * sizeof(float));
                     if (log_times())
@@ -2283,6 +2289,11 @@ namespace ggml_tensix {
             {
                 finish();
                 zone const z("on the host");
+                doing const host_work(work::on_host);
+                if (on_host_.insert(ggml_op_desc(node)).second)
+                    GGML_LOG_INFO("ggml-tensix: %s (%s) runs on the host, which is slow: the bundle has no recording "
+                                  "that fits\n",
+                        ggml_op_desc(node), node->name);
                 if (log_times())
                     GGML_LOG_DEBUG("ggml-tensix: %s on the host (%s)\n", ggml_op_desc(node), node->name);
                 if (cpu_ == nullptr)
@@ -2384,6 +2395,7 @@ namespace ggml_tensix {
             ggml_tensor const* mask_checked_ = nullptr;
 
             ggml_backend_t cpu_ = nullptr;    // for run_on_host()
+            std::set<std::string> on_host_;    // the kinds of operations it has told of
 
             mutable mutex mutex_;
             std::size_t total_ = 0;

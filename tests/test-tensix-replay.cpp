@@ -1905,6 +1905,41 @@ namespace {
     };
     step_times times;
 
+    // The backend's own sums, which are there without the debug output
+    ggml_backend_tensix_times backend_times(ggml_backend_dev_t device)
+    {
+        auto const get = reinterpret_cast<ggml_backend_tensix_get_times_t>(ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(device), "ggml_backend_tensix_get_times"));
+        ggml_backend_tensix_times t = {};
+        if (get == nullptr || !get(device, &t))
+            throw std::runtime_error("the backend doesn't tell its times");
+        return t;
+    }
+
+    // Do they agree with the output of a step? Only the times of single waits
+    // and reads are in both. The output takes time as well, which is in the
+    // backend's sums only for what goes on around it.
+    bool sums_agree(ggml_backend_tensix_times const& before, ggml_backend_tensix_times const& after,
+        step_times const& step)
+    {
+        auto const close_to = [](std::int64_t ns, double ms) {
+            return std::abs(double(ns) / 1e6 - ms) <= 0.5 + 0.02 * ms;
+        };
+        bool const ok = after.graphs - before.graphs == step.graphs.n &&
+            after.on_host - before.on_host == step.on_host &&
+            after.copies - before.copies == step.reads.n + step.writes.n &&
+            after.lists - before.lists == step.sequences && after.singles - before.singles == step.singles &&
+            close_to(after.waiting_ns - before.waiting_ns, step.waits.ms) &&
+            close_to(after.reading_ns - before.reading_ns, step.engine_reads.ms);
+        std::printf("  the backend's sums: %.1f preparing, %.1f sending, %.1f waiting, %.1f reading, %.1f on the host, "
+                    "%.1f copying: %s\n",
+            double(after.preparing_ns - before.preparing_ns) / 1e6, double(after.sending_ns - before.sending_ns) / 1e6,
+            double(after.waiting_ns - before.waiting_ns) / 1e6,
+            double(after.reading_ns - before.reading_ns) / 1e6, double(after.on_host_ns - before.on_host_ns) / 1e6,
+            double(after.copying_ns - before.copying_ns) / 1e6, ok ? "pass" : "FAIL");
+        return ok;
+    }
+
     void count_splits(ggml_log_level level, char const* text, void*)
     {
         // continuations belong to the message before them
@@ -2191,7 +2226,7 @@ namespace {
         }
         std::vector<llama_token> in = parts.back();
 
-        bool same_tokens = true, one_split = true, whole_layers = true;
+        bool same_tokens = true, one_split = true, whole_layers = true, right_sums = true;
         bool logits_read = false;
         std::string text_cpu, text_tensix;
         for (int step = 0; step <= n_tokens; ++step)
@@ -2200,8 +2235,10 @@ namespace {
             double t_tensix = 0;
             splits = {};
             times = {};
+            ggml_backend_tensix_times const before = backend_times(dev);
             times.begin = std::chrono::steady_clock::now();
             auto const l_tensix = decode(tensix, in, &t_tensix);
+            ggml_backend_tensix_times const after = backend_times(dev);
             split_counter const step_splits = splits;
             step_times const step_times_ = times;
             if (step == 0 && parts.size() > 1)
@@ -2231,6 +2268,7 @@ namespace {
             std::printf("splits of the step on the Tensix side: %d (%s)\n", step_splits.splits,
                 step_splits.backends.c_str());
             step_times_.print(t_tensix * 1000);
+            right_sums = sums_agree(before, after, step_times_) && right_sums;
             same_tokens = same_tokens && top_tensix[0] == top_cpu[0];
             // what the sampler in the graph is for. The engine's own reads
             // count as well: without a recording it picks the token on the
@@ -2263,7 +2301,7 @@ namespace {
         }
         std::printf("\nCPU:    %s%s\nTensix: %s%s\n", prompt.c_str(), text_cpu.c_str(), prompt.c_str(),
             text_tensix.c_str());
-        return note && same_tokens && one_split && whole_layers && !logits_read && !read_back;
+        return note && same_tokens && one_split && whole_layers && right_sums && !logits_read && !read_back;
     }
 
     // One step for several conversations: tokens[i] are the next ones of the

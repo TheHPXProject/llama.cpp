@@ -23,6 +23,7 @@
 #include "locks.hpp"    // first, see there
 
 #include "memory.hpp"
+#include "times.hpp"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -358,6 +359,8 @@ namespace ggml_tensix {
 
             void run_on_cpu(ggml_tensor const* node)
             {
+                doing const host_work(work::on_host);
+
                 // a context only for the tensor headers and the graph
                 ggml_init_params const params = {
                     /* .mem_size   = */ (GGML_MAX_SRC + 1) * ggml_tensor_overhead() +
