@@ -242,6 +242,21 @@ int main() {
     p.all_done();
     check(names() == "i j k l m" && p.misaligned() == 0, "dropped records that nobody has read yet");
 
+    // only the last record of a step, that of the end of b
+    zones.clear();
+    d.replayed(2);
+    d.drop = 1;
+    d.command(device::go, d.ended);
+    d.run(200);
+    p.sent({ "a", "b", "c" }, 3);
+    show_all(p);
+    p.all_done();
+    d.replayed(4);
+    p.sent({ "i", "j", "k", "l" }, 4);
+    show_all(p);
+    p.all_done();
+    check(names() == "n a c i j k" && p.misaligned() == 0, "the last record of a step was dropped");
+
     // a device that is always done before anybody looks
     zones.clear();
     for (int i = 0; i != 50; ++i) {

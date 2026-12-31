@@ -182,7 +182,12 @@ namespace ggml_tensix {
                     break;
             }
             look(soon);    // the device is idle from here on
-            if (commands() != first_ + sent_.size())
+
+            // Too few are fine: the last records were dropped, or are late. The
+            // next one says how many. If a whole ring of them is missing, no
+            // record seems to come anymore: don't collect names forever
+            std::uint64_t const sent = first_ + sent_.size();
+            if (commands() > sent || sent - commands() > tt::tt_metal::replay::ProgramTimesReader::capacity)
             {
                 ++misaligned_;
                 sent_.clear();
