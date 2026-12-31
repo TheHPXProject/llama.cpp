@@ -143,13 +143,7 @@ namespace ggml_tensix {
             look();
             if (read_.empty())
                 read_some();
-            bool any = false;
-            for (; !read_.empty() && clock_.covers(std::max(read_.front().time.start, read_.front().time.end)); any = true)
-            {
-                show(read_.front().command, read_.front().time);
-                read_.pop_front();
-            }
-            return any;
+            return show_covered();
         }
 
         // Everything that was sent has run
@@ -176,16 +170,33 @@ namespace ggml_tensix {
                 return;
             }
 
-            // The records can be a little behind the workers
-            for (int tries = 0; tries != 20 && commands() < first_ + sent_.size(); ++tries)
+            // The records can be a little behind the workers. The number of
+            // commands is only right once all of them were read: a record says
+            // how many were dropped before it
+            for (int tries = 0; tries != 20; ++tries)
+            {
                 look();
+                while (read_some())
+                    ;
+                if (commands() >= first_ + sent_.size())
+                    break;
+            }
             look(soon);    // the device is idle from here on
-            if (commands() != first_ + sent_.size())
+
+            // Too few are fine: the last records were dropped, or are late. The
+            // next one says how many. If a whole ring of them is missing, no
+            // record seems to come anymore: don't collect names forever
+            std::uint64_t const sent = first_ + sent_.size();
+            if (commands() > sent || sent - commands() > tt::tt_metal::replay::ProgramTimesReader::capacity)
             {
                 ++misaligned_;
                 sent_.clear();
                 first_ = commands();
             }
+
+            // Nobody has called show_some() if the device was faster. Otherwise
+            // names and records would pile up
+            show_covered();
         }
 
         // How often the numbers of commands weren't the same
@@ -214,15 +225,29 @@ namespace ggml_tensix {
                 clock_.add(*cycles, begin, end, enough);
         }
 
-        void read_some()
+        // Returns whether there were any records
+        bool read_some()
         {
             std::array<tt::tt_metal::replay::ProgramTime, 16> times;
             std::size_t const n = reader_->read({times.data(), times.size()});
             if (n == 0)
-                return;
+                return false;
             std::uint64_t const first = reader_->command() - n - times[n - 1].dropped;
             for (std::size_t i = 0; i != n; ++i)
                 read_.push_back({times[i], first + i + times[i].dropped});
+            return true;
+        }
+
+        // Shows what was read, up to the latest point of the clock
+        bool show_covered()
+        {
+            bool any = false;
+            for (; !read_.empty() && clock_.covers(std::max(read_.front().time.start, read_.front().time.end)); any = true)
+            {
+                show(read_.front().command, read_.front().time);
+                read_.pop_front();
+            }
+            return any;
         }
 
         // The number of the dispatcher's next command

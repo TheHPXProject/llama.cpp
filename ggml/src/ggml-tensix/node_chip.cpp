@@ -115,7 +115,7 @@ namespace {
     node_chip* the_chip = nullptr;
 }    // namespace
 
-extern "C" ggml_tensix::chip* ggml_tensix_open_chip_3(
+extern "C" ggml_tensix::chip* ggml_tensix_open_chip_4(
     ggml_tensix::bundle::target recorded_on, char const* options, char* error, std::size_t error_size)
 {
     try

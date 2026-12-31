@@ -229,6 +229,44 @@ int main() {
     // those of the program before a, and of the reset
     check(names() == "a b c d", "the names after records were dropped");
 
+    // the same, and nobody has read any record before the end of the step
+    zones.clear();
+    d.drop = 2;
+    d.replayed(4);
+    p.sent({ "i", "j", "k", "l" }, 4);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    p.all_done();
+    d.replayed(2);
+    p.sent({ "m", "n" }, 2);
+    show_all(p);
+    p.all_done();
+    check(names() == "i j k l m" && p.misaligned() == 0, "dropped records that nobody has read yet");
+
+    // only the last record of a step, that of the end of b
+    zones.clear();
+    d.replayed(2);
+    d.drop = 1;
+    d.command(device::go, d.ended);
+    d.run(200);
+    p.sent({ "a", "b", "c" }, 3);
+    show_all(p);
+    p.all_done();
+    d.replayed(4);
+    p.sent({ "i", "j", "k", "l" }, 4);
+    show_all(p);
+    p.all_done();
+    check(names() == "n a c i j k" && p.misaligned() == 0, "the last record of a step was dropped");
+
+    // a device that is always done before anybody looks
+    zones.clear();
+    for (int i = 0; i != 50; ++i) {
+        d.replayed(1);
+        p.sent({ "s" }, 1);
+        std::this_thread::sleep_for(std::chrono::microseconds(300));
+        p.all_done();
+    }
+    check(zones.size() > 40 && p.misaligned() == 0, "programs are shown when nobody waits");
+
     // somebody else's commands
     zones.clear();
     d.replayed(1);

@@ -19,7 +19,7 @@
 //             as memory, the handover from the host's file (node_chip.cpp,
 //             the library ggml-tensix-node, built with GGML_TENSIX_NODE).
 //
-// A provider library exports ggml_tensix_open_chip_3 (open_chip_function).
+// A provider library exports ggml_tensix_open_chip_4 (open_chip_function).
 
 #pragma once
 
@@ -80,7 +80,8 @@ namespace ggml_tensix {
     // The function a provider library exports under the name
     // open_chip_name. The library is built and copied separately from the
     // engine: the number in the name goes up with every change of this
-    // function or of class chip, so that the two never disagree about them.
+    // function, of class chip or of the types that they pass, so that the two
+    // never disagree about them.
     // recorded_on is what the recordings to be replayed were made on: the
     // provider calls check_target() before it opens anything. options are the
     // provider's own (from GGML_TENSIX_CHIP_OPTIONS, may be empty). Returns
@@ -90,9 +91,9 @@ namespace ggml_tensix {
     // of its own.
     using open_chip_function = chip* (*) (bundle::target recorded_on, char const* options, char* error,
         std::size_t error_size);
-    inline constexpr char open_chip_name[] = "ggml_tensix_open_chip_3";
+    inline constexpr char open_chip_name[] = "ggml_tensix_open_chip_4";
 }    // namespace ggml_tensix
 
 // What a provider defines; the engine doesn't link it, it looks for the name
-extern "C" __attribute__((visibility("default"))) ggml_tensix::chip* ggml_tensix_open_chip_3(
+extern "C" __attribute__((visibility("default"))) ggml_tensix::chip* ggml_tensix_open_chip_4(
     ggml_tensix::bundle::target recorded_on, char const* options, char* error, std::size_t error_size);
