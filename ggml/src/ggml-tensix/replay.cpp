@@ -92,19 +92,22 @@
 //                    llama.cpp's samplers, runs on the host
 //   SET_ROWS         K or V rows into the cache: a replay per row, the row
 //                    and the cell in runtime parameters, or one replay for
-//                    32 rows that fill a tile row of cells, if the bundle has
-//                    a recording for it; other forms (more than 32 rows, an
-//                    input in another layout) run on the host, since the
-//                    cache can only be written here
-//   FLASH_ATTN_EXT   attention over the cache. 32 tokens of one sequence that
-//                    start at a multiple of 32: one replay, if the bundle has
-//                    a recording for it. Others: q transposed to heads as
-//                    rows, for all tokens at once, sdpa_decode for one token
-//                    after the other, each up to its position in a cur_pos
-//                    tensor (data written once per step, the last cell the
-//                    mask shows), and the outputs transposed back. With a
-//                    mask that isn't of this form (several sequences in one
-//                    stream of the cache) it runs on the host
+//                    several rows of any conversations, if the bundle has a
+//                    recording for them (which rows go into which cells is
+//                    data, written once per step), or one for 32 rows that
+//                    fill a tile row of cells; other forms (more than 32
+//                    rows, an input in another layout) run on the host, since
+//                    the cache can only be written here
+//   FLASH_ATTN_EXT   attention over the cache. One replay for all tokens of
+//                    a step, if the bundle has a recording for that, or for
+//                    32 of one conversation that start at a multiple of 32.
+//                    Otherwise q transposed to heads as rows, for all tokens
+//                    at once, sdpa_decode for one token after the other, each
+//                    up to its position in a cur_pos tensor (data written once
+//                    per step, the last cell the mask shows), and the outputs
+//                    transposed back. With a mask that isn't of this form
+//                    (several sequences in one stream of the cache) it runs
+//                    on the host
 //   PAD, ARGMAX      llama.cpp's greedy sampler, if the bundle has them: a
 //                    row of zeros after the logits, and the token of the
 //                    first row. The tokens of several rows are found by one
@@ -119,15 +122,18 @@
 // same recordings in the same order. Then the list is replayed instead, with
 // the addresses and values that they would have had. Each layer has a copy of
 // the list of its own (loaded_sequence), so that from one token to the next
-// only the cells of its cache change. Whatever isn't a sequence, as in another
-// model or with several conversations in a step, is replayed one by one.
+// only the cells of its cache change, or nothing if they are in a table
+// (step_part). A bundle may have one list for all steps, or one for a step with
+// one token and one with several. Whatever isn't a sequence, as in another
+// model, is replayed one by one.
 //
 // The patches go through the command queue, in order with the replays, so the
 // same recording serves k and v, gate and up, and all layers within one
 // split; finish() queues a marker and waits for it: once per split, and once
-// more where the tokens of several rows are found. Rope's rows and cur_pos are
-// data, written directly when a step's positions change: before that the engine
-// waits as well if something was sent that may still read the old ones.
+// more where the tokens of several rows are found. Rope's rows, cur_pos and the
+// tables of a step's parts are data, written directly when a step's positions
+// or cells change: before that the engine waits as well if something was sent
+// that may still read the old ones.
 
 #include "locks.hpp"    // these two first, see there
 #include "zones.hpp"
@@ -156,6 +162,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -824,11 +831,11 @@ namespace ggml_tensix {
             }
 
             // The engine's own tensors: the cos and sin rows of rope, the
-            // positions attention reads (a page of bank 0 per token), the
-            // transposed q and output of attention (every token's heads as
-            // rows of tiles), the rows that PAD copies, and the tokens that
-            // ARGMAX finds in several rows. Zero to begin with, so that the
-            // rows nothing has written are zero.
+            // positions attention reads (a page of bank 0 per token), the tables
+            // of a step's parts (step_part), the transposed q and output of
+            // attention (every token's heads as rows of tiles), the rows that
+            // PAD copies, and the tokens that ARGMAX finds in several rows.
+            // Zero to begin with, so that the rows nothing has written are zero.
             void allocate_own_buffers()
             {
                 auto own = [&](std::size_t bytes) {
@@ -843,6 +850,8 @@ namespace ggml_tensix {
                 cos_ = own(extent(rope_tiles, layout::bf16_tile_bytes));
                 sin_ = own(extent(rope_tiles, layout::bf16_tile_bytes));
                 cur_pos_ = own(max_rows * page_ * banks_);
+                write_parts_.at = own(parts_bytes());
+                attention_parts_.at = own(parts_bytes());
                 std::size_t const heads_tiles = layout::tile * head_size_ / layout::tile;    // [1, 32, 32, head]
                 attention_q_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
                 attention_out_ = own(extent(heads_tiles, layout::bf16_tile_bytes));
@@ -2028,6 +2037,80 @@ namespace ggml_tensix {
                     {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
             }
 
+            // Up to 32 rows of any conversations, see step_part. Older bundles
+            // don't have it.
+            loaded_recording* kv_parts_recording() const
+            {
+                return find_recording("SET_ROWS_PARTS",
+                    {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
+            }
+
+            // Tokens of a step that follow each other in a stream of the cache.
+            // The recordings for all tokens of a step read a table of them: the
+            // number of parts, then these four numbers for each.
+            struct step_part
+            {
+                std::int32_t stream = 0, first_cell = 0, first_row = 0, rows = 0;
+
+                bool operator==(step_part const&) const = default;
+            };
+
+            // The parts of the tokens whose cells these are, counted over all
+            // streams. A part also ends before each multiple of chunk.
+            static std::vector<step_part> parts_of(std::vector<std::int64_t> const& cells, std::int64_t stream_cells,
+                std::int32_t chunk = std::numeric_limits<std::int32_t>::max())
+            {
+                std::vector<step_part> parts;
+                for (std::size_t row = 0; row != cells.size(); ++row)
+                {
+                    std::int32_t const stream = std::int32_t(cells[row] / stream_cells);
+                    std::int32_t const cell = std::int32_t(cells[row] % stream_cells);
+                    if (!parts.empty() && parts.back().stream == stream && cell % chunk != 0 &&
+                        parts.back().first_cell + parts.back().rows == cell)
+                        ++parts.back().rows;
+                    else
+                        parts.push_back({stream, cell, std::int32_t(row), 1});
+                }
+                return parts;
+            }
+
+            // A table of parts in the engine's own memory
+            struct parts_table
+            {
+                device_address at = 0;
+                std::vector<step_part> written;    // what it holds; none: not known
+            };
+
+            // The room for the table with the most parts, a page of bank 0
+            std::size_t parts_bytes() const noexcept
+            {
+                return round_up(sizeof(std::int32_t) + max_rows * sizeof(step_part), page_) * banks_;
+            }
+
+            // Writes a table when it changes: once per step, as all layers of a
+            // step have the same. The cache's writes and attention have a table
+            // each. The two differ if attention's parts are split (parts_of()'s
+            // chunk), or if a token goes into a free cell before others that
+            // it sees: with one table for both, each layer would write it
+            // twice then, and wait each time.
+            std::uint32_t write_parts(parts_table& table, std::vector<step_part> parts)
+            {
+                static_assert(sizeof(step_part) == 4 * sizeof(std::int32_t));
+                if (parts != table.written)
+                {
+                    before_rewriting_data(table.at, parts_bytes());
+                    zone const z("write the step's parts");
+                    std::vector<std::uint8_t> page(parts_bytes() / banks_, 0);
+                    std::int32_t const count = std::int32_t(parts.size());
+                    std::memcpy(page.data(), &count, sizeof(count));
+                    std::memcpy(page.data() + sizeof(count), parts.data(), parts.size() * sizeof(step_part));
+                    table.written.clear();    // unknown if the transfer throws
+                    transfer(bank_address_of(table.at), page.size(), 0, page.size(), page.data(), true);
+                    table.written = std::move(parts);
+                }
+                return address_of_own(table.at);
+            }
+
             // Whether the cells are a tile row of one stream, in order. The
             // block isn't used for fewer than 32 rows: it would write the
             // cells after them, which may be another sequence's.
@@ -2050,11 +2133,12 @@ namespace ggml_tensix {
                     offset_in_root(node) == 0 && node->type == GGML_TYPE_F16;
             }
 
-            // One replay for a tile row of cells, otherwise a replay per row:
-            // the row of the input and the cell of its stream in runtime
-            // parameters (the cache's tile row per core, the row in the tile,
-            // the input's row), the stream by its address. llama.cpp counts
-            // the cells over all streams.
+            // One replay for all rows if there is a recording for that, or one
+            // for a tile row of cells, otherwise a replay per row: the row of
+            // the input and the cell of its stream in runtime parameters (the
+            // cache's tile row per core, the row in the tile, the input's
+            // row), the stream by its address. llama.cpp counts the cells over
+            // all streams.
             void run_kv_write(ggml_tensor const* node)
             {
                 ggml_tensor const* const src = node->src[0];
@@ -2074,6 +2158,11 @@ namespace ggml_tensix {
                 if (std::ranges::any_of(
                         cells, [&](std::int64_t cell) { return cell < 0 || cell >= stream_cells * streams; }))
                     throw std::runtime_error("ggml-tensix: a KV index past the cache");
+                if (loaded_recording* const all = kv_parts_recording())
+                {
+                    std::uint32_t const table = write_parts(write_parts_, parts_of(cells, stream_cells));
+                    return replay_with(*all, {{"input", input}, {"cache", cache}, {"cells", table}});
+                }
                 loaded_recording* const block =
                     fills_tile_row(cells, stream_cells) ? kv_block_recording() : nullptr;
                 loaded_recording& r = block != nullptr ? *block : *kv_recording();
@@ -2130,9 +2219,9 @@ namespace ggml_tensix {
                 // which has the same shape. With a buffer this is asked again.
                 if (root_of(mask)->buffer != nullptr && layout_of(root_of(mask)) != kind::raw)
                     return false;
-                // the tiles of the tokens after the first have to start in
-                // bank 0, too (run_attention())
-                if (tokens > 1 && head_tiles() % banks_ != 0)
+                // token by token, the tiles of those after the first have to
+                // start in bank 0, too (run_attention())
+                if (tokens > 1 && attention_parts_recording() == nullptr && head_tiles() % banks_ != 0)
                     return false;
                 auto const qa = activation_shape(root_of(q));
                 bool const q_heads = q->ne[0] == std::int64_t(head_size_) && q->ne[2] == 32 && qa &&
@@ -2166,12 +2255,11 @@ namespace ggml_tensix {
             // The last cell each token sees: its row of the mask is 0 for the
             // cells 0 to L - 1 and -inf for the rest, which is what
             // sdpa_decode's causal attention up to position L - 1 computes.
-            // Written into the cur_pos tensors when they change: once per
-            // step. False if a row isn't like that: the recording can't take
-            // this mask, and nothing is written.
-            bool write_cur_pos(ggml_tensor const* mask, std::size_t tokens)
+            // False if a row isn't like that: the recordings can't take this
+            // mask.
+            bool read_positions(ggml_tensor const* mask, std::size_t tokens)
             {
-                if (mask_checked_ == mask && cur_pos_values_.size() == tokens)
+                if (mask_checked_ == mask && positions_.size() == tokens)
                     return true;
                 std::size_t const n_kv = std::size_t(mask->ne[0]);
                 auto const values = read_values<ggml_fp16_t>(mask, n_kv * tokens);
@@ -2191,21 +2279,26 @@ namespace ggml_tensix {
                     }
                     positions[t] = std::int32_t(visible - 1);
                 }
-                if (positions != cur_pos_values_)
-                {
-                    before_rewriting_data(cur_pos_, max_rows * page_ * banks_);
-                    zone const z("write positions");
-                    // a page for each token, all in bank 0, one after the
-                    // other: written as one page
-                    std::vector<std::uint8_t> pages(tokens * page_, 0);
-                    for (std::size_t t = 0; t != tokens; ++t)
-                        std::memcpy(pages.data() + t * page_, &positions[t], sizeof(positions[t]));
-                    cur_pos_values_.clear();    // unknown if the transfer throws
-                    transfer(bank_address_of(cur_pos_), pages.size(), 0, pages.size(), pages.data(), true);
-                    cur_pos_values_ = std::move(positions);
-                }
+                positions_ = std::move(positions);
                 mask_checked_ = mask;    // not before: finish() forgets it
                 return true;
+            }
+
+            // Into the cur_pos tensors when they change: once per step
+            void write_cur_pos()
+            {
+                if (positions_ == cur_pos_values_)
+                    return;
+                before_rewriting_data(cur_pos_, max_rows * page_ * banks_);
+                zone const z("write positions");
+                // a page for each token, all in bank 0, one after the other:
+                // written as one page
+                std::vector<std::uint8_t> pages(positions_.size() * page_, 0);
+                for (std::size_t t = 0; t != positions_.size(); ++t)
+                    std::memcpy(pages.data() + t * page_, &positions_[t], sizeof(positions_[t]));
+                cur_pos_values_.clear();    // unknown if the transfer throws
+                transfer(bank_address_of(cur_pos_), pages.size(), 0, pages.size(), pages.data(), true);
+                cur_pos_values_ = positions_;
             }
 
             loaded_recording* attention_block_recording() const
@@ -2214,15 +2307,22 @@ namespace ggml_tensix {
                     {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
             }
 
+            // Up to 32 tokens of any conversations, see step_part
+            loaded_recording* attention_parts_recording() const
+            {
+                return find_recording("FLASH_ATTN_EXT_PARTS",
+                    {1, std::uint32_t(kv_heads_), std::uint32_t(capacity_), std::uint32_t(head_size_)});
+            }
+
             // Whether the last cells that the tokens see are a tile row of
-            // cells, in order. Of the tokens of a single stream: the
-            // recording takes one cache.
+            // cells, in order. The caller checks that they are of a single
+            // stream, as the recording takes one cache.
             bool sees_tile_row() const
             {
-                return cur_pos_values_.size() == layout::tile &&
-                    cur_pos_values_.front() % std::int32_t(layout::tile) == 0 &&
-                    std::ranges::adjacent_find(cur_pos_values_,
-                        [](std::int32_t a, std::int32_t b) { return b != a + 1; }) == cur_pos_values_.end();
+                return positions_.size() == layout::tile &&
+                    positions_.front() % std::int32_t(layout::tile) == 0 &&
+                    std::ranges::adjacent_find(positions_,
+                        [](std::int32_t a, std::int32_t b) { return b != a + 1; }) == positions_.end();
             }
 
             // The recorded transpose ([1, 32 heads, 32 rows, head] with
@@ -2237,17 +2337,47 @@ namespace ggml_tensix {
             // sees those up to its position, in its own stream. The tokens
             // are in the order of their streams.
             //
-            // The block's recording takes the activations as they are, whose
-            // tiles are those of [1, 32 heads, 32 rows, head], and reads the
+            // The recording for any tokens is used for a single one as well,
+            // so that a reply doesn't depend on what else is in its steps. The
+            // exception is a step with a mask that the recordings can't take:
+            // that runs on the host for all of its tokens, which gives other
+            // last bits. This recording and the one for a tile row take the
+            // activations as they are: their tiles are those of
+            // [1, 32 heads, 32 rows, head]. The one for a tile row reads the
             // position of the first token.
             void run_attention(ggml_tensor const* node)
             {
                 std::size_t const per_stream = std::size_t(node->src[0]->ne[1]);
                 std::size_t const tokens = per_stream * std::size_t(node->src[0]->ne[3]);
-                if (!write_cur_pos(node->src[3], tokens))
+                if (!read_positions(node->src[3], tokens))
                     return run_on_host(node);
                 std::uint32_t const k = address_of_tensor(node->src[1], kind::cache);
                 std::uint32_t const v = address_of_tensor(node->src[2], kind::cache);
+                if (loaded_recording* const all = attention_parts_recording())
+                {
+                    // Counted from the cache's first stream, not from the
+                    // view's, as run_kv_write() does
+                    ggml_tensor const* const root = root_of(node->src[1]);
+                    std::size_t const first = offset_in_root(node->src[1]) / root->nb[2];
+                    std::vector<std::int64_t> cells(tokens);
+                    for (std::size_t t = 0; t != tokens; ++t)
+                        cells[t] = std::int64_t(first + t / per_stream) * root->ne[1] + positions_[t];
+                    // All tokens of a part go through as many chunks of the
+                    // cache as its last one. One more, although hidden, can
+                    // change the last bits, so tokens that need another number
+                    // are another part. Then a token's result is the same
+                    // whatever else is in the step.
+                    std::int32_t const chunk = std::int32_t(all->recording->attribute_or("chunk", 0));
+                    if (chunk <= 0)
+                        throw std::runtime_error("ggml-tensix: FLASH_ATTN_EXT_PARTS without its chunk");
+                    std::uint32_t const table = write_parts(attention_parts_, parts_of(cells, root->ne[1], chunk));
+                    std::uint32_t const before = std::uint32_t(first * stream_bank_bytes());
+                    return replay_with(*all,
+                        {{"q", address_of_tensor(node->src[0], kind::activations)}, {"k", k - before},
+                            {"v", v - before}, {"cells", table},
+                            {"out", address_of_tensor(node, kind::activations)}});
+                }
+                write_cur_pos();
                 if (loaded_recording* const block = attention_block_recording();
                     block != nullptr && per_stream == tokens && sees_tile_row())
                 {
@@ -2385,7 +2515,9 @@ namespace ggml_tensix {
             device_address rows_in_use_ = 0, tokens_ = 0;
             std::vector<std::int32_t> rope_positions_;
             float rope_freq_base_ = 0;
-            std::vector<std::int32_t> cur_pos_values_;    // of the last step's tokens
+            std::vector<std::int32_t> positions_;         // the last cell each token of the step sees
+            std::vector<std::int32_t> cur_pos_values_;    // those in cur_pos_
+            parts_table write_parts_, attention_parts_;
             std::size_t rows_in_use_value_ = 0;
             // pick_tokens(): the tokens of the first rows, and of which logits
             std::vector<std::int32_t> picked_;
