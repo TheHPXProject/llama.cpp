@@ -37,9 +37,11 @@ namespace {
 
     using ggml_tensix::address_of;
     using ggml_tensix::device_address;
+    using ggml_tensix::doing;
     using ggml_tensix::log_times;
     using ggml_tensix::pointer_to;
     using ggml_tensix::stopwatch;
+    using ggml_tensix::work;
     using ggml_tensix::zone;
 
     ///////////////////////////////////////////////////////////////////////////
@@ -104,6 +106,7 @@ namespace {
     void buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
         uint8_t value, size_t offset, size_t size)
     {
+        doing const copy(work::copying);
         std::vector<uint8_t> const bytes(size, value);
         engine_of(buffer).write_tensor(tensor, bytes.data(), offset, size);
     }
@@ -112,6 +115,7 @@ namespace {
         void const* data, size_t offset, size_t size)
     {
         zone const z("tensix: write tensor");
+        doing const copy(work::copying);
         stopwatch const watch;
         engine_of(buffer).write_tensor(tensor, data, offset, size);
         if (log_times())
@@ -122,6 +126,7 @@ namespace {
         ggml_tensor const* tensor, void* data, size_t offset, size_t size)
     {
         zone const z("tensix: read tensor");
+        doing const copy(work::copying);
         stopwatch const watch;
         engine_of(buffer).read_tensor(tensor, data, offset, size);
         if (log_times())
@@ -265,6 +270,7 @@ namespace {
             return GGML_STATUS_FAILED;
         };
         zone const all("tensix: graph");
+        doing const graph_work(work::preparing);
         stopwatch const watch;
         try
         {
@@ -495,6 +501,7 @@ namespace {
             if (!is_ours(t))
                 throw std::runtime_error(std::string(t->name) + " isn't in the memory of this backend");
             zone const z("tensix: copy tiles");
+            doing const copy(work::copying);
             stopwatch const watch;
             f(engine_of(t->buffer));
             if (log_times())
@@ -537,6 +544,25 @@ namespace {
             weight, "wrote", [&](ggml_tensix::engine& e) { e.write_weight_tiles(weight, offset, size, data); });
     }
 
+    bool get_times(ggml_backend_dev_t device, ggml_backend_tensix_times* times)
+    {
+        if (device == nullptr || device->context != &the_device_context())
+            return false;
+        ggml_tensix::work_times const& all = ggml_tensix::all_times();
+        times->preparing_ns = all.ns(work::preparing);
+        times->sending_ns = all.ns(work::sending);
+        times->waiting_ns = all.ns(work::waiting);
+        times->reading_ns = all.ns(work::reading);
+        times->on_host_ns = all.ns(work::on_host);
+        times->copying_ns = all.ns(work::copying);
+        times->graphs = all.times_begun(work::preparing);
+        times->lists = all.lists();
+        times->singles = all.singles();
+        times->on_host = all.times_begun(work::on_host);
+        times->copies = all.times_begun(work::copying);
+        return true;
+    }
+
     void* reg_get_proc_address(ggml_backend_reg_t, char const* name)
     {
         // typed first, so that a signature that differs from the header's
@@ -567,6 +593,10 @@ namespace {
             return reinterpret_cast<void*>(note);
         if (std::strcmp(name, "ggml_backend_tensix_set_note") == 0)
             return reinterpret_cast<void*>(new_note);
+
+        static ggml_backend_tensix_get_times_t const times = get_times;
+        if (std::strcmp(name, "ggml_backend_tensix_get_times") == 0)
+            return reinterpret_cast<void*>(times);
         return nullptr;
     }
 

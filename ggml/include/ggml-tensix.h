@@ -116,6 +116,40 @@ typedef bool (*ggml_backend_tensix_set_weight_tiles_t)(
 typedef bool (*ggml_backend_tensix_get_note_t)(ggml_backend_dev_t device, void * data);
 typedef bool (*ggml_backend_tensix_set_note_t)(ggml_backend_dev_t device, const void * data);
 
+// Where the device's time goes, as sums since the program began. Each moment is
+// in one of the times only. Times are in nanoseconds, and of what has ended.
+struct ggml_backend_tensix_times {
+    // Within the graphs, which are the splits that ggml's scheduler gives to the
+    // device:
+    int64_t preparing_ns; // finding out what to replay. The card may compute
+                          // meanwhile, also during the next one
+    int64_t sending_ns;   // writing commands and their arguments to the card's
+                          // queue, and waiting for space in it
+    int64_t waiting_ns;   // until the card has computed what was sent
+    int64_t reading_ns;   // positions, masks and results from the card's memory
+    int64_t on_host_ns;   // operations of the device that the CPU computes, as
+                          // there is no recording for them. All of them with the
+                          // emulated engine
+    // Outside of the graphs:
+    int64_t copying_ns;   // tensors that ggml or the program reads or writes,
+                          // the weights as well
+
+    int64_t graphs;
+    int64_t lists;        // replayed: recordings of several operations
+    int64_t singles;      // replayed: recordings of one operation
+    int64_t on_host;      // operations that the CPU has computed, see on_host_ns
+    int64_t copies;       // tensors, or parts of them
+};
+
+// False if this isn't the device of this backend. Can be called at any time, also
+// while others use the device. The numbers are read one after the other: the last
+// ones may be of a slightly later moment. Found by
+// ggml_backend_reg_get_proc_address under the name without _t.
+//
+// Operations that the device declines aren't in here: ggml's scheduler gives
+// them to another backend.
+typedef bool (*ggml_backend_tensix_get_times_t)(ggml_backend_dev_t device, struct ggml_backend_tensix_times * times);
+
 #ifdef  __cplusplus
 }
 #endif
