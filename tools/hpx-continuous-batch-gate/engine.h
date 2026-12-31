@@ -216,6 +216,19 @@ struct engine_options {
         // otherwise wrong guesses can push tokens out of the window that are
         // needed again once the guesses are dropped.
         int32_t             max_guessed_tokens = 0;
+        // Whether requests with fewer guesses than others in the same step
+        // get fillers, so that those with sequence ids next to each other have
+        // equally many, if the batch has room for them. llama.cpp computes a batch in passes with as many
+        // tokens of each sequence: without fillers, requests with 1, 4 and 2
+        // tokens take three passes. A filler is a guess that nothing speaks
+        // for. It is checked and dropped as the others, so what is said above
+        // about the tokens and the outputs holds with fillers, too. Worth it on
+        // a device that takes nearly as long for a few tokens as for many;
+        // false (default) otherwise, as each filler is computed. Only steps
+        // that take fewer passes with fillers get them, and none if the KV
+        // cache is unified, as sequences with different numbers of tokens
+        // share a pass then.
+        bool                pad_guesses        = false;
         // Slice C: per-seq chunked-prefill row budget for the live-
         // admission build path (engine.cpp iter_build_batch). Default 0
         // means unbounded — the whole prompt is placed in the admission
@@ -606,6 +619,11 @@ private:
     // Appends guesses for the sequences of the batch that get a token from it,
     // as far as there is room.
     void add_guesses(llama_batch & batch,
+                     const std::vector<int32_t> & active_idx);
+
+    // Adds fillers to the guesses of the sequences, which aren't in the batch
+    // yet, where that saves a pass (lib.pad_guesses).
+    void pad_guesses(const llama_batch & batch,
                      const std::vector<int32_t> & active_idx);
 
     // The next token of the sequence, from the given row of the batch. False
@@ -1054,6 +1072,8 @@ private:
     std::optional<device_samplers>   device_samplers_;
     // lib.max_guessed_tokens
     int32_t                          max_guessed_tokens_;
+    // lib.pad_guesses, if the KV cache has a stream for each sequence
+    bool                             pad_guesses_ = false;
     token_guesser                    guesser_;
     // Live Admission Slice 3: cancel-freed-slot reuse queue. cancel_and_fulfill
     // appends to this after its KV clear succeeds. At the top of each decode

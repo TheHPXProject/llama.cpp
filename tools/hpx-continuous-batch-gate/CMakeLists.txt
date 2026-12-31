@@ -11,6 +11,7 @@ find_package(HPX REQUIRED)
 add_library(llama-hpx-engine STATIC
     device_sampler.cpp
     engine.cpp
+    guess_fillers.cpp
     hpx_runtime.cpp
     kv_cache_access.cpp
     session_parts.cpp
@@ -54,6 +55,12 @@ target_link_libraries(llama-hpx-session-parts-test PRIVATE llama)
 add_executable(llama-hpx-token-guesser-test token_guesser_test.cpp token_guesser.cpp)
 target_compile_features(llama-hpx-token-guesser-test PRIVATE cxx_std_17)
 target_link_libraries(llama-hpx-token-guesser-test PRIVATE llama)
+
+# Unit test for the fillers (guess_fillers.cpp): no model, no HPX. Built by
+# default; not installed.
+add_executable(llama-hpx-guess-fillers-test guess_fillers_test.cpp guess_fillers.cpp)
+target_compile_features(llama-hpx-guess-fillers-test PRIVATE cxx_std_17)
+target_link_libraries(llama-hpx-guess-fillers-test PRIVATE llama)
 
 # Installs the engine library, its headers, and a CMake package for it, so
 # that other projects can use the engine of an installed llama.cpp with
