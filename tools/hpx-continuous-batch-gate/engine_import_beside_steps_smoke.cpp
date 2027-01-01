@@ -535,6 +535,36 @@ struct test {
         check(sent.of("s0").front().header.from == 0, "the next part lacks the one that could not be read");
     }
 
+    // The next request comes before the send of the part before is done
+    void reading_fails_while_sending() {
+        for (const char * s : {"s0", "s1", "s2", "s3"}) end_in_b(s);
+        hpx::promise<void> done;
+        const auto sending = [&](hpx::shared_future<void> f) {
+            std::lock_guard<hpx::spinlock> l(sent.lock);
+            sent.sending = std::move(f);
+        };
+        const auto started = [&] {
+            std::lock_guard<hpx::spinlock> l(sent.lock);
+            return sent.started;
+        };
+        sending(done.get_future().share());
+        const int32_t parts_before = started();
+        ask(b, prompts[0], "s0");
+        check(wait_until([&] { return started() > parts_before; }), "no part after the step");
+        reads.add(hpx::make_exceptional_future<void>(std::runtime_error("no reading today")).share());
+        ask(b, next[0], "s0");
+        ++not_read;
+        const tokens_t all = concat(next[0], reply[0]);
+        ask(b, all, "s0");
+        done.set_value();
+        sending({});
+        const auto complete = [&] {
+            const std::vector<session_part> parts = sent.of("s0");
+            return parts.size() == 1 && parts[0].header.from == 0 && parts[0].header.to >= all.size();
+        };
+        check(wait_until(complete), "the next part doesn't start at 0");
+    }
+
     // B has stopped when this returns
     void stops(hpx::future<void> & run) {
         hpx::promise<void> go;
@@ -671,6 +701,7 @@ int main(int argc, char ** argv) {
         run("a session that ends while it is read", [&] { t.session_ends_while_reading(); });
         run("all slots are read", [&] { t.all_slots_are_read(); });
         run("a part that can't be read", [&] { t.reading_fails(); });
+        run("a part that can't be read while one is sent", [&] { t.reading_fails_while_sending(); });
         run("an engine that stops", [&] { t.stops(run_b); });
 
         const engine_result & r = b.result();

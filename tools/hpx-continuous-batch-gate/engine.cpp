@@ -1009,6 +1009,11 @@ uint32_t engine::session_export::next_from(
             .first - sent.begin());
 }
 
+void engine::session_export::imported(const std::vector<llama_token> & tokens) {
+    sent   = tokens;
+    stored = std::make_shared<std::atomic<bool>>(true);
+}
+
 void engine::export_after_step(const seq_state & seq, llama_memory_t mem) {
     session_export & e = session_exports_[seq.resident_session_id];
 
@@ -1048,43 +1053,60 @@ void engine::export_after_step(const seq_state & seq, llama_memory_t mem) {
     // has.
     const hpx::execution::parallel_executor exec(
         &hpx::resource::get_thread_pool("default"));
+    auto stored = std::make_shared<std::atomic<bool>>(false);
     e.last = hpx::async(exec, hpx::annotated_function(
         [this, beside, stream, r = std::move(r), prev = e.last,
-         sink = part_sink_, failed = e.failed]() mutable {
-        std::optional<session_part> part;
-        try {
-            if (beside) read_beside_steps(r, stream);
-            part = build_part(std::move(r));
-        } catch (...) {
-            // counted below
+         prev_stored = e.stored, stored, failed = e.failed]() mutable {
+        std::optional<range_state> to_send;
+        if (!beside || read_beside_steps(r, stream, *failed)) {
+            to_send = std::move(r);
         }
-        if (prev.valid()) prev.wait();
-        bool sent = false;
-        try {
-            if (part) {
-                sink(std::move(*part)).get();
-                sent = true;
-            }
-        } catch (...) {
-            // counted below
-        }
-        // then the session's next part starts at 0
-        if (!sent) failed->store(true);
-        (sent ? parts_sent_ : parts_failed_)
-            .fetch_add(1, std::memory_order_relaxed);
+        send_part(std::move(to_send), prev, *prev_stored, *stored, *failed);
     }, "engine: send part")).share();
+    e.stored = std::move(stored);
 }
 
-void engine::read_beside_steps(range_state & r, size_t stream) {
-    // also if it fails: the slot can be used again
-    const auto done = hpx::experimental::scope_exit([this, seq_id = r.seq_id] {
-        inbox_msg im;
-        im.k   = inbox_msg_kind::read_done;
-        im.rid = seq_id;
-        inbox_chan_.set(std::move(im));
-    });
-    if (before_part_read_) before_part_read_();
-    r.tiles = kv_cache_->read_tiles(stream, r.from, r.to);
+bool engine::read_beside_steps(range_state & r, size_t stream,
+                               std::atomic<bool> & failed) {
+    bool read = false;
+    try {
+        if (before_part_read_) before_part_read_();
+        r.tiles = kv_cache_->read_tiles(stream, r.from, r.to);
+        read    = true;
+    } catch (...) {
+        // Before the engine goes on with the session: its next part has to
+        // start at 0
+        failed.store(true);
+    }
+    // also if it failed: the slot can be used again
+    inbox_msg im;
+    im.k   = inbox_msg_kind::read_done;
+    im.rid = r.seq_id;
+    inbox_chan_.set(std::move(im));
+    return read;
+}
+
+void engine::send_part(std::optional<range_state>       r,
+                       const hpx::shared_future<void> & prev,
+                       const std::atomic<bool> & prev_stored,
+                       std::atomic<bool> & stored, std::atomic<bool> & failed) {
+    bool       sent = false;
+    const bool all  = r && r->from == 0;
+    try {
+        if (r) {
+            session_part part = build_part(std::move(*r));
+            if (prev.valid()) prev.wait();
+            part_sink_(std::move(part)).get();
+            sent = true;
+        }
+    } catch (...) {
+        failed.store(true);
+    }
+    // also if nothing was sent: the next part comes after all before it
+    if (prev.valid()) prev.wait();
+    stored.store(sent && (all || prev_stored.load()));
+    (sent ? parts_sent_ : parts_failed_)
+        .fetch_add(1, std::memory_order_relaxed);
 }
 
 void engine::wait_for_parts() {
@@ -2536,7 +2558,7 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem,
     const std::string session_id = rs.resident_session_id;
     hpx::shared_future<void> sent;
     // whether part_sink_ holds the whole session once `sent` is ready
-    auto stored = std::make_shared<std::atomic<bool>>(part_sink_ != nullptr);
+    auto stored = std::make_shared<std::atomic<bool>>(false);
     if (part_sink_) {
         session_export & e = session_exports_[session_id];
         const auto to = static_cast<uint32_t>(rs.resident_pos_max + 1);
@@ -2547,7 +2569,6 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem,
                 r = export_range_resident(session_id, from, to, mem);
             } catch (const std::exception & ex) {
                 parts_failed_.fetch_add(1, std::memory_order_relaxed);
-                stored->store(false);
                 trace::event("session_part_export_failed seq=%d session=%s error=%s",
                              seq_id, session_id.c_str(), ex.what());
             }
@@ -2557,25 +2578,16 @@ void engine::evict_to_store(int32_t seq_id, llama_memory_t mem,
             }
         }
         // The session's previous part may still be on its way, which takes
-        // seconds for a long session: the engine doesn't wait for it. If it
-        // gets lost, the store doesn't have the whole session.
-        if (r || (e.last.valid() && !e.last.is_ready())) {
+        // seconds for a long session: the engine doesn't wait for it.
+        if (r) {
             e.last = hpx::async(hpx::annotated_function(
-                [r = std::move(r), prev = e.last, sink = part_sink_,
-                 failed = e.failed, stored, sent_count = &parts_sent_,
-                 lost = &parts_failed_]() mutable {
-                if (prev.valid()) prev.wait();
-                if (r) {
-                    try {
-                        sink(build_part(std::move(*r))).get();
-                        sent_count->fetch_add(1, std::memory_order_relaxed);
-                    } catch (...) {
-                        failed->store(true);
-                        lost->fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
-                if (failed->load()) stored->store(false);
+                [this, r = std::move(r), prev = e.last,
+                 prev_stored = e.stored, stored, failed = e.failed]() mutable {
+                send_part(std::move(r), prev, *prev_stored, *stored, *failed);
             }, "engine: send evicted part")).share();
+            e.stored = stored;
+        } else if (from >= to) {
+            stored = e.stored;
         }
         sent = e.last;
     }
@@ -3478,7 +3490,7 @@ void engine::finish_import(running_import & import, import_result & result,
     rs.resident_tokens     = std::move(result.tokens);
     rs.resident_pos_max    = pmax;
     rs.resident_lru        = resident_lru_next_++;
-    if (part_sink_) session_exports_[session_id].sent = rs.resident_tokens;
+    if (part_sink_) session_exports_[session_id].imported(rs.resident_tokens);
     result_.session_parts_imported_count += static_cast<int32_t>(import.n_parts);
     result_.session_imports_beside_steps_count++;
     trace::event("session_parts_imported seq=%d session=%s parts=%u "
@@ -3650,7 +3662,7 @@ void engine::import_parts_resident(const std::string &       session_id,
     rs.resident_pos_max = pmax;
     rs.resident_lru     = resident_lru_next_++;
     pi.end              = end;
-    if (part_sink_) session_exports_[session_id].sent = rs.resident_tokens;
+    if (part_sink_) session_exports_[session_id].imported(rs.resident_tokens);
     report_import_evictions(held);
     result_.session_parts_imported_count += static_cast<int32_t>(parts.size());
     trace::event("session_parts_imported seq=%d session=%s parts=%zu "

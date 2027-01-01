@@ -1310,10 +1310,17 @@ private:
         // Where these tokens of the session begin to differ from what
         // part_sink_ has
         uint32_t next_from(const std::vector<llama_token> & tokens);
+        // part_sink_ has these tokens of the session, an import came from it
+        void imported(const std::vector<llama_token> & tokens);
 
         // the tokens of the parts sent or imported last
         std::vector<llama_token>           sent;
         hpx::shared_future<void>           last;     // the previous send
+        // Whether part_sink_ has all of the session up to the end of that
+        // part, valid once last is ready. Each send has its own.
+        std::shared_ptr<std::atomic<bool>> stored =
+            std::make_shared<std::atomic<bool>>(true);
+        // Whether the next part has to start at 0
         std::shared_ptr<std::atomic<bool>> failed =
             std::make_shared<std::atomic<bool>>(false);
     };
@@ -1325,8 +1332,15 @@ private:
     // session, and send it to part_sink_. Engine-task-only.
     void export_after_step(const seq_state & seq, llama_memory_t mem);
     // On the task that sends the part: copies the cells of r, and tells the
-    // engine when that is done
-    void read_beside_steps(range_state & r, size_t stream);
+    // engine when that is done. False if it failed.
+    bool read_beside_steps(range_state & r, size_t stream,
+                           std::atomic<bool> & failed);
+    // On a task of its own: builds the part and gives it to part_sink_ once
+    // prev is ready. Without r there was nothing to read: the part is lost.
+    void send_part(std::optional<range_state> r,
+                   const hpx::shared_future<void> & prev,
+                   const std::atomic<bool> & prev_stored,
+                   std::atomic<bool> & stored, std::atomic<bool> & failed);
     // Wait until every part has been sent; at the end of run().
     void wait_for_parts();
     // Empty, with the reason in kv_cache_problem_, for a cache that parts
