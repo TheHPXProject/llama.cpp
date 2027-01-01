@@ -899,6 +899,8 @@ struct engine_result {
     int32_t        session_parts_imported_count          = 0;
     // import_parts calls whose tiles were written while the engine went on
     int32_t        session_imports_beside_steps_count    = 0;
+    // parts for lib.part_sink that were read while the engine went on
+    int32_t        session_parts_read_beside_steps_count = 0;
     // Parts exported after a step and handed to lib.part_sink, and those
     // whose send failed. Both 0 without a part_sink.
     int32_t        session_parts_sent_count              = 0;
