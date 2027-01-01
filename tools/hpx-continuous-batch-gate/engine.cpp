@@ -941,6 +941,7 @@ void submit_handle::cancel(engine & eng) const noexcept {
 }
 
 engine::session_op_msg::session_op_msg() = default;
+engine::import_result::import_result()   = default;
 
 hpx::future<session_snapshot> engine::export_session(
     std::string session_id) {

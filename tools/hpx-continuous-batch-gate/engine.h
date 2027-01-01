@@ -1027,6 +1027,8 @@ private:
         bool                ended   = false;  // by end_session
     };
     struct import_result {
+        import_result();  // for the reason given in session_op_msg
+
         uint64_t                 id         = 0;
         int64_t                  checked_us = 0;
         int64_t                  written_us = 0;
