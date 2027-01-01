@@ -296,9 +296,10 @@ struct engine_options {
         // free, or the cells of a unified KV cache were taken. With a
         // part_sink, the engine first sends the part of the session that
         // part_sink hasn't accepted yet, and calls evict_sink once that
-        // part's future is ready. `stored` says whether part_sink accepted
-        // the whole session then, so that whoever keeps the parts holds
-        // it; false without a part_sink, or if a part or its export failed.
+        // part's future is ready. `stored` says whether part_sink has
+        // accepted all parts of the session; false without a part_sink, or
+        // if a part or its export failed. The engine doesn't know whether
+        // the parts were dropped again since.
         // Called on another HPX task, never on the engine task; run()
         // returns after every call has returned. Empty (default):
         // evictions aren't reported.
@@ -593,7 +594,7 @@ public:
     // and they are loaded in one step.
     //
     // If the KV cache is in tiles with a stream for each sequence, and
-    // there is a part_sink and an evict_sink, the requests of other
+    // keep_alive, part_sink, and evict_sink are set, the requests of other
     // sessions go on meanwhile: the engine only sets a slot aside, other
     // HPX tasks check the parts and write them, and then the session
     // becomes resident between two steps. The session evicted for it, if

@@ -5393,7 +5393,10 @@ void engine::run_body() {
     // An idle engine serves session exports and imports here, so none is
     // left staged when it parks or shuts down below.
     const bool imported = apply_session_ops(mem);
-    if (staged_shutdown_
+    // The requests that waited for an import get one admission, also during
+    // shutdown
+    const bool may_go_on = imported && !waiting_queue_consumable_.empty();
+    if (staged_shutdown_ && !may_go_on
         // requests and operations may wait for them
         && running_imports_.empty()
         && staged_arrivals_.empty()
@@ -5427,7 +5430,7 @@ void engine::run_body() {
         || !staged_cancel_rids_.empty()
         || !staged_cancel_tokens_.empty()
         // a request that waits for a slot may take the one of an import
-        || (imported && !waiting_queue_consumable_.empty())) {
+        || may_go_on) {
         continue;
     }
     result_.engine_idle_waits++;

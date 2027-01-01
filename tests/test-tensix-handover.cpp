@@ -139,12 +139,14 @@ static void test_two_threads(replay::CommandQueueSettings const & cq) {
     ggml_tensix::one_at_a_time memory(chip);
     auto &                     queue = memory.for_queue(cq);
 
-    std::uint64_t const        tensor = std::uint64_t(1) << 40, size = 64 * 1024;
+    // each write is several pieces long
+    int const                  writes = 4;
+    std::uint64_t const        tensor = std::uint64_t(1) << 40, size = 5 * 512 * 1024;
     std::vector<std::uint32_t> tiles(size / 4);
     std::iota(tiles.begin(), tiles.end(), 1);
     std::atomic<bool> copied{false};
     std::thread       copying([&] {
-        for (int i = 0; i != 50; ++i) {
+        for (int i = 0; i != writes; ++i) {
             memory.write(cq.dram_noc_x, cq.dram_noc_y, tensor + i * size, tiles.data(), size);
         }
         copied.store(true);
@@ -161,7 +163,7 @@ static void test_two_threads(replay::CommandQueueSettings const & cq) {
     check(chip.overlaps == 0, "the two never use the chip at once");
     check(chip.unfenced == 0, "the writes of one have arrived before the other uses the chip");
     bool same = true;
-    for (int i = 0; i != 50; ++i) {
+    for (int i = 0; i != writes; ++i) {
         std::vector<std::uint32_t> there(tiles.size());
         memory.read(cq.dram_noc_x, cq.dram_noc_y, tensor + i * size, there.data(), size);
         same = same && there == tiles;
