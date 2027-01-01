@@ -61,9 +61,9 @@ namespace ggml_tensix {
     // The time of each kind of work, and how often it began. Each moment
     // belongs to one kind only, so the times add up.
     //
-    // The backend's calls don't overlap, so there is one current kind. They may
-    // come from different threads, and others read the sums meanwhile, so all of
-    // it is atomic. If calls did overlap, their times would be mixed up.
+    // The backend's calls don't overlap, except for copies of tiles (add_copy()),
+    // so there is one current kind. They may come from different threads, and
+    // others read the sums meanwhile, so all of it is atomic.
     class work_times
     {
     public:
@@ -80,6 +80,14 @@ namespace ggml_tensix {
         void count(work w) noexcept
         {
             counts_[std::size_t(w)].fetch_add(1, std::memory_order_relaxed);
+        }
+
+        // A copy of tiles, which another thread may have made meanwhile: on top
+        // of the current kind
+        void add_copy(std::int64_t ns) noexcept
+        {
+            ns_[std::size_t(work::copying)].fetch_add(ns, std::memory_order_relaxed);
+            count(work::copying);
         }
 
         // A recording was replayed: a list of several operations, or a single one

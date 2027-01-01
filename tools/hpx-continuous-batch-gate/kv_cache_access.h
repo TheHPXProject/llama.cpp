@@ -26,7 +26,11 @@ public:
     const session_kv_layout & layout() const { return layout_; }
     bool has_tiles() const { return layout_.tile != 0; }
 
-    // The other functions are for the thread that uses the context.
+    // The cells of a sequence; any thread may ask, as well
+    uint32_t cells() const { return static_cast<uint32_t>(layers_.front().k->ne[1]); }
+
+    // The other functions are for the thread that uses the context, except
+    // write().
 
     // Whether read() can give this sequence's tiles: the cache has tiles, and
     // the sequence's positions are in the cells with the same numbers
@@ -43,6 +47,15 @@ public:
     // tiles, the positions before it in this row may have the part's values,
     // which are those of the same session.
     void append(llama_seq_id seq_id, const std::vector<session_part> & parts) const;
+
+    // append() in three steps, so that the long one, write(), can be done on
+    // any thread while the context computes with other sequences. Nothing may
+    // use the sequence from begin_append() to end_append(). Without an
+    // end_append() it still ends at `from`.
+    // Returns the stream that write() needs.
+    size_t begin_append(llama_seq_id seq_id, uint32_t from, uint32_t to) const;
+    void   write(size_t stream, const std::vector<session_part> & parts) const;
+    void   end_append(llama_seq_id seq_id, uint32_t from, uint32_t to) const;
 
 private:
     // The functions of ggml-tensix.h, which are found by name: the backend

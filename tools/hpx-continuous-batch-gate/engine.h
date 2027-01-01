@@ -51,6 +51,7 @@
 #include <atomic>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -271,11 +272,16 @@ struct engine_options {
         // what each request with a session_id added to its session's KV,
         // when the request completes: a part of the session's positions
         // [from, to), as export_range gives it, where `to` is the end of
-        // the session's KV and `from` is where the previous part of the
-        // session ended, or where the KV that the request reused ends, if
-        // that is earlier (a trimmed prefix; 0 for a request that
-        // prefilled its whole prompt). After an import, the imported
-        // parts count as sent. Only the copy out of the KV cache runs on
+        // the session's KV and `from` is where its tokens begin to differ
+        // from those that were sent before. The part replaces what
+        // part_sink had of the session from there on. Nothing is sent if
+        // no token differs. This also holds for a session that was evicted
+        // and is computed again, and the imported parts count as sent
+        // after an import. So the engine keeps the tokens of each session
+        // until end_session. part_sink has to refuse a part whose
+        // prefix_hash isn't that of the tokens it has up to `from`, for
+        // example because it dropped the session, or because another
+        // engine went on with it. Only the copy out of the KV cache runs on
         // the engine task; the part is built on another HPX task and
         // handed to part_sink there. The parts of one session go to
         // part_sink in order: the next one only after the future returned
@@ -351,6 +357,10 @@ struct engine_options {
         // The save_resident call (counted from 0) that throws, to test
         // the rollback of an import; -1: none.
         int32_t              fail_resident_save = -1;
+        // Called on the task that writes an import into the KV cache
+        // beside the engine's steps, before it writes; may suspend, or
+        // throw to let the import fail.
+        std::function<void()> before_import_write;
     } gate_test;
 };
 
@@ -581,8 +591,20 @@ public:
     // import_parts: begin_import with parts[0]'s header, then every part
     // in order, as one call. All parts are checked before any is loaded,
     // and they are loaded in one step.
-    hpx::future<void> import_parts(std::string session_id,
-                                   std::vector<session_part> parts);
+    //
+    // If the KV cache is in tiles with a stream for each sequence, and
+    // there is a part_sink and an evict_sink, the requests of other
+    // sessions go on meanwhile: the engine only sets a slot aside, other
+    // HPX tasks check the parts and write them, and then the session
+    // becomes resident between two steps. The session evicted for it, if
+    // any, is only in the store then, also if the import fails. An import
+    // that finds all slots set aside for others waits for one of them.
+    // Requests and operations of the session that are submitted meanwhile
+    // wait until the import is done, except for end_session: it lets the
+    // import and the operations fail. request_shutdown waits for running
+    // imports, too. If run() ends because of an error, they fail.
+    hpx::future<session_import_times> import_parts(
+        std::string session_id, std::vector<session_part> parts);
 
     // end_session: the session is finished, and the engine forgets it. A
     // resident session's cells are freed at once, without sending its
@@ -916,6 +938,7 @@ private:
         cancel_token = 2,
         shutdown     = 3,
         session_op   = 4,
+        import_done  = 5,
     };
     // One session export or import call.
     // What the engine task hands over for export_range: the state of the
@@ -939,7 +962,24 @@ private:
         begin_import   = 3,
         import_parts   = 4,
         end_session    = 5,
+        import_beside  = 6,  // import_parts beside the engine's steps
     };
+    // Parts of a session from its first token on that passed all checks but
+    // those that need the engine, and their tokens
+    struct checked_parts {
+        std::vector<session_part> parts;
+        std::vector<llama_token>  tokens;
+        int64_t                   checked_us = 0;
+    };
+    static checked_parts check_all_parts(const std::string &       session_id,
+                                         std::vector<session_part> parts);
+    // Throws unless the parts are the next ones, from `end` on, of the session
+    // whose tokens up to there have the hash, in the model and the layout of
+    // the header that begin_import accepted. Returns where they end.
+    static uint32_t check_parts(const std::string &               session_id,
+                                const session_part_header &       header,
+                                const std::vector<session_part> & parts,
+                                uint32_t end, uint64_t hash);
     struct session_op_msg {
         // Declared here, defaulted in engine.cpp: clang does not see the
         // member initializers of a nested class before the enclosing
@@ -955,10 +995,14 @@ private:
         hpx::promise<session_snapshot> exported;        // export_session
         hpx::promise<range_state>      range_exported;  // export_range
         hpx::promise<void>             done;            // all other kinds
+        hpx::promise<session_import_times> imported;    // import_parts()
+        hpx::future<checked_parts>     checked;         // import_beside
         // end_session: how many arrivals were staged before it
         size_t                         arrivals_before = 0;
+        int64_t                        asked_us = 0;    // import_parts()
         uint32_t                       from = 0;    // export_range
-        uint32_t                       to   = 0;    // export_range
+        uint32_t                       to   = 0;    // and import_beside
+        uint32_t                       n_parts = 0;    // import_beside
         session_op_kind                kind = session_op_kind::export_session;
         bool                           begin = false;  // import_parts: begin first
     };
@@ -968,6 +1012,45 @@ private:
         session_part_header header;
         uint32_t            end = 0;
     };
+    // An import that other tasks write into the KV cache while the engine
+    // goes on: written becomes ready after the engine was sent an
+    // import_result with the same id.
+    struct running_import {
+        session_part_header  header;
+        session_import_times times;
+        hpx::promise<session_import_times> done;
+        hpx::future<void>    written;
+        uint32_t            n_parts = 0;
+        uint32_t            end     = 0;
+        int32_t             seq_id  = -1;  // the slot set aside
+        bool                ended   = false;  // by end_session
+    };
+    struct import_result {
+        uint64_t                 id         = 0;
+        int64_t                  checked_us = 0;
+        int64_t                  written_us = 0;
+        int64_t                  ready_us   = 0;  // when it was written
+        std::vector<llama_token> tokens;
+        std::exception_ptr       error;
+    };
+    // The session that op is for
+    static const std::string & session_of(const session_op_msg & op);
+    // Whether an import of the session runs, or an operation of it waits
+    bool is_importing(const std::string & session_id) const;
+    // Whether op can run only once a running import is done: one of its own
+    // session, or any if op needs a slot and all are taken
+    bool must_wait(const session_op_msg & op) const;
+    // Takes the requests whose sessions are being imported out of the queue
+    std::deque<waiting_request> take_requests_of_imports();
+    void start_import(session_op_msg & op, llama_memory_t mem);
+    // Makes the sessions of the imports that were written resident. True if
+    // there were any: a request that waits for a slot may get one now.
+    bool finish_imports(llama_memory_t mem);
+    void finish_import(running_import & import, import_result & result,
+                       llama_memory_t mem);
+    // At the end of run(): waits for what is still being written, and fails
+    // all imports that aren't done
+    void stop_imports();
     // A resident session an import evicted, kept until the import is in
     // place.
     struct evicted_resident {
@@ -982,9 +1065,7 @@ private:
         std::optional<pending_import> import;
         int32_t                       seq_id  = -1;
         llama_pos                     pos_max = -1;
-        // where the session's parts to part_sink_ had got to, and whether
-        // it was evicted for cells
-        uint32_t                      export_end = 0;
+        // whether it was evicted for cells
         bool                          for_cells  = false;
     };
     struct import_evictions {
@@ -1005,6 +1086,7 @@ private:
         std::optional<arrival_msg> arrival;        // valid iff k == submission
         ::cancel_token             token   = {};   // valid iff k == cancel_token
         std::optional<session_op_msg> session;     // valid iff k == session_op
+        std::optional<import_result>  imported;    // valid iff k == import_done
         int32_t                    rid     = -1;   // valid iff k == cancel_rid
         inbox_msg_kind             k       = inbox_msg_kind::shutdown;
     };
@@ -1028,8 +1110,9 @@ private:
 
     // Run every staged export/import, in arrival order. Called between
     // iterations, before admission, so an import is visible to a request
-    // submitted after it. Engine-task-only.
-    void apply_session_ops(llama_memory_t mem);
+    // submitted after it. Engine-task-only. Returns finish_imports'
+    // result, which comes first.
+    bool apply_session_ops(llama_memory_t mem);
     void fail_session_op(session_op_msg & op, std::exception_ptr err);
     session_snapshot export_resident(const std::string & session_id);
     void import_resident(session_snapshot snapshot, llama_memory_t mem);
@@ -1038,6 +1121,9 @@ private:
                                       llama_memory_t mem);
     void begin_import_resident(const std::string &         session_id,
                                const session_part_header & header);
+    // Throws unless an import with this header can begin here
+    void check_import(const std::string &         session_id,
+                      const session_part_header & header);
     // the part of end_session on the engine task: what has to be sent of
     // the session before the call is done
     hpx::shared_future<void> end_resident(const std::string & session_id,
@@ -1170,6 +1256,13 @@ private:
     std::deque<session_op_msg>                      staged_session_ops_;
     // Session ranges, engine-task-only. model_id_ is computed on first use.
     std::unordered_map<std::string, pending_import> pending_imports_;
+    // Imports beside the steps, engine-task-only: those being written by id,
+    // the results that have arrived, and the operations that wait for them
+    std::map<uint64_t, running_import>              running_imports_;
+    std::deque<import_result>                       staged_import_results_;
+    std::deque<session_op_msg>                      waiting_session_ops_;
+    uint64_t                                        next_import_ = 0;
+    std::function<void()>                           before_import_write_;
 
     // Set when run() ends; session operations sent later fail at once.
     // session_ops_mtx_ makes sending one and setting stopped_ exclusive,
@@ -1182,7 +1275,12 @@ private:
     // Parts after each step (lib.part_sink), engine-task-only except for
     // the counters and the `failed` flags, which the sending tasks set.
     struct session_export {
-        uint32_t                           end = 0;  // sent up to here
+        // Where these tokens of the session begin to differ from what
+        // part_sink_ has
+        uint32_t next_from(const std::vector<llama_token> & tokens);
+
+        // the tokens of the parts sent or imported last
+        std::vector<llama_token>           sent;
         hpx::shared_future<void>           last;     // the previous send
         std::shared_ptr<std::atomic<bool>> failed =
             std::make_shared<std::atomic<bool>>(false);
