@@ -177,6 +177,23 @@ struct session_part {
     int64_t              engine_us = 0;
 };
 
+// Where the time of engine::import_parts went, in microseconds. Only engine_us
+// keeps the engine from its steps if the import runs beside them.
+struct session_import_times {
+    // until the engine began with it: the current step, operations before it,
+    // and the wait for a slot
+    int64_t waited_us    = 0;
+    // another task, while the engine hadn't begun yet or after that; 0 if
+    // engine_us includes it
+    int64_t checked_us   = 0;
+    // on the engine's task, with the eviction of another session
+    int64_t engine_us    = 0;
+    // another task; 0 if engine_us includes it
+    int64_t written_us   = 0;
+    // from there until the engine made the session resident
+    int64_t taken_over_us = 0;
+};
+
 // A copy of a part, its payload copied as session_bytes_copy does
 inline session_part session_part_copy(const session_part & part) {
     return {part.header, session_bytes_copy(part.payload), part.engine_us};

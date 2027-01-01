@@ -4,6 +4,10 @@
 
 // See kv_cache_access.h
 
+// before all others: on Windows they include winsock2.h, which has to be before
+// windows.h
+#include <hpx/modules/execution_base.hpp>
+
 #include "kv_cache_access.h"
 
 #include "ggml-backend.h"
@@ -133,30 +137,44 @@ session_part kv_cache_access::read(llama_seq_id seq_id, uint32_t from, uint32_t 
 
 void kv_cache_access::append(llama_seq_id seq_id, const std::vector<session_part> & parts) const {
     if (parts.empty()) throw std::runtime_error("no parts to append");
-    const size_t   stream = stream_of(seq_id);
-    const uint32_t from   = parts.front().header.from;
-    const uint32_t to     = parts.back().header.to;
+    const uint32_t from = parts.front().header.from;
+    const uint32_t to   = parts.back().header.to;
+    // The tiles first, then the cells: if writing fails, the sequence still
+    // ends at `from`.
+    write(begin_append(seq_id, from, to), parts);
+    end_append(seq_id, from, to);
+}
+
+size_t kv_cache_access::begin_append(llama_seq_id seq_id, uint32_t from, uint32_t to) const {
+    const size_t stream = stream_of(seq_id);
     if (llama_memory_seq_pos_max(llama_get_memory(ctx_), seq_id) + 1 != static_cast<llama_pos>(from)) {
         throw std::runtime_error("the sequence doesn't end at " + std::to_string(from));
     }
-    if (static_cast<int64_t>(to) > layers_.front().k->ne[1]) {
+    if (to > cells()) {
         throw std::runtime_error("the KV cache has fewer than " + std::to_string(to) + " cells for a sequence");
     }
     llama_synchronize(ctx_);
+    return stream;
+}
 
-    // The tiles first, then the cells: if writing fails, the sequence still
-    // ends at `from`. The first row of tiles may hold positions before `from`,
-    // which are written again, with the values the same session had when the
-    // part was made. Where two parts share a row the later one's count, so the
-    // order matters.
+void kv_cache_access::write(size_t stream, const std::vector<session_part> & parts) const {
+    // The first row of tiles may hold positions before the first part, which
+    // are written again, with the values the same session had when the part was
+    // made. Where two parts share a row the later one's count, so the order
+    // matters.
     for (const session_part & part : parts) {
         const session_part_header & h = part.header;
         const tile_rows             rows(h.from, h.to);
         const bool ok = for_each_cache(layers_, [&](const ggml_tensor * t, bool v, uint32_t l) {
+            // on few cores the engine's task may wait for this worker
+            hpx::execution_base::this_thread::yield();
             return set_(t, stream, rows.first, rows.cells, part.payload.data() + session_part_tiles_offset(h, l, v));
         });
         if (!ok) throw std::runtime_error("the tiles of the KV cache can't be written");
     }
+}
+
+void kv_cache_access::end_append(llama_seq_id seq_id, uint32_t from, uint32_t to) const {
     if (!llama_kv_cache_seq_append(ctx_, seq_id, static_cast<llama_pos>(from), static_cast<llama_pos>(to))) {
         throw std::runtime_error("the KV cache doesn't take the cells");
     }

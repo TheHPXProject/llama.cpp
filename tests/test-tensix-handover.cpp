@@ -20,6 +20,8 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -88,6 +90,86 @@ class words final : public replay::DeviceMemory {
   private:
     std::map<std::uint64_t, std::uint32_t> values_;
 };
+
+// A chip that finds out if two threads use it at once, or if a thread's writes
+// aren't fenced before another one uses it
+class watched_words final : public replay::DeviceMemory {
+  public:
+    std::atomic<int> overlaps{0}, unfenced{0};
+
+    void write(uint32_t x, uint32_t y, uint64_t address, void const * src, size_t size) override {
+        used([&] {
+            memory_.write(x, y, address, src, size);
+            written_by_ = std::this_thread::get_id();
+        });
+    }
+    void read(uint32_t x, uint32_t y, uint64_t address, void * dst, size_t size) override {
+        used([&] { memory_.read(x, y, address, dst, size); });
+    }
+    void fence() override {
+        used([&] { written_by_ = {}; });
+    }
+    void yield() override { std::this_thread::yield(); }
+
+  private:
+    template <typename F> void used(F && f) {
+        if (users_.fetch_add(1) != 0) {
+            ++overlaps;
+        }
+        {
+            // so that the test itself has no race if the lock is missing
+            std::lock_guard<std::mutex> l(mutex_);
+            if (written_by_ != std::thread::id() && written_by_ != std::this_thread::get_id()) {
+                ++unfenced;
+            }
+            f();
+        }
+        users_.fetch_sub(1);
+    }
+
+    words            memory_;
+    std::mutex       mutex_;
+    std::thread::id  written_by_;
+    std::atomic<int> users_{0};
+};
+
+// One thread copies tiles while another one writes commands
+static void test_two_threads(replay::CommandQueueSettings const & cq) {
+    watched_words              chip;
+    ggml_tensix::one_at_a_time memory(chip);
+    auto &                     queue = memory.for_queue(cq);
+
+    // each write is several pieces long
+    int const                  writes = 4;
+    std::uint64_t const        tensor = std::uint64_t(1) << 40, size = 5 * 512 * 1024;
+    std::vector<std::uint32_t> tiles(size / 4);
+    std::iota(tiles.begin(), tiles.end(), 1);
+    std::atomic<bool> copied{false};
+    std::thread       copying([&] {
+        for (int i = 0; i != writes; ++i) {
+            memory.write(cq.dram_noc_x, cq.dram_noc_y, tensor + i * size, tiles.data(), size);
+        }
+        copied.store(true);
+    });
+    std::uint32_t commands = 0, last = 0;
+    do {
+        ++commands;
+        queue.write(cq.dram_noc_x, cq.dram_noc_y, cq.dram_base, &commands, sizeof(commands));
+        queue.read(cq.dram_noc_x, cq.dram_noc_y, cq.dram_base, &last, sizeof(last));
+    } while (last == commands && (!copied.load() || commands < 1000));
+    copying.join();
+
+    check(last == commands, "the queue reads what it wrote while another thread copies");
+    check(chip.overlaps == 0, "the two never use the chip at once");
+    check(chip.unfenced == 0, "the writes of one have arrived before the other uses the chip");
+    bool same = true;
+    for (int i = 0; i != writes; ++i) {
+        std::vector<std::uint32_t> there(tiles.size());
+        memory.read(cq.dram_noc_x, cq.dram_noc_y, tensor + i * size, there.data(), size);
+        same = same && there == tiles;
+    }
+    check(same, "the tiles are there");
+}
 
 // A chip whose prefetcher takes one entry of the fetch queue each time somebody
 // waits, and runs it at once: only markers are queued here
@@ -199,6 +281,8 @@ int main() {
         replay::save_handover(host, file);
     };
     check(!same_state(host, later), "the two states differ");
+
+    test_two_threads(host.cq);
 
     check(option("handover=a,handover-out=b", "handover") == "a" &&
               option("handover=a,handover-out=b", "handover-out") == "b" &&

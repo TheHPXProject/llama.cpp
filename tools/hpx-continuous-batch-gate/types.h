@@ -490,10 +490,6 @@ struct seq_state {
     llama_token              last_token                   = 0;
     int32_t                  done_iter                    = -1;
     llama_pos                pos_max_at_clear             = -1;
-    // The KV a session_id request reused, [0, session_kept_prefix): the
-    // prefill_start of its admission, 0 for a full prefill and for one that
-    // starts with a beginning of other sessions.
-    int32_t                  session_kept_prefix          = 0;
     // How many of the prompt's first tokens to keep for other requests once
     // they are computed (library_options::max_shared_prefixes), 0 for none
     int32_t                  share_prefix                 = 0;
@@ -901,6 +897,8 @@ struct engine_result {
     // import_parts. Both 0 for runs that never call them.
     int32_t        session_parts_exported_count          = 0;
     int32_t        session_parts_imported_count          = 0;
+    // import_parts calls whose tiles were written while the engine went on
+    int32_t        session_imports_beside_steps_count    = 0;
     // Parts exported after a step and handed to lib.part_sink, and those
     // whose send failed. Both 0 without a part_sink.
     int32_t        session_parts_sent_count              = 0;

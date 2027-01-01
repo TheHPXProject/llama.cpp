@@ -48,6 +48,10 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_tensix_reg(void);
 // tile has four faces of 16 x 16 values, each row by row (top left, top right,
 // bottom left, bottom right), and a cell is a row of the tile.
 //
+// Cells that no graph uses meanwhile can be copied on another thread while the
+// device computes. What was written is there for the graphs computed after the
+// call.
+//
 // Found by ggml_backend_reg_get_proc_address under the names without _t.
 
 // The bytes of a row of tiles (32 cells) of all heads, 0 if the device doesn't
@@ -117,7 +121,8 @@ typedef bool (*ggml_backend_tensix_get_note_t)(ggml_backend_dev_t device, void *
 typedef bool (*ggml_backend_tensix_set_note_t)(ggml_backend_dev_t device, const void * data);
 
 // Where the device's time goes, as sums since the program began. Each moment is
-// in one of the times only. Times are in nanoseconds, and of what has ended.
+// in one of the times only, except that copies of tiles may be made while the
+// device does something else. Times are in nanoseconds, and of what has ended.
 struct ggml_backend_tensix_times {
     // Within the graphs, which are the splits that ggml's scheduler gives to the
     // device:

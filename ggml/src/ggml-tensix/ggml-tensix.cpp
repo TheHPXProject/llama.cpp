@@ -501,9 +501,9 @@ namespace {
             if (!is_ours(t))
                 throw std::runtime_error(std::string(t->name) + " isn't in the memory of this backend");
             zone const z("tensix: copy tiles");
-            doing const copy(work::copying);
             stopwatch const watch;
             f(engine_of(t->buffer));
+            ggml_tensix::all_times().add_copy(std::int64_t(watch.ms() * 1e6));
             if (log_times())
                 GGML_LOG_DEBUG("ggml-tensix: %s tiles in %.3f ms (%s)\n", what, watch.ms(), t->name);
             return true;

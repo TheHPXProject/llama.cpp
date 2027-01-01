@@ -135,9 +135,11 @@ namespace ggml_tensix {
         return queue;
     }
 
-    // The chip's memory for one thread at a time. The engine's calls don't
-    // overlap, but at exit the queue is given back while another thread may
-    // still be copying a tensor.
+    // The chip's memory for one thread at a time. One may copy tiles of the KV
+    // cache while another replays, and at exit the queue is given back while
+    // another thread may still be copying a tensor. The queue goes first: a
+    // step has many small writes, and would otherwise wait for a piece of the
+    // copy each time.
     class one_at_a_time final : public tt::tt_metal::replay::DeviceMemory
     {
     public:
@@ -153,14 +155,11 @@ namespace ggml_tensix {
         }
         void read(std::uint32_t x, std::uint32_t y, std::uint64_t address, void* dst, std::size_t size) override
         {
-            in_pieces(size, [&](std::size_t const at, std::size_t const n) {
-                memory_.read(x, y, address + at, static_cast<char*>(dst) + at, n);
-            });
+            read(x, y, address, dst, size, false);
         }
         void fence() override
         {
-            auto const l = lock();
-            memory_.fence();
+            fence(false);
         }
         void yield() override
         {
@@ -207,14 +206,14 @@ namespace ggml_tensix {
                 space_.reads(x, y, address);
                 end_wait_on_error([&] {
                     optional_zone const part(parts_.read(x, y, address));
-                    all_.read(x, y, address, dst, size);
+                    all_.read(x, y, address, dst, size, true);
                 });
             }
             void fence() override
             {
                 space_.writes();
                 optional_zone const part(parts_.fence());
-                all_.fence();
+                all_.fence(true);
             }
             void yield() override
             {
@@ -254,32 +253,71 @@ namespace ggml_tensix {
         void write(std::uint32_t x, std::uint32_t y, std::uint64_t address, void const* src, std::size_t size,
             bool const of_queue)
         {
-            in_pieces(size, [&](std::size_t const at, std::size_t const n) {
+            in_pieces(size, of_queue, [&](std::size_t const at, std::size_t const n) {
                 // the lock orders the pieces, so this needs no order of its own
                 if (of_queue || !stopped_.load(std::memory_order_relaxed))
+                {
                     memory_.write(x, y, address + at, static_cast<char const*>(src) + at, n);
+                    // Before the next thread points the window somewhere else:
+                    // it can't wait for this core's writes
+                    memory_.fence();
+                }
+            });
+        }
+        void fence(bool const of_queue)
+        {
+            auto const l = lock(of_queue);
+            memory_.fence();
+        }
+        void read(std::uint32_t x, std::uint32_t y, std::uint64_t address, void* dst, std::size_t size,
+            bool const of_queue)
+        {
+            in_pieces(size, of_queue, [&](std::size_t const at, std::size_t const n) {
+                memory_.read(x, y, address + at, static_cast<char*>(dst) + at, n);
             });
         }
 
         // Giving the queue back must not have to wait for all of a tensor: a
         // node reads about 12 MB/s
         template <typename F>
-        void in_pieces(std::size_t const size, F&& f)
+        void in_pieces(std::size_t const size, bool const of_queue, F&& f)
         {
             constexpr std::size_t most = std::size_t(1) << 20;
             for (std::size_t at = 0; at < size; at += most)
             {
-                auto const l = lock();
+                auto const l = lock(of_queue);
                 f(at, std::min(most, size - at));
             }
         }
 
         // Not without a limit: exit() may have been called by a signal handler
         // that interrupted the holder
-        std::unique_lock<mutex> lock()
+        std::unique_lock<mutex> lock(bool const of_queue = false)
         {
-            std::unique_lock<mutex> l(mutex_, std::try_to_lock);
-            for (auto const start = std::chrono::steady_clock::now(); !l.owns_lock(); (void) l.try_lock())
+            // only a hint for the others, so without an order
+            struct waiting
+            {
+                explicit waiting(std::atomic<int>* count)
+                  : count_(count)
+                {
+                    if (count_ != nullptr)
+                        count_->fetch_add(1, std::memory_order_relaxed);
+                }
+                ~waiting()
+                {
+                    if (count_ != nullptr)
+                        count_->fetch_sub(1, std::memory_order_relaxed);
+                }
+                waiting(waiting const&) = delete;
+                waiting& operator=(waiting const&) = delete;
+
+                std::atomic<int>* count_;
+            };
+            waiting const w(of_queue ? &queue_waits_ : nullptr);
+
+            std::unique_lock<mutex> l(mutex_, std::defer_lock);
+            auto const start = std::chrono::steady_clock::now();
+            while ((!of_queue && queue_waits_.load(std::memory_order_relaxed) != 0) || !l.try_lock())
             {
                 if (std::chrono::steady_clock::now() - start > std::chrono::seconds(10))
                     throw std::runtime_error("another thread uses the chip's memory");
@@ -291,6 +329,7 @@ namespace ggml_tensix {
         tt::tt_metal::replay::DeviceMemory& memory_;
         queue_memory for_queue_;
         mutex mutex_;
+        std::atomic<int> queue_waits_{0};
         std::atomic<bool> stopped_{false};
     };
 
