@@ -30,7 +30,7 @@ public:
     uint32_t cells() const { return static_cast<uint32_t>(layers_.front().k->ne[1]); }
 
     // The other functions are for the thread that uses the context, except
-    // write().
+    // read_tiles() and write().
 
     // Whether read() can give this sequence's tiles: the cache has tiles, and
     // the sequence's positions are in the cells with the same numbers
@@ -41,6 +41,12 @@ public:
     // The tiles of positions [from, to) in a part without token ids, which
     // session_part_finish_tiles completes
     session_part read(llama_seq_id seq_id, uint32_t from, uint32_t to) const;
+
+    // read() in two steps, so that the long one, read_tiles(), can be done on
+    // any thread while the context computes with other sequences. Nothing may
+    // change the sequence meanwhile. Returns the stream that read_tiles() needs.
+    size_t       begin_read(llama_seq_id seq_id) const;
+    session_part read_tiles(size_t stream, uint32_t from, uint32_t to) const;
 
     // Appends consecutive parts to a sequence, which has to end where they
     // begin. After an error it still ends there. If that is inside a row of

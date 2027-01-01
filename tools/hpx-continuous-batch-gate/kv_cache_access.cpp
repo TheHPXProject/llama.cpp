@@ -117,9 +117,16 @@ size_t kv_cache_access::stream_of(llama_seq_id seq_id) const {
 }
 
 session_part kv_cache_access::read(llama_seq_id seq_id, uint32_t from, uint32_t to) const {
+    return read_tiles(begin_read(seq_id), from, to);
+}
+
+size_t kv_cache_access::begin_read(llama_seq_id seq_id) const {
     const size_t stream = stream_of(seq_id);
     llama_synchronize(ctx_);
+    return stream;
+}
 
+session_part kv_cache_access::read_tiles(size_t stream, uint32_t from, uint32_t to) const {
     session_part part;
     part.header.from   = from;
     part.header.to     = to;
@@ -128,6 +135,8 @@ session_part kv_cache_access::read(llama_seq_id seq_id, uint32_t from, uint32_t 
 
     const tile_rows rows(from, to);
     const bool ok = for_each_cache(layers_, [&](const ggml_tensor * t, bool v, uint32_t l) {
+        // on few cores the engine's task may wait for this worker
+        hpx::execution_base::this_thread::yield();
         return get_(t, stream, rows.first, rows.cells,
                     part.payload.data() + session_part_tiles_offset(part.header, l, v));
     });

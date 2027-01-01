@@ -23,8 +23,18 @@
 //   8. A session has two slots, as its new prompt has little in common with
 //      the old one. What B sends fits what the store has, also after the old
 //      slot was evicted.
-//   9. The engine is stopped during a held import: it waits for the import and
-//      for a request of that session.
+//   9. An import evicts a session whose last part is still being sent: the
+//      import and another request don't wait for that. The eviction is reported
+//      after the part, and says whether the store has the whole session.
+//  10. s0's part is read, and the task that does it is held. Meanwhile B
+//      computes a request of s1, and evicts s1 for s2, although s0 is older.
+//      A request and an export of s0 wait. The part is the one A sent. Another
+//      time s0 ends meanwhile: its slot is free only after that, and a new
+//      session with its name computes what it did before. Then both slots are
+//      read: a request and an import wait for them. A part that can't be read
+//      is sent with the next one.
+//  11. The engine is stopped during a held import: it waits for the import and
+//      for a request of that session. The same while a part is read.
 //
 // Needs a device that keeps the KV cache in tiles: see
 // engine_session_parts_after_step_smoke.cpp for --tiles 1 and --tiles f16.
@@ -87,6 +97,9 @@ struct store {
     hpx::spinlock                                     lock;
     std::map<std::string, std::vector<session_part>> parts;
     std::vector<std::pair<std::string, bool>>         evicted;
+    hpx::shared_future<void>                          sending;  // parts take until then, and fail with it
+    int32_t                                           lost = 0;
+    int32_t                                           started = 0;  // parts that were given to the sink
 
     // copies of a session's parts
     std::vector<session_part> of(const std::string & session) {
@@ -128,7 +141,7 @@ struct gates {
 };
 
 engine_options options(llama_context * ctx, const llama_vocab * vocab, std::vector<waiting_request> * waiting,
-                       store & to, gates & gate) {
+                       store & to, gates & gate, gates & reads) {
     engine_options opts;
     opts.lib.ctx                    = ctx;
     opts.lib.vocab                  = vocab;
@@ -138,13 +151,25 @@ engine_options options(llama_context * ctx, const llama_vocab * vocab, std::vect
     opts.lib.initial_idle_slots     = 2;
     opts.lib.keep_alive             = true;
     opts.lib.part_sink              = [&to](session_part part) {
+        hpx::shared_future<void> sending;
+        {
+            std::lock_guard<hpx::spinlock> l(to.lock);
+            sending = to.sending;
+            ++to.started;
+        }
+        if (sending.valid()) sending.wait();
         std::lock_guard<hpx::spinlock> l(to.lock);
+        if (sending.valid() && sending.has_exception()) {
+            ++to.lost;
+            return hpx::make_exceptional_future<void>(std::runtime_error("the part got lost"));
+        }
         std::vector<session_part> &    parts = to.parts[part.header.session_id];
         // the part replaces what the session had from its beginning on
         const uint32_t from = part.header.from;
         tokens_t       had;
         for (const session_part & p : parts) had = concat(had, session_part_tokens(p));
         if (from > had.size() || session_tokens_hash(had.data(), from) != part.header.prefix_hash) {
+            ++to.lost;
             return hpx::make_exceptional_future<void>(std::runtime_error("the part doesn't fit"));
         }
         while (!parts.empty() && parts.back().header.from >= from) parts.pop_back();
@@ -160,6 +185,7 @@ engine_options options(llama_context * ctx, const llama_vocab * vocab, std::vect
     opts.gate_test.cancel_after        = -1;
     opts.gate_test.max_decode_iters    = 0;
     opts.gate_test.before_import_write = [&gate] { gate.wait(); };
+    opts.gate_test.before_part_read    = [&reads] { reads.wait(); };
     return opts;
 }
 
@@ -187,12 +213,14 @@ struct test {
     store &                         stored;
     store &                         sent;
     gates &                         gate;
+    gates &                         reads;
     const std::vector<tokens_t> &   prompts;
     const tokens_t &                more;
     std::vector<tokens_t>           next;    // what continues each session
     std::vector<tokens_t>           reply;   // and A's reply to it
     std::vector<session_part>       first[4];
-    int32_t                         rid = 1;
+    int32_t                         rid      = 1;
+    int32_t                         not_read = 0;
 
     static std::string name(size_t s) { return "s" + std::to_string(s); }
 
@@ -395,6 +423,118 @@ struct test {
         sent_to(next[0]);
     }
 
+    // Whether the part arrives in the end or gets lost
+    void evicts_while_sending(bool arrives) {
+        for (const char * s : {"s0", "s1", "s2", "s3"}) end_in_b(s);
+        hpx::promise<void> done;
+        const auto sending = [&](hpx::shared_future<void> f) {
+            std::lock_guard<hpx::spinlock> l(sent.lock);
+            sent.sending = std::move(f);
+        };
+        const size_t before  = sent.evictions();
+        const auto   started = [&] {
+            std::lock_guard<hpx::spinlock> l(sent.lock);
+            return sent.started;
+        };
+        sending(done.get_future().share());
+        const int32_t parts_before = started();
+        ask(b, prompts[0], "s0");
+        // it isn't read any more
+        check(wait_until([&] { return started() > parts_before; }), "no part after the step");
+        ask(b, prompts[1], "s1");  // now s0 is the older one
+        hpx::future<void> import = b.import_parts("s2", parts(2));
+        const bool imported = wait_until([&] { return import.is_ready(); });
+        const bool early    = sent.evictions() != before;
+        if (arrives) {
+            done.set_value();
+        } else {
+            done.set_exception(std::make_exception_ptr(std::runtime_error("no network")));
+        }
+        check(imported, "an import waits for the evicted session's part");
+        import.get();
+        check(!early, "an eviction was reported before its part was sent");
+        check(wait_until([&] { return sent.evictions() > before; }), "no eviction was reported");
+        sending({});
+        {
+            std::lock_guard<hpx::spinlock> l(sent.lock);
+            check(sent.evicted.back() == std::make_pair(std::string("s0"), arrives),
+                  arrives ? "the store lacks a part of the evicted session" : "a lost part was not reported");
+        }
+        continues(2);
+    }
+
+    void steps_go_on_while_reading() {
+        for (const char * s : {"s0", "s1", "s2", "s3"}) end_in_b(s);
+        hpx::promise<void> go;
+        reads.add(go.get_future().share());
+        const size_t before = sent.evictions();
+        ask(b, prompts[0], "s0");
+        check(wait_until([&] { return reads.taken(); }), "no part is read beside the steps");
+        ask(b, prompts[1], "s1");
+        ask(b, prompts[2], "s2");
+        check(wait_until([&] { return sent.evictions() > before; }), "no eviction was reported");
+        hpx::future<request_result> request  = start(b, next[0], "s0");
+        hpx::future<session_part>   exported = b.export_range("s0", 0, first[0].back().header.to);
+        ask(b, next[2], "s2");
+        check(!request.is_ready() && !exported.is_ready(), "a request or an operation didn't wait for the reading");
+        {
+            std::lock_guard<hpx::spinlock> l(sent.lock);
+            check(sent.evicted.back().first == "s1", "the session that is read was evicted");
+        }
+        check(sent.of("s0").empty(), "the part was not held");
+        go.set_value();
+        check(exported.get().payload == first[0].front().payload, "the export is not the session's");
+        check(request.get().generated_tokens == reply[0], "s0 goes on differently after it was read");
+        check(wait_until([&] { return !sent.of("s0").empty(); }), "the part did not arrive");
+        check(sent.of("s0").front().payload == first[0].front().payload, "the part is not the one of A");
+    }
+
+    void session_ends_while_reading() {
+        for (const char * s : {"s0", "s1", "s2", "s3"}) end_in_b(s);
+        hpx::promise<void> go;
+        reads.add(go.get_future().share());
+        ask(b, prompts[0], "s0");
+        check(wait_until([&] { return reads.taken(); }), "no part is read beside the steps");
+        hpx::future<void> ended = b.end_session("s0");
+        ask(b, prompts[1], "s1");
+        ask(b, next[0], "s0");  // in the slot of s1, the only other one
+        check(!ended.is_ready(), "the end didn't wait for the session's part");
+        go.set_value();
+        ended.get();
+        // both slots can be used again
+        ask(b, prompts[2], "s2");
+        ask(b, prompts[3], "s3");
+    }
+
+    void all_slots_are_read() {
+        for (const char * s : {"s0", "s1", "s2", "s3"}) end_in_b(s);
+        hpx::promise<void>             go;
+        const hpx::shared_future<void> going = go.get_future().share();
+        reads.add(going);
+        reads.add(going);
+        ask(b, prompts[0], "s0");
+        ask(b, prompts[1], "s1");
+        hpx::future<void>           import  = b.import_parts("s2", parts(2));
+        hpx::future<request_result> request = start(b, prompts[3], "s3");
+        hpx::execution_base::this_thread::sleep_for(std::chrono::milliseconds(200));
+        check(!import.is_ready() && !request.is_ready(), "a slot that is read was given away");
+        go.set_value();
+        import.get();
+        check(request.get().status == request_status::completed, "the request that waited did not complete");
+        continues(2);
+    }
+
+    void reading_fails() {
+        for (const char * s : {"s0", "s1", "s2", "s3"}) end_in_b(s);
+        reads.add(hpx::make_exceptional_future<void>(std::runtime_error("no reading today")).share());
+        ask(b, prompts[0], "s0");
+        ++not_read;
+        check(wait_until([&] { return reads.taken(); }), "no part is read beside the steps");
+        check(ask(b, next[0], "s0") == reply[0], "s0 goes on differently after it could not be read");
+        check(wait_until([&] { return !sent.of("s0").empty(); }), "the next part did not arrive");
+        check(sent.of("s0").front().header.from == 0, "the next part lacks the one that could not be read");
+    }
+
     // B has stopped when this returns
     void stops(hpx::future<void> & run) {
         hpx::promise<void> go;
@@ -403,10 +543,18 @@ struct test {
         hpx::future<void>           held    = b.import_parts("s0", parts(0));
         hpx::future<request_result> request = start(b, next[0], "s0");
         check(wait_until([&] { return gate.taken(); }), "the import didn't get to writing");
+        hpx::promise<void> read;
+        end_in_b("s1");
+        reads.add(read.get_future().share());
+        ask(b, prompts[1], "s1");
+        check(wait_until([&] { return reads.taken(); }), "no part is read beside the steps");
         b.request_shutdown();
         hpx::execution_base::this_thread::sleep_for(std::chrono::milliseconds(100));
         check(!run.is_ready(), "the engine didn't wait for the import");
         go.set_value();
+        hpx::execution_base::this_thread::sleep_for(std::chrono::milliseconds(100));
+        check(!run.is_ready(), "the engine didn't wait for the part that is read");
+        read.set_value();
         run.get();
         held.get();
         check(request.get().generated_tokens == reply[0], "the request that waited goes on differently");
@@ -481,10 +629,10 @@ int main(int argc, char ** argv) {
 
     std::vector<waiting_request> empty_a, empty_b;
     store stored, sent;
-    gates none, gate;
+    gates none, gate, reads;
     try {
-        engine a(options(ctx_a, vocab, &empty_a, stored, none));
-        engine b(options(ctx_b, vocab, &empty_b, sent, gate));
+        engine a(options(ctx_a, vocab, &empty_a, stored, none, none));
+        engine b(options(ctx_b, vocab, &empty_b, sent, gate, reads));
         check(b.kv_layout() && b.kv_layout()->tile != 0, "the KV cache isn't in tiles");
 
         hpx::future<void> run_a = hpx::async([&] { a.run(); });
@@ -502,7 +650,7 @@ int main(int argc, char ** argv) {
         const stop_engine stop_a{a, run_a};
         const stop_engine stop_b{b, run_b};
 
-        test t{a, b, stored, sent, gate, prompts, more, {}, {}, {}, 1};
+        test t{a, b, stored, sent, gate, reads, prompts, more, {}, {}, {}, 1, 0};
         const auto run = [](const char * what, const std::function<void()> & f) {
             f();
             std::fprintf(stdout, "%s: ok\n", what);
@@ -517,15 +665,21 @@ int main(int argc, char ** argv) {
         run("the same tokens", [&] { t.same_tokens(); });
         run("only what is new is sent", [&] { t.sends_what_is_new(); });
         run("a session with two slots", [&] { t.two_slots(); });
+        run("an eviction while a part is sent", [&] { t.evicts_while_sending(true); });
+        run("an eviction while a part gets lost", [&] { t.evicts_while_sending(false); });
+        run("steps go on while a part is read", [&] { t.steps_go_on_while_reading(); });
+        run("a session that ends while it is read", [&] { t.session_ends_while_reading(); });
+        run("all slots are read", [&] { t.all_slots_are_read(); });
+        run("a part that can't be read", [&] { t.reading_fails(); });
         run("an engine that stops", [&] { t.stops(run_b); });
 
         const engine_result & r = b.result();
         check(r.resident_saves_as_tiles_count == 0, "an evicted session was read back");
-        check(r.session_imports_beside_steps_count == 13,
+        check(r.session_imports_beside_steps_count == 16,
               "imports beside the steps: " + std::to_string(r.session_imports_beside_steps_count));
         check(r.session_reuse_admitted_count >= 7,
               "sessions reused: " + std::to_string(r.session_reuse_admitted_count));
-        check(r.session_parts_send_failed_count == 0, "parts were lost");
+        check(sent.lost > 0 && r.session_parts_send_failed_count == sent.lost + t.not_read, "parts were lost");
         check(r.residual_kv_ok, "residual KV after teardown");
     } catch (const std::exception & e) {
         return fail(e.what());

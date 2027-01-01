@@ -281,8 +281,12 @@ struct engine_options {
         // until end_session. part_sink has to refuse a part whose
         // prefix_hash isn't that of the tokens it has up to `from`, for
         // example because it dropped the session, or because another
-        // engine went on with it. Only the copy out of the KV cache runs on
-        // the engine task; the part is built on another HPX task and
+        // engine went on with it. If the KV cache is in tiles and
+        // keep_alive is set, another HPX task copies the part out of the
+        // cache while the requests of other sessions go on. Until that is
+        // done, the session isn't evicted, and its own requests and
+        // operations wait, except for end_session. Otherwise the copy runs
+        // on the engine task. The part is built on another HPX task and
         // handed to part_sink there. The parts of one session go to
         // part_sink in order: the next one only after the future returned
         // for the previous one is ready. If that future holds an
@@ -362,6 +366,9 @@ struct engine_options {
         // beside the engine's steps, before it writes; may suspend, or
         // throw to let the import fail.
         std::function<void()> before_import_write;
+        // The same for the task that reads a part for part_sink beside the
+        // engine's steps, before it reads
+        std::function<void()> before_part_read;
     } gate_test;
 };
 
@@ -940,6 +947,7 @@ private:
         shutdown     = 3,
         session_op   = 4,
         import_done  = 5,
+        read_done    = 6,
     };
     // One session export or import call.
     // What the engine task hands over for export_range: the state of the
@@ -954,6 +962,7 @@ private:
         uint32_t                 n_head_kv = 0;
         uint64_t                 model_id  = 0;
         int64_t                  engine_us = 0;
+        int32_t                  seq_id    = -1;
     };
     static session_part build_part(range_state r);
     enum class session_op_kind : uint8_t {
@@ -1038,13 +1047,24 @@ private:
     };
     // The session that op is for
     static const std::string & session_of(const session_op_msg & op);
-    // Whether an import of the session runs, or an operation of it waits
-    bool is_importing(const std::string & session_id) const;
-    // Whether op can run only once a running import is done: one of its own
-    // session, or any if op needs a slot and all are taken
+    // Whether an import of the session runs, or its cells are being read, or
+    // an operation of it waits
+    bool is_copying(const std::string & session_id) const;
+    // Whether op can run only once a running import or read is done: one of
+    // its own session, or any if op needs a slot and all are taken
     bool must_wait(const session_op_msg & op) const;
-    // Takes the requests whose sessions are being imported out of the queue
-    std::deque<waiting_request> take_requests_of_imports();
+    // Takes the requests whose sessions are being copied out of the queue
+    std::deque<waiting_request> take_requests_of_copies();
+    // A session whose cells another task reads while the engine goes on. Its
+    // slot keeps them until the engine was sent a read_done with the seq_id.
+    struct running_read {
+        std::string session_id;
+        int32_t     seq_id = -1;
+        bool        ended  = false;  // by end_session: then the slot is free
+    };
+    bool is_read(int32_t seq_id) const;
+    // The slots that were read can be used again. True if there were any.
+    bool finish_reads();
     void start_import(session_op_msg & op, llama_memory_t mem);
     // Makes the sessions of the imports that were written resident. True if
     // there were any: a request that waits for a slot may get one now.
@@ -1090,7 +1110,8 @@ private:
         ::cancel_token             token   = {};   // valid iff k == cancel_token
         std::optional<session_op_msg> session;     // valid iff k == session_op
         std::optional<import_result>  imported;    // valid iff k == import_done
-        int32_t                    rid     = -1;   // valid iff k == cancel_rid
+        // the request if k == cancel_rid, the slot if k == read_done
+        int32_t                    rid     = -1;
         inbox_msg_kind             k       = inbox_msg_kind::shutdown;
     };
 
@@ -1113,12 +1134,16 @@ private:
 
     // Run every staged export/import, in arrival order. Called between
     // iterations, before admission, so an import is visible to a request
-    // submitted after it. Engine-task-only. Returns finish_imports'
-    // result, which comes first.
+    // submitted after it. Engine-task-only. True if an import or a read
+    // beside the steps is done; these come first.
     bool apply_session_ops(llama_memory_t mem);
     void fail_session_op(session_op_msg & op, std::exception_ptr err);
     session_snapshot export_resident(const std::string & session_id);
     void import_resident(session_snapshot snapshot, llama_memory_t mem);
+    // The checks of export_range, and a range_state without the cells
+    range_state range_of_resident(const std::string & session_id,
+                                  uint32_t from, uint32_t to,
+                                  llama_memory_t mem);
     range_state export_range_resident(const std::string & session_id,
                                       uint32_t from, uint32_t to,
                                       llama_memory_t mem);
@@ -1264,8 +1289,12 @@ private:
     std::map<uint64_t, running_import>              running_imports_;
     std::deque<import_result>                       staged_import_results_;
     std::deque<session_op_msg>                      waiting_session_ops_;
+    // the same for the slots whose cells are being read
+    std::vector<running_read>                       running_reads_;
+    std::vector<int32_t>                            staged_reads_done_;
     uint64_t                                        next_import_ = 0;
     std::function<void()>                           before_import_write_;
+    std::function<void()>                           before_part_read_;
 
     // Set when run() ends; session operations sent later fail at once.
     // session_ops_mtx_ makes sending one and setting stopped_ exclusive,
@@ -1295,6 +1324,9 @@ private:
     // Export what the completed request of `seq` added to its resident
     // session, and send it to part_sink_. Engine-task-only.
     void export_after_step(const seq_state & seq, llama_memory_t mem);
+    // On the task that sends the part: copies the cells of r, and tells the
+    // engine when that is done
+    void read_beside_steps(range_state & r, size_t stream);
     // Wait until every part has been sent; at the end of run().
     void wait_for_parts();
     // Empty, with the reason in kv_cache_problem_, for a cache that parts
