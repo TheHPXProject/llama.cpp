@@ -46,6 +46,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -137,15 +138,20 @@ namespace ggml_tensix {
 
     // The chip's memory for one thread at a time. One may copy tiles of the KV
     // cache while another replays, and at exit the queue is given back while
-    // another thread may still be copying a tensor. The queue goes first: a
-    // step has many small writes, and would otherwise wait for a piece of the
-    // copy each time.
+    // another thread may still be copying a tensor. The queue's commands go
+    // first: a step has many small writes, and would otherwise wait for a piece
+    // of the copy each time. All others take turns in the order in which they
+    // came, also the queue when it only looks how far the chip is: it does that
+    // all the time while it waits.
     class one_at_a_time final : public tt::tt_metal::replay::DeviceMemory
     {
     public:
-        explicit one_at_a_time(tt::tt_metal::replay::DeviceMemory& memory)
+        // time_limit: for how long nobody may get a turn
+        explicit one_at_a_time(tt::tt_metal::replay::DeviceMemory& memory,
+            std::chrono::milliseconds const time_limit = std::chrono::seconds(10))
           : memory_(memory)
           , for_queue_(*this)
+          , time_limit_(time_limit)
         {
         }
 
@@ -155,7 +161,7 @@ namespace ggml_tensix {
         }
         void read(std::uint32_t x, std::uint32_t y, std::uint64_t address, void* dst, std::size_t size) override
         {
-            read(x, y, address, dst, size, false);
+            read_pieces(x, y, address, dst, size);
         }
         void fence() override
         {
@@ -181,9 +187,9 @@ namespace ggml_tensix {
         // then either.
         void stop_writes()
         {
-            // before the lock, for that case
+            // before waiting, for that case
             stopped_.store(true, std::memory_order_relaxed);
-            auto const l = lock();
+            turn const t(*this, true);
         }
 
     private:
@@ -206,7 +212,7 @@ namespace ggml_tensix {
                 space_.reads(x, y, address);
                 end_wait_on_error([&] {
                     optional_zone const part(parts_.read(x, y, address));
-                    all_.read(x, y, address, dst, size, true);
+                    all_.read_pieces(x, y, address, dst, size);
                 });
             }
             void fence() override
@@ -254,7 +260,7 @@ namespace ggml_tensix {
             bool const of_queue)
         {
             in_pieces(size, of_queue, [&](std::size_t const at, std::size_t const n) {
-                // the lock orders the pieces, so this needs no order of its own
+                // the turns order the pieces, so this needs no order of its own
                 if (of_queue || !stopped_.load(std::memory_order_relaxed))
                 {
                     memory_.write(x, y, address + at, static_cast<char const*>(src) + at, n);
@@ -266,13 +272,12 @@ namespace ggml_tensix {
         }
         void fence(bool const of_queue)
         {
-            auto const l = lock(of_queue);
+            turn const t(*this, of_queue);
             memory_.fence();
         }
-        void read(std::uint32_t x, std::uint32_t y, std::uint64_t address, void* dst, std::size_t size,
-            bool const of_queue)
+        void read_pieces(std::uint32_t x, std::uint32_t y, std::uint64_t address, void* dst, std::size_t size)
         {
-            in_pieces(size, of_queue, [&](std::size_t const at, std::size_t const n) {
+            in_pieces(size, false, [&](std::size_t const at, std::size_t const n) {
                 memory_.read(x, y, address + at, static_cast<char*>(dst) + at, n);
             });
         }
@@ -280,56 +285,124 @@ namespace ggml_tensix {
         // Giving the queue back must not have to wait for all of a tensor: a
         // node reads about 12 MB/s
         template <typename F>
-        void in_pieces(std::size_t const size, bool const of_queue, F&& f)
+        void in_pieces(std::size_t const size, bool const first, F&& f)
         {
             constexpr std::size_t most = std::size_t(1) << 20;
             for (std::size_t at = 0; at < size; at += most)
             {
-                auto const l = lock(of_queue);
+                turn const t(*this, first);
                 f(at, std::min(most, size - at));
             }
         }
 
-        // Not without a limit: exit() may have been called by a signal handler
-        // that interrupted the holder
-        std::unique_lock<mutex> lock(bool const of_queue = false)
+        // A place in one of the lines, given up if an exception ends the wait
+        class in_line
         {
-            // only a hint for the others, so without an order
-            struct waiting
+        public:
+            in_line(one_at_a_time& all, std::deque<std::uint64_t>& line)
+              : all_(all)
+              , line_(line)
             {
-                explicit waiting(std::atomic<int>* count)
-                  : count_(count)
-                {
-                    if (count_ != nullptr)
-                        count_->fetch_add(1, std::memory_order_relaxed);
-                }
-                ~waiting()
-                {
-                    if (count_ != nullptr)
-                        count_->fetch_sub(1, std::memory_order_relaxed);
-                }
-                waiting(waiting const&) = delete;
-                waiting& operator=(waiting const&) = delete;
-
-                std::atomic<int>* count_;
-            };
-            waiting const w(of_queue ? &queue_waits_ : nullptr);
-
-            std::unique_lock<mutex> l(mutex_, std::defer_lock);
-            auto const start = std::chrono::steady_clock::now();
-            while ((!of_queue && queue_waits_.load(std::memory_order_relaxed) != 0) || !l.try_lock())
-            {
-                if (std::chrono::steady_clock::now() - start > std::chrono::seconds(10))
-                    throw std::runtime_error("another thread uses the chip's memory");
-                memory_.yield();
             }
-            return l;
-        }
+            ~in_line()
+            {
+                // not without a limit, for the reason given in turn
+                for (int i = 0; place_ != 0 && i != 1000000; ++i)
+                {
+                    std::unique_lock<mutex> const l(all_.mutex_, std::try_to_lock);
+                    if (l.owns_lock())
+                    {
+                        std::erase(line_, place_);
+                        place_ = 0;
+                    }
+                }
+            }
+            in_line(in_line const&) = delete;
+            in_line& operator=(in_line const&) = delete;
+
+            // Gets in line with the first call that gets the lock
+            bool take(bool const first)
+            {
+                std::unique_lock<mutex> const l(all_.mutex_, std::try_to_lock);
+                if (!l.owns_lock())
+                    return false;
+                if (place_ == 0)
+                {
+                    line_.push_back(all_.last_place_ + 1);
+                    place_ = ++all_.last_place_;
+                }
+                // At the end of the process a thread in front may never run
+                // again, and nothing but the queue writes any more
+                bool const ending = all_.stopped_.load(std::memory_order_relaxed);
+                if (all_.taken_ ||
+                    (!ending && (line_.front() != place_ || (!first && !all_.first_line_.empty()))))
+                    return false;
+
+                std::erase(line_, place_);    // it may not be the first one
+                place_ = 0;
+                all_.taken_ = true;
+                all_.turns_.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+
+        private:
+            one_at_a_time& all_;
+            std::deque<std::uint64_t>& line_;
+            std::uint64_t place_ = 0;
+        };
+
+        // While this exists, no other thread uses the chip. With first, before
+        // all that wait without it.
+        class turn
+        {
+        public:
+            // Not without a limit: exit() may have been called by a signal
+            // handler that interrupted the thread whose turn it is. Others
+            // getting their turns is no reason to give up.
+            turn(one_at_a_time& all, bool const first)
+              : all_(all)
+            {
+                in_line me(all, first ? all.first_line_ : all.line_);
+                auto start = std::chrono::steady_clock::now();
+                std::uint64_t turns = all_.turns_.load(std::memory_order_relaxed);
+                while (!me.take(first))
+                {
+                    auto const now = std::chrono::steady_clock::now();
+                    if (std::uint64_t const t = all_.turns_.load(std::memory_order_relaxed); t != turns)
+                    {
+                        turns = t;
+                        start = now;
+                    }
+                    else if (now - start > all_.time_limit_)
+                    {
+                        throw std::runtime_error("another thread uses the chip's memory");
+                    }
+                    all_.memory_.yield();
+                }
+            }
+            ~turn()
+            {
+                std::lock_guard<mutex> const l(all_.mutex_);
+                all_.taken_ = false;
+            }
+            turn(turn const&) = delete;
+            turn& operator=(turn const&) = delete;
+
+        private:
+            one_at_a_time& all_;
+        };
 
         tt::tt_metal::replay::DeviceMemory& memory_;
         queue_memory for_queue_;
+        std::chrono::milliseconds time_limit_;
+
+        // who waits, in this order; the lock is only for these
         mutex mutex_;
-        std::atomic<int> queue_waits_{0};
+        std::deque<std::uint64_t> first_line_, line_;
+        std::uint64_t last_place_ = 0;
+        bool taken_ = false;
+        std::atomic<std::uint64_t> turns_{0};    // how many there were
+
         std::atomic<bool> stopped_{false};
     };
 

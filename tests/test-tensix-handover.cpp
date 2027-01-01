@@ -171,6 +171,179 @@ static void test_two_threads(replay::CommandQueueSettings const & cq) {
     check(same, "the tiles are there");
 }
 
+// A chip that takes some time for each piece, and counts them
+class slow_chip final : public replay::DeviceMemory {
+  public:
+    explicit slow_chip(std::chrono::microseconds time) : time_(time) {}
+
+    std::atomic<int> pieces{ 0 };
+
+    void write(uint32_t, uint32_t, uint64_t, void const *, size_t) override { work(); }
+
+    void read(uint32_t, uint32_t, uint64_t, void * dst, size_t size) override {
+        std::memset(dst, 0, size);
+        work();
+    }
+
+    void fence() override {}
+
+    void yield() override { std::this_thread::yield(); }
+
+  private:
+    void work() {
+        std::this_thread::sleep_for(time_);
+        ++pieces;
+    }
+
+    std::chrono::microseconds time_;
+};
+
+// How many pieces of a thread that copies all the time go before one of another
+// thread, at most
+template <typename Copy, typename Other> static int most_before(slow_chip & chip, Copy && copy, Other && other) {
+    std::atomic<bool> copying{ true };
+    std::thread       t([&] {
+        while (copying.load()) {
+            copy();
+        }
+    });
+    while (chip.pieces.load() < 10) {
+        std::this_thread::yield();
+    }
+    int most = 0;
+    for (int i = 0; i != 50; ++i) {
+        int const before = chip.pieces.load();
+        other();
+        most = std::max(most, chip.pieces.load() - before - 1);
+    }
+    copying.store(false);
+    t.join();
+    return most;
+}
+
+// A thread that copies a conversation doesn't hold up the model's steps, and
+// waiting for the chip doesn't hold up the copy
+static void test_turns(replay::CommandQueueSettings const & cq) {
+    slow_chip                  chip(std::chrono::microseconds(200));
+    ggml_tensix::one_at_a_time memory(chip);
+    auto &                     queue  = memory.for_queue(cq);
+    std::uint64_t const        tensor = std::uint64_t(1) << 40;
+    std::vector<char>          tiles(20 << 20);    // 20 pieces
+    std::uint32_t              word = 0;
+
+    auto const copy       = [&] { memory.write(0, 0, tensor, tiles.data(), tiles.size()); };
+    auto const write_word = [&] { memory.write(0, 0, tensor, &word, sizeof(word)); };
+    auto const command    = [&] { queue.write(cq.dram_noc_x, cq.dram_noc_y, cq.dram_base, &word, sizeof(word)); };
+    auto const look       = [&] { queue.read(cq.dram_noc_x, cq.dram_noc_y, cq.dram_base, &word, sizeof(word)); };
+
+    // the piece being written, and one that starts before the other is in line
+    int const few = 3;
+    check(most_before(chip, copy, write_word) <= few, "a small write doesn't wait for all of a copy");
+    check(most_before(chip, copy, command) <= few, "a command doesn't wait for all of a copy");
+    check(most_before(chip, copy, look) <= few, "looking at the queue doesn't wait for all of a copy");
+    check(most_before(chip, look, write_word) <= few, "a write doesn't wait until the queue is done waiting");
+}
+
+// Waiting for longer than the limit is no error while others get their turns
+static void test_many_wait() {
+    slow_chip                  chip(std::chrono::milliseconds(10));
+    ggml_tensix::one_at_a_time memory(chip, std::chrono::milliseconds(60));
+    std::atomic<int>           refused{ 0 };
+    std::vector<std::thread>   threads;
+    for (int i = 0; i != 16; ++i) {
+        threads.emplace_back([&] {
+            std::uint32_t const word = 0;
+            try {
+                for (int k = 0; k != 3; ++k) {
+                    memory.write(0, 0, 0, &word, sizeof(word));
+                }
+            } catch (std::exception const &) {
+                ++refused;
+            }
+        });
+    }
+    for (auto & t : threads) {
+        t.join();
+    }
+    check(refused == 0 && chip.pieces == 48, "a long line is no error");
+}
+
+// A chip where one thread stops in the middle of a write, and another one while
+// it waits, until they may go on
+class stopping_chip final : public replay::DeviceMemory {
+  public:
+    std::atomic<std::uint64_t> stop_at{ ~std::uint64_t(0) };    // address of the write
+    std::atomic<bool>          writing{ false }, waiting{ false }, go_on_writing{ false }, go_on_waiting{ false };
+
+    void write(uint32_t, uint32_t, uint64_t address, void const *, size_t) override {
+        if (address == stop_at.load()) {
+            stop(writing, go_on_writing);
+        }
+    }
+
+    void read(uint32_t, uint32_t, uint64_t, void * dst, size_t size) override { std::memset(dst, 0, size); }
+
+    void fence() override {}
+
+    void yield() override {
+        if (stops_waiting) {
+            stop(waiting, go_on_waiting);
+        }
+        std::this_thread::yield();
+    }
+
+    static thread_local bool stops_waiting;
+
+  private:
+    static void stop(std::atomic<bool> & stopped, std::atomic<bool> const & go_on) {
+        stopped.store(true);
+        while (!go_on.load()) {
+            std::this_thread::yield();
+        }
+    }
+};
+
+thread_local bool stopping_chip::stops_waiting = false;
+
+// At the end of the process a thread may be in line that never runs again. The
+// queue has to be given back nevertheless.
+static void test_dead_waiter(replay::CommandQueueSettings const & cq, bool of_queue, char const * what) {
+    stopping_chip              chip;
+    ggml_tensix::one_at_a_time memory(chip, std::chrono::seconds(1));
+    auto &                     queue = memory.for_queue(cq);
+    std::uint32_t const        word  = 0;
+    std::uint64_t const        tensor = std::uint64_t(1) << 40;
+    chip.stop_at.store(tensor);
+
+    std::thread writing([&] { memory.write(0, 0, tensor, &word, sizeof(word)); });
+    while (!chip.writing.load()) {
+        std::this_thread::yield();
+    }
+    std::thread dead([&] {
+        stopping_chip::stops_waiting = true;
+        if (of_queue) {
+            queue.write(0, 0, 0, &word, sizeof(word));
+        } else {
+            memory.write(0, 0, 0, &word, sizeof(word));
+        }
+    });
+    while (!chip.waiting.load()) {
+        std::this_thread::yield();
+    }
+    chip.go_on_writing.store(true);
+
+    check(!throws([&] {
+        memory.stop_writes();
+        std::uint32_t there = 1;
+        queue.write(0, 0, 0, &word, sizeof(word));
+        queue.read(0, 0, 0, &there, sizeof(there));
+    }),
+          what);
+    chip.go_on_waiting.store(true);
+    writing.join();
+    dead.join();
+}
+
 // A chip whose prefetcher takes one entry of the fetch queue each time somebody
 // waits, and runs it at once: only markers are queued here
 class running_chip final : public replay::DeviceMemory {
@@ -283,6 +456,10 @@ int main() {
     check(!same_state(host, later), "the two states differ");
 
     test_two_threads(host.cq);
+    test_turns(host.cq);
+    test_many_wait();
+    test_dead_waiter(host.cq, false, "a copy that waits for ever doesn't stop the queue at the end");
+    test_dead_waiter(host.cq, true, "nor does a command that waits for ever");
 
     check(option("handover=a,handover-out=b", "handover") == "a" &&
               option("handover=a,handover-out=b", "handover-out") == "b" &&
