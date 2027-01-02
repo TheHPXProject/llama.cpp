@@ -502,6 +502,26 @@ namespace ggml_tensix {
                 }
                 return {};
             }
+            bool weight_place(ggml_tensor const* t, ggml_backend_tensix_place& place) const override
+            {
+                auto const& banks = device_.dram_banks;
+                tiles_size const tiles = weight_tiles_size(t);
+                if (tiles.all == 0 ||
+                    std::ranges::any_of(banks, [&](auto const& b) { return b.offset != banks.front().offset; }))
+                    return false;
+                // as transfer()
+                auto const address = [&](std::uint64_t a) {
+                    return std::uint64_t(std::int64_t(a) + banks.front().offset);
+                };
+                place = {};
+                place.first_page = address(bank_address_of_root(t));
+                place.page_size = tiles.page;
+                place.n_pages = tiles.all / tiles.page;
+                place.free_begin = address(range_.address);
+                place.free_end = address(range_.address + total_ / banks_);
+                place.n_banks = std::uint32_t(banks_);
+                return true;
+            }
             void read_weight_tiles(ggml_tensor const* t, std::size_t offset, std::size_t size, void* to) const override
             {
                 const_cast<replay_engine*>(this)->transfer_weight(

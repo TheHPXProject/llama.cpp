@@ -120,6 +120,11 @@ namespace ggml_tensix {
         {
             return {};
         }
+        // Whether it has any, and where they are, see ggml-tensix.h
+        virtual bool weight_place(ggml_tensor const*, ggml_backend_tensix_place&) const
+        {
+            return false;
+        }
         virtual void read_weight_tiles(ggml_tensor const*, std::size_t, std::size_t, void*) const
         {
             throw std::runtime_error("this engine keeps no tiles");
