@@ -185,14 +185,32 @@ namespace ggml_tensix {
         // Otherwise returns false and keeps a place in line, in front of all
         // others, so the caller has to come back soon. (It has no place if
         // another thread was just looking at the line.) Nothing here suspends
-        // an HPX thread, and Tracy gets no zones. One thread at a time, and nobody else may
-        // use the queue's memory meanwhile.
+        // an HPX thread, and Tracy gets no zones. One thread at a time, and
+        // nobody else may use the queue's memory meanwhile.
+        // Throws, and gives up the place, if nothing has moved on for the time
+        // limit since the first of the calls that returned false.
         template <typename F>
         bool try_turn(F&& f)
         {
             if (!trying_.take(true))
+            {
+                std::uint64_t const turns = turns_.load(std::memory_order_relaxed);
+                auto const now = std::chrono::steady_clock::now();
+                if (!stalled_since_ || turns != turns_then_)
+                {
+                    stalled_since_ = now;
+                    turns_then_ = turns;
+                }
+                else if (now - *stalled_since_ > time_limit_)
+                {
+                    stalled_since_.reset();
+                    trying_.give_up();
+                    throw std::runtime_error(stalled);
+                }
                 return false;
+            }
             turn const t(*this);
+            stalled_since_.reset();
             queue_memory::without_turns const own(for_queue_);
             f();
             return true;
@@ -350,6 +368,13 @@ namespace ggml_tensix {
             }
             ~in_line()
             {
+                give_up();
+            }
+            in_line(in_line const&) = delete;
+            in_line& operator=(in_line const&) = delete;
+
+            void give_up() noexcept
+            {
                 // not without a limit, for the reason given in turn
                 for (int i = 0; place_ != 0 && i != 1000000; ++i)
                 {
@@ -361,8 +386,6 @@ namespace ggml_tensix {
                     }
                 }
             }
-            in_line(in_line const&) = delete;
-            in_line& operator=(in_line const&) = delete;
 
             // Gets in line with the first call that gets the lock
             bool take(bool const first)
@@ -419,7 +442,7 @@ namespace ggml_tensix {
                     }
                     else if (now - start > all_.time_limit_)
                     {
-                        throw std::runtime_error("another thread uses the chip's memory");
+                        throw std::runtime_error(stalled);
                     }
                     all_.memory_.yield();
                 }
@@ -433,6 +456,7 @@ namespace ggml_tensix {
             {
                 std::lock_guard<mutex> const l(all_.mutex_);
                 all_.taken_ = false;
+                all_.turns_.fetch_add(1, std::memory_order_relaxed);
             }
             turn(turn const&) = delete;
             turn& operator=(turn const&) = delete;
@@ -450,11 +474,17 @@ namespace ggml_tensix {
         std::deque<std::uint64_t> first_line_, line_;
         std::uint64_t last_place_ = 0;
         bool taken_ = false;
-        std::atomic<std::uint64_t> turns_{0};    // how many there were
+        std::atomic<std::uint64_t> turns_{0};    // how many have begun and ended
 
         std::atomic<bool> stopped_{false};
 
-        in_line trying_{*this, first_line_};    // of try_turn()
+        static constexpr char const* stalled = "another thread uses the chip's memory";
+
+        // of try_turn(): its place, and since when it gets no turn while
+        // turns_ stays the same
+        in_line trying_{*this, first_line_};
+        std::optional<std::chrono::steady_clock::time_point> stalled_since_;
+        std::uint64_t turns_then_ = 0;
     };
 
     class handover_file
