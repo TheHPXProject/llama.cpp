@@ -140,6 +140,7 @@
 #include "program_zones.hpp"
 
 #include "bundle.hpp"
+#include "card_wait.hpp"
 #include "chip.hpp"
 #include "journal.hpp"    // tt_metal_replay
 #include "layout.hpp"
@@ -158,6 +159,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -714,6 +716,7 @@ namespace ggml_tensix {
                 zone const z("wait for the card");
                 doing const wait(work::waiting);
                 stopwatch const watch;
+                std::uint32_t looks = 0;    // of HPX's scheduling loop
                 use_queue([&] {
                     std::uint32_t const marker = cq_->record_marker(device_, workers_);
                     while (program_zones_->active() && !cq_->marker_reached(marker))
@@ -721,14 +724,40 @@ namespace ggml_tensix {
                         if (!program_zones_->show_some())
                             chip_->memory().yield();
                     }
+#if defined(GGML_TENSIX_HPX)
+                    if (calls_for_look_ != 0 && card_wait::possible())
+                    {
+                        looks = card_wait::until(*chip_, marker, calls_for_look_);
+                        return;
+                    }
+#endif
                     cq_->wait_for_marker(marker);
                 });
                 program_zones_->all_done();
                 chip_->note_state(cq_->state(), workers_);
                 pending_ = false;
                 if (log_times())
-                    GGML_LOG_DEBUG("ggml-tensix: engine waited %.3f ms\n", watch.ms());
+                    GGML_LOG_DEBUG("ggml-tensix: engine waited %.3f ms, %u looks\n", watch.ms(), looks);
             }
+
+#if defined(GGML_TENSIX_HPX)
+            // GGML_TENSIX_WAIT=poll or poll:N, see ggml-tensix.h. 0 without it.
+            // Read before the chip is opened: an error later would leave it
+            // with commands that nobody waits for
+            static std::uint32_t calls_for_look()
+            {
+                std::string const wait = env("GGML_TENSIX_WAIT");
+                if (wait.empty())
+                    return 0;
+                if (wait == "poll")
+                    return card_wait::default_calls;
+                std::uint32_t calls = 0;
+                char const* const end = wait.data() + wait.size();
+                if (wait.starts_with("poll:") && std::from_chars(wait.data() + 5, end, calls).ptr == end && calls != 0)
+                    return calls;
+                throw std::runtime_error("GGML_TENSIX_WAIT has to be poll or poll:N");
+            }
+#endif
 
             static constexpr char const* broken_message =
                 "ggml-tensix: writing to the command queue failed before, it can't be used any more";
@@ -2508,6 +2537,9 @@ namespace ggml_tensix {
             }
 
             bundle::contents bundle_;
+#if defined(GGML_TENSIX_HPX)
+            std::uint32_t const calls_for_look_ = calls_for_look();
+#endif
             chip* chip_ = nullptr;
             replay::DeviceSettings device_;
             replay::WorkerState workers_;

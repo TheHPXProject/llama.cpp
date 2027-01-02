@@ -52,6 +52,7 @@ if (GGML_TENSIX_REPLAY)
     target_sources(ggml-tensix PRIVATE
                    replay.cpp
                    bundle.hpp
+                   card_wait.hpp
                    chip.hpp
                    layout.hpp
                    parallel.cpp

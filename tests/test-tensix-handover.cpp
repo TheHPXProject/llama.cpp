@@ -305,6 +305,88 @@ class stopping_chip final : public replay::DeviceMemory {
 
 thread_local bool stopping_chip::stops_waiting = false;
 
+// A caller that mustn't wait comes back until it's possible. Once it is in line,
+// nobody else goes before it, however late it comes
+static void test_try(replay::CommandQueueSettings const & cq) {
+    stopping_chip              chip;
+    ggml_tensix::one_at_a_time memory(chip);
+    auto &                     queue  = memory.for_queue(cq);
+    std::uint32_t              word   = 0;
+    std::uint64_t const        tensor = std::uint64_t(1) << 40;
+    auto const look = [&] { return memory.try_turn([&] { queue.read(0, 0, 0, &word, sizeof(word)); }); };
+    check(look(), "a free chip can be used at once");
+
+    chip.stop_at.store(tensor);
+    std::thread writing([&] { memory.write(0, 0, tensor, &word, sizeof(word)); });
+    while (!chip.writing.load()) {
+        std::this_thread::yield();
+    }
+    // often enough to get in line, as each try can fail
+    bool refused = true;
+    for (int i = 0; i != 1000; ++i) {
+        refused = !look() && refused;
+    }
+    check(refused, "not while another thread uses it");
+    std::atomic<bool> started{ false }, written{ false };
+    std::thread       next([&] {
+        std::uint32_t const value = 0;
+        started.store(true);
+        queue.write(0, 0, 0, &value, sizeof(value));
+        written.store(true);
+    });
+    while (!started.load()) {
+        std::this_thread::yield();
+    }
+    chip.go_on_writing.store(true);
+    writing.join();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    check(!written.load(), "another thread waits for the one in line");
+    while (!look()) {
+        std::this_thread::yield();
+    }
+    next.join();
+    check(written.load(), "and goes on after it");
+}
+
+// A thread that stops while it uses the chip: the one that only tries doesn't
+// wait for ever either, and nobody waits for it afterwards
+static void test_try_stalled(replay::CommandQueueSettings const & cq) {
+    stopping_chip              chip;
+    ggml_tensix::one_at_a_time memory(chip, std::chrono::milliseconds(200));
+    auto &                     queue  = memory.for_queue(cq);
+    std::uint32_t              word   = 0;
+    std::uint64_t const        tensor = std::uint64_t(1) << 40;
+    auto const look = [&] { return memory.try_turn([&] { queue.read(0, 0, 0, &word, sizeof(word)); }); };
+
+    chip.stop_at.store(tensor);
+    std::thread writing([&] { memory.write(0, 0, tensor, &word, sizeof(word)); });
+    while (!chip.writing.load()) {
+        std::this_thread::yield();
+    }
+    auto const start   = std::chrono::steady_clock::now();
+    auto const passed  = [&] { return std::chrono::steady_clock::now() - start; };
+    bool       refused = true;
+    bool const gave_up = throws([&] {
+        while (passed() < std::chrono::seconds(20)) {
+            refused = !look() && refused;
+            std::this_thread::yield();
+        }
+    });
+    check(gave_up && refused && passed() >= std::chrono::milliseconds(200), "no turn for too long is an error");
+    check(!throws([&] { refused = !look(); }) && refused, "the next try has all of the time again");
+    check(throws([&] {
+        while (passed() < std::chrono::seconds(20)) {
+            look();
+            std::this_thread::yield();
+        }
+    }), "and ends the same way");
+
+    chip.go_on_writing.store(true);
+    writing.join();
+    check(!throws([&] { memory.write(0, 0, 0, &word, sizeof(word)); }), "others don't wait for the one that gave up");
+    check(look(), "which can use the chip again");
+}
+
 // At the end of the process a thread may be in line that never runs again. The
 // queue has to be given back nevertheless.
 static void test_dead_waiter(replay::CommandQueueSettings const & cq, bool of_queue, char const * what) {
@@ -458,6 +540,8 @@ int main() {
     test_two_threads(host.cq);
     test_turns(host.cq);
     test_many_wait();
+    test_try(host.cq);
+    test_try_stalled(host.cq);
     test_dead_waiter(host.cq, false, "a copy that waits for ever doesn't stop the queue at the end");
     test_dead_waiter(host.cq, true, "nor does a command that waits for ever");
 

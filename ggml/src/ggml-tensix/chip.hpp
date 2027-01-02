@@ -19,7 +19,7 @@
 //             as memory, the handover from the host's file (node_chip.cpp,
 //             the library ggml-tensix-node, built with GGML_TENSIX_NODE).
 //
-// A provider library exports ggml_tensix_open_chip_4 (open_chip_function).
+// A provider library exports ggml_tensix_open_chip_5 (open_chip_function).
 
 #pragma once
 
@@ -29,6 +29,8 @@
 #include "handover.hpp"
 
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -49,6 +51,13 @@ namespace ggml_tensix {
         // The queue itself, there. Everything has run that was queued before
         // the chip was opened. Valid while this object lives
         virtual tt::tt_metal::replay::CommandQueue& queue() = 0;
+
+        // Whether the queue has reached a marker, for a caller that must not
+        // wait, such as HPX's scheduling loop. No value if another thread uses
+        // the chip's memory: then this is the next one in line, and has to be
+        // called again soon, as others wait for it. One thread at a time, while
+        // nobody else uses the queue.
+        virtual std::optional<bool> look_for_marker(std::uint32_t marker) = 0;
 
         // The engine is about to put commands into the queue, called before
         // each time: the state noted
@@ -91,9 +100,9 @@ namespace ggml_tensix {
     // of its own.
     using open_chip_function = chip* (*) (bundle::target recorded_on, char const* options, char* error,
         std::size_t error_size);
-    inline constexpr char open_chip_name[] = "ggml_tensix_open_chip_4";
+    inline constexpr char open_chip_name[] = "ggml_tensix_open_chip_5";
 }    // namespace ggml_tensix
 
 // What a provider defines; the engine doesn't link it, it looks for the name
-extern "C" __attribute__((visibility("default"))) ggml_tensix::chip* ggml_tensix_open_chip_4(
+extern "C" __attribute__((visibility("default"))) ggml_tensix::chip* ggml_tensix_open_chip_5(
     ggml_tensix::bundle::target recorded_on, char const* options, char* error, std::size_t error_size);
