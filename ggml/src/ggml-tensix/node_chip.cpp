@@ -41,9 +41,11 @@
 #include "handover_file.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -75,6 +77,10 @@ namespace {
         replay::CommandQueue& queue() override
         {
             return file_.queue();
+        }
+        std::optional<bool> look_for_marker(std::uint32_t const marker) override
+        {
+            return file_.look_for_marker(marker);
         }
         void note_replaying() override
         {
@@ -115,7 +121,7 @@ namespace {
     node_chip* the_chip = nullptr;
 }    // namespace
 
-extern "C" ggml_tensix::chip* ggml_tensix_open_chip_4(
+extern "C" ggml_tensix::chip* ggml_tensix_open_chip_5(
     ggml_tensix::bundle::target recorded_on, char const* options, char* error, std::size_t error_size)
 {
     try

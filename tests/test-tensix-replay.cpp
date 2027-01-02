@@ -85,6 +85,12 @@
 //       The reply has to be that of one token at a time. Compares nothing
 //       with the CPU.
 
+#if defined(GGML_TENSIX_HPX)
+#include <hpx/hpx_start.hpp>    // before all others, see ggml-tensix's locks.hpp
+#include <hpx/modules/async_local.hpp>
+#include <hpx/modules/runtime_local.hpp>
+#endif
+
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -1920,6 +1926,7 @@ namespace {
         std::chrono::steady_clock::time_point begin, last_end;    // of the step, of the last graph
         double before = 0;                                        // ms from begin to the first graph
         int on_host = 0;                                          // operations that the engine ran on the CPU
+        double looks = 0;    // of HPX's scheduling loop during the waits
         int sequences = 0, singles = 0;                           // replays of several operations, and of one
         sum graphs, waits, engine_reads, choices;                 // the last three are within the graphs
         sum reads, writes, after;                                 // copies outside the graphs, after: since the last
@@ -1949,8 +1956,11 @@ namespace {
                 sequences += several;
                 singles += single;
             }
-            else if (std::sscanf(line, "ggml-tensix: engine waited %lf", &t) == 1)
+            else if (std::sscanf(line, "ggml-tensix: engine waited %lf ms, %lf looks", &t, &bytes) == 2)
+            {
                 waits.add(t);
+                looks += bytes;
+            }
             else if (std::sscanf(line, "ggml-tensix: engine chose tokens in %lf", &t) == 1)
                 choices.add(t);
             else if (std::sscanf(line, "ggml-tensix: engine read %lf bytes in %lf", &bytes, &t) == 2)
@@ -1990,9 +2000,10 @@ namespace {
             std::printf("times in ms: %.1f before the backend's first graph, %.1f in its %d graphs, %.1f between them, "
                         "%.1f after the last\n",
                 before, graphs.ms, graphs.n, std::max(until_end - before - graphs.ms, 0.0), total - until_end);
-            std::printf("  in the graphs: %d waits for the card %.1f, %d values read %.1f, the rest %.1f; "
+            std::printf("  in the graphs: %d waits for the card %.1f (%.0f looks), %d values read %.1f, the rest %.1f; "
                         "%d operations on the CPU\n",
-                waits.n, waits.ms, engine_reads.n, engine_reads.ms, graphs.ms - waits.ms - engine_reads.ms, on_host);
+                waits.n, waits.ms, looks, engine_reads.n, engine_reads.ms,
+                graphs.ms - waits.ms - engine_reads.ms, on_host);
             if (choices.n != 0)    // with GGML_TENSIX_TIME_ARGMAX=1
                 std::printf("  %d ARGMAX apart from the rest %.3f\n", choices.n, choices.ms);
             std::printf("  outside of them: %d tensors read %.1f (%.0f bytes), %d written %.1f (%.0f bytes); of that "
@@ -2893,7 +2904,7 @@ namespace {
     }
 }    // namespace
 
-int main(int argc, char** argv)
+static int run(int argc, char** argv)
 {
     // a line at a time also into a file: a run on the card is watched there
     std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
@@ -3019,4 +3030,28 @@ int main(int argc, char** argv)
         std::printf("\nVERDICT error: %s\n", e.what());
         return 1;
     }
+}
+
+// On an HPX thread if the engine is to wait as one
+int main(int argc, char** argv)
+{
+#if defined(GGML_TENSIX_HPX)
+    char const* const wait = std::getenv("GGML_TENSIX_WAIT");
+    if (wait != nullptr && std::string(wait).starts_with("poll"))
+    {
+        hpx::init_params params;
+        // idle workers stay awake, and llama.cpp needs more than a small stack
+        params.cfg = {"hpx.os_threads=4", "hpx.ignore_batch_env!=1", "hpx.max_idle_backoff_time=0",
+            "hpx.stacks.small_size=0x800000"};
+        static char program[] = "test-tensix-replay";
+        static char* args[] = {program, nullptr};
+        if (!hpx::start(nullptr, 1, args, params))
+            return 1;
+        int const result = hpx::run_as_hpx_thread([&] { return run(argc, argv); });
+        hpx::post([] { hpx::finalize(); });
+        hpx::stop();
+        return result;
+    }
+#endif
+    return run(argc, argv);
 }

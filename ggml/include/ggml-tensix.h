@@ -21,6 +21,11 @@
 // copy of a tensor took, and within the graphs each wait for the card and
 // each value read from it.
 //
+// GGML_TENSIX_WAIT=poll: on HPX threads, the replay engine waits for the card
+// without using a core. HPX's scheduling loop looks at the card instead, so
+// HPX has to keep one of its idle workers awake. poll:N: once in N rounds of
+// the loop (default 100).
+//
 // GGML_TENSIX_CACHE_HEADS=N lets the emulated engine offer the tiles of a KV
 // cache (see below) if it is bfloat16, for a model with N K/V heads.
 

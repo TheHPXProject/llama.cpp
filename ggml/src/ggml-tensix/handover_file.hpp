@@ -52,6 +52,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -142,7 +143,7 @@ namespace ggml_tensix {
     // first: a step has many small writes, and would otherwise wait for a piece
     // of the copy each time. All others take turns in the order in which they
     // came, also the queue when it only looks how far the chip is: it does that
-    // all the time while it waits.
+    // all the time while it waits. try_turn() is for those that mustn't wait.
     class one_at_a_time final : public tt::tt_metal::replay::DeviceMemory
     {
     public:
@@ -180,6 +181,23 @@ namespace ggml_tensix {
             return for_queue_;
         }
 
+        // Calls f, which may use the queue's memory, if it's possible at once.
+        // Otherwise returns false and keeps a place in line, in front of all
+        // others, so the caller has to come back soon. (It has no place if
+        // another thread was just looking at the line.) Nothing here suspends
+        // an HPX thread, and Tracy gets no zones. One thread at a time, and nobody else may
+        // use the queue's memory meanwhile.
+        template <typename F>
+        bool try_turn(F&& f)
+        {
+            if (!trying_.take(true))
+                return false;
+            turn const t(*this);
+            queue_memory::without_turns const own(for_queue_);
+            f();
+            return true;
+        }
+
         // From now on nothing is written any more but by the queue, also not by
         // a thread that is in the middle of a tensor: the process is ending,
         // and the memory may be another one's. Waits for the piece that thread
@@ -209,6 +227,11 @@ namespace ggml_tensix {
             }
             void read(std::uint32_t x, std::uint32_t y, std::uint64_t address, void* dst, std::size_t size) override
             {
+                if (has_turn_)
+                {
+                    all_.memory_.read(x, y, address, dst, size);
+                    return;
+                }
                 space_.reads(x, y, address);
                 end_wait_on_error([&] {
                     optional_zone const part(parts_.read(x, y, address));
@@ -233,6 +256,26 @@ namespace ggml_tensix {
                     queue.journal_addr, queue.journal_addr == 0 ? 0 : tt::tt_metal::replay::Journal::size_B);
             }
 
+            // While this exists, the caller has the turn for what it reads
+            class without_turns
+            {
+            public:
+                explicit without_turns(queue_memory& queue) noexcept
+                  : queue_(queue)
+                {
+                    queue_.has_turn_ = true;
+                }
+                ~without_turns()
+                {
+                    queue_.has_turn_ = false;
+                }
+                without_turns(without_turns const&) = delete;
+                without_turns& operator=(without_turns const&) = delete;
+
+            private:
+                queue_memory& queue_;
+            };
+
         private:
             // nothing in the catch block suspends
             template <typename F>
@@ -250,6 +293,7 @@ namespace ggml_tensix {
             }
 
             one_at_a_time& all_;
+            bool has_turn_ = false;
 
             // for Tracy
             queue_space_wait space_;
@@ -380,6 +424,11 @@ namespace ggml_tensix {
                     all_.memory_.yield();
                 }
             }
+            // for a caller that has taken it
+            explicit turn(one_at_a_time& all) noexcept
+              : all_(all)
+            {
+            }
             ~turn()
             {
                 std::lock_guard<mutex> const l(all_.mutex_);
@@ -404,6 +453,8 @@ namespace ggml_tensix {
         std::atomic<std::uint64_t> turns_{0};    // how many there were
 
         std::atomic<bool> stopped_{false};
+
+        in_line trying_{*this, first_line_};    // of try_turn()
     };
 
     class handover_file
@@ -474,6 +525,14 @@ namespace ggml_tensix {
         tt::tt_metal::replay::CommandQueue& queue() noexcept
         {
             return *queue_;
+        }
+
+        // See chip::look_for_marker()
+        std::optional<bool> look_for_marker(std::uint32_t const marker)
+        {
+            std::optional<bool> reached;
+            memory_->try_turn([&] { reached = queue_->marker_reached(marker); });
+            return reached;
         }
 
         // As handed over, and once note_state() was called with its state.
