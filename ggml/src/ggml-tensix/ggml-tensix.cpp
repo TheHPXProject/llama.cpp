@@ -23,6 +23,7 @@
 #include "memory.hpp"
 #include "times.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -87,17 +88,36 @@ namespace {
     }
 
     ///////////////////////////////////////////////////////////////////////////
-    // Buffers: one block of the card's memory each. The buffer's context is
-    // its device address; tensor->data are device addresses as pointers.
+    // Buffers: one block of the card's memory each. tensor->data are device
+    // addresses as pointers.
+    struct buffer_context
+    {
+        device_address address;
+        std::vector<ggml_tensor const*> tensors;    // see ggml-tensix.h
+    };
+
+    buffer_context& context_of(ggml_backend_buffer_t buffer)
+    {
+        return *static_cast<buffer_context*>(buffer->context);
+    }
 
     void buffer_free(ggml_backend_buffer_t buffer)
     {
-        engine_of(buffer).deallocate(address_of(buffer->context));
+        engine_of(buffer).deallocate(context_of(buffer).address);
+        delete &context_of(buffer);
     }
 
     void* buffer_get_base(ggml_backend_buffer_t buffer)
     {
-        return buffer->context;    // the device address, as a pointer
+        return pointer_to(context_of(buffer).address);
+    }
+
+    ggml_status buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor)
+    {
+        // those of graphs come anew with each graph, and go with it
+        if (buffer->usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE && tensor->view_src == nullptr)
+            context_of(buffer).tensors.push_back(tensor);
+        return GGML_STATUS_SUCCESS;
     }
 
     // Tensors go through the engine's tensor-aware copies, which know their
@@ -135,13 +155,13 @@ namespace {
 
     void buffer_clear(ggml_backend_buffer_t buffer, uint8_t value)
     {
-        engine_of(buffer).fill(address_of(buffer->context), value, buffer->size);
+        engine_of(buffer).fill(context_of(buffer).address, value, buffer->size);
     }
 
     ggml_backend_buffer_i const buffer_interface = {
         /* .free_buffer     = */ buffer_free,
         /* .get_base        = */ buffer_get_base,
-        /* .init_tensor     = */ nullptr,
+        /* .init_tensor     = */ buffer_init_tensor,
         /* .memset_tensor   = */ buffer_memset_tensor,
         /* .set_tensor      = */ buffer_set_tensor,
         /* .get_tensor      = */ buffer_get_tensor,
@@ -188,7 +208,7 @@ namespace {
                 size);
             return nullptr;
         }
-        return ggml_backend_buffer_init(buft, buffer_interface, pointer_to(a), size);
+        return ggml_backend_buffer_init(buft, buffer_interface, new buffer_context{a, {}}, size);
     }
 
     size_t buft_get_alignment(ggml_backend_buffer_type_t buft)
@@ -533,6 +553,18 @@ namespace {
             *page_size = size.page;
         return size.all;
     }
+    bool weight_place(ggml_tensor const* weight, ggml_backend_tensix_place* place)
+    {
+        return is_ours(weight) && engine_of(weight->buffer).weight_place(weight, *place);
+    }
+    size_t tensors_of_buffer(ggml_tensor const* tensor, ggml_tensor const** tensors, size_t n)
+    {
+        if (!is_ours(tensor))
+            return 0;
+        auto const& all = context_of(tensor->buffer).tensors;
+        std::copy_n(all.begin(), std::min(n, all.size()), tensors);
+        return all.size();
+    }
     bool get_weight_tiles(ggml_tensor const* weight, size_t offset, size_t size, void* data)
     {
         return copy_tiles(
@@ -586,6 +618,13 @@ namespace {
             return reinterpret_cast<void*>(get_weight);
         if (std::strcmp(name, "ggml_backend_tensix_set_weight_tiles") == 0)
             return reinterpret_cast<void*>(set_weight);
+
+        static ggml_backend_tensix_weight_place_t const place = weight_place;
+        static ggml_backend_tensix_tensors_of_buffer_t const tensors = tensors_of_buffer;
+        if (std::strcmp(name, "ggml_backend_tensix_weight_place") == 0)
+            return reinterpret_cast<void*>(place);
+        if (std::strcmp(name, "ggml_backend_tensix_tensors_of_buffer") == 0)
+            return reinterpret_cast<void*>(tensors);
 
         static ggml_backend_tensix_get_note_t const note = get_note;
         static ggml_backend_tensix_set_note_t const new_note = set_note;

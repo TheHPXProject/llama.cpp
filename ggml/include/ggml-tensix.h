@@ -102,6 +102,37 @@ typedef bool (*ggml_backend_tensix_get_weight_tiles_t)(
 typedef bool (*ggml_backend_tensix_set_weight_tiles_t)(
     const struct ggml_tensor * weight, size_t offset, size_t size, const void * data);
 
+// Where the tiles of a weight are in the device's DRAM, for another program that
+// writes them there itself, such as the one on the host that has opened the
+// device. Known as soon as the tensor is allocated. Nobody may use the weight
+// until that program is done. The addresses are the same in every bank, and
+// those that a write over the chip's network has to use.
+struct ggml_backend_tensix_place {
+    // Page i is in bank i % n_banks, and the pages of a bank follow one another.
+    // The banks are in the order of the handover of the device.
+    uint64_t first_page;    // the address of a bank's first page of this weight
+    uint64_t page_size;
+    uint64_t n_pages;
+    // All buffers are in this range of each bank: [free_begin, free_end). The KV
+    // cache and the backend's own data are there, too.
+    uint64_t free_begin;
+    uint64_t free_end;
+    uint32_t n_banks;
+};
+
+// False if the device doesn't keep the tensor in such tiles, or if the addresses
+// differ between its banks
+typedef bool (*ggml_backend_tensix_weight_place_t)(
+    const struct ggml_tensor * weight, struct ggml_backend_tensix_place * place);
+
+// The tensors in the same buffer as this one, without views, in the order in
+// which they were allocated. llama.cpp asks for the data of a model's tensors in
+// the same order. Writes the first n of them into tensors, and returns how many
+// there are. They are valid for as long as their ggml_context. 0 if the tensor
+// isn't on the device, or is in a buffer of a graph.
+typedef size_t (*ggml_backend_tensix_tensors_of_buffer_t)(
+    const struct ggml_tensor * tensor, const struct ggml_tensor ** tensors, size_t n);
+
 // A note of the program that uses the device for the one that takes its command
 // queue over if it dies, for instance about the weights it has loaded. The
 // device keeps it next to the queue until the queue is given back to the host.

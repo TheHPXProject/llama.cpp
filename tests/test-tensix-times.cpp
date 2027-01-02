@@ -111,6 +111,19 @@ int main()
     get(device, &later);
     check("nothing grows while the backend does nothing", sum(later) == sum(idle));
 
+    // not about the times, but this test needs no card either
+    auto const tensors_of = reinterpret_cast<ggml_backend_tensix_tensors_of_buffer_t>(ggml_backend_reg_get_proc_address(
+        ggml_backend_dev_backend_reg(device), "ggml_backend_tensix_tensors_of_buffer"));
+    auto const place_of = reinterpret_cast<ggml_backend_tensix_weight_place_t>(ggml_backend_reg_get_proc_address(
+        ggml_backend_dev_backend_reg(device), "ggml_backend_tensix_weight_place"));
+    ggml_tensor const* tensors[5] = {};
+    ggml_backend_tensix_place place = {};
+    check("the tensors of a buffer, in their order", tensors_of != nullptr && tensors_of(b, tensors, 5) == 4 &&
+        tensors[0] == a && tensors[1] == b && tensors[2] == once && tensors[3] == twice && tensors[4] == nullptr);
+    tensors[1] = nullptr;
+    check("no more than there is room for", tensors_of(b, tensors, 1) == 4 && tensors[1] == nullptr);
+    check("the emulated engine has no place in a card", place_of != nullptr && !place_of(a, &place));
+
     std::printf("%d failed\n", failed);
     return failed == 0 ? 0 : 1;
 }

@@ -1076,6 +1076,30 @@ namespace {
                 read ? "pass" : "FAIL", written ? "pass" : "FAIL", refused ? "refused: pass" : "accepted: FAIL");
             ok = ok && read && written && refused;
         }
+        // Where they are: in the order of their allocation, each in the free
+        // range of the banks and after the one before
+        auto const place_of = reinterpret_cast<ggml_backend_tensix_weight_place_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensix_weight_place"));
+        auto const tensors_of = reinterpret_cast<ggml_backend_tensix_tensors_of_buffer_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensix_tensors_of_buffer"));
+        ggml_tensor const* found[5] = {};
+        bool placed = place_of != nullptr && tensors_of != nullptr && tensors_of(vectors[0], found, 5) == 4 &&
+            found[0] == matrices[0] && found[1] == matrices[1] && found[2] == vectors[0] && found[3] == vectors[1];
+        std::uint64_t free = 0;
+        for (int i = 0; placed && i != 4; ++i)
+        {
+            ggml_backend_tensix_place p = {};
+            std::size_t page = 0;
+            std::size_t const size = size_of(found[i], &page);
+            placed = place_of(found[i], &p) && p.page_size == page && p.n_pages * page == size && p.n_banks != 0;
+            if (!placed)
+                break;
+            std::uint64_t const end = p.first_page + (p.n_pages + p.n_banks - 1) / p.n_banks * page;
+            placed = p.first_page >= std::max(free, p.free_begin) && p.first_page % 64 == 0 && end <= p.free_end;
+            free = end;
+        }
+        std::printf("weight tiles: their places %s\n", placed ? "pass" : "FAIL");
+        ok = ok && placed;
         // no weights in tiles: a view, a KV cache, an activation of two tokens,
         // and a tensor without memory
         ggml_context* const other = ggml_init(ip);
@@ -1089,8 +1113,9 @@ namespace {
         std::vector<std::uint8_t> some(2048);
         for (int i = 0; i != 3; ++i)
         {
-            others = others && size_of(none[i], nullptr) == 0 && !get(none[i], 0, some.size(), some.data()) &&
-                !set(none[i], 0, some.size(), some.data());
+            ggml_backend_tensix_place p = {};
+            others = others && size_of(none[i], nullptr) == 0 && place_of && !place_of(none[i], &p) &&
+                !get(none[i], 0, some.size(), some.data()) && !set(none[i], 0, some.size(), some.data());
         }
         std::printf("weight tiles: other tensors %s\n", others ? "refused: pass" : "accepted: FAIL");
         ok = ok && others;
